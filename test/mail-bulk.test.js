@@ -64,6 +64,7 @@ describe('utils/mail 1.13', () => {
   it('features: copy, swipeV2, undo, bulkAll, threadScope are kept', () => {
     const me = mail.normalizeMe({ features: ['mail', 'copy', 'swipeV2', 'undo', 'bulkAll', 'threadScope', 'teleport'] });
     assert.deepEqual(me.features, ['mail', 'copy', 'swipeV2', 'undo', 'bulkAll', 'threadScope']);
+    assert.deepEqual(mail.normalizeMe({ features: ['mail', 'ai', 'todoTasks'] }).features, ['mail', 'ai', 'todoTasks'], 'Mail 1.19.0');
   });
 
   it('settings: swipe { left, right } wins over the old fields, unknown values do nothing, confirmDelete', () => {

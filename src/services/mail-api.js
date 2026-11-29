@@ -66,6 +66,8 @@ const BULK_TIMEOUT_MS = 60000;      // a part of 500 mails: the plugin moves the
 const ACCOUNT_TIMEOUT_MS = 90000;   // adding an account: the server logs in to IMAP and SMTP first
 const IMAGE_TIMEOUT_MS = 20000;
 const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
+// POST ai/<id>/todo/<n>: into a calendar; Mail 1.19.0: taken over as a task (or out again)
+const TODO_ACTIONS = Object.freeze(['family_calendar', 'calendar', 'task', 'untask']);
 
 function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
 
@@ -425,12 +427,20 @@ class MailApi {
   /** POST ai/<id>: an existing result comes back as it is; `again` asks the AI anew ("Neu erstellen"). */
   async runAi(id, { again = false } = {}) { return mail.normalizeAi(await this.api('POST', `ai/${this._id(id)}`, { body: again ? { again: true } : {}, timeout: 120000 })); }
 
-  /** A to-do of the AI into the family calendar (`family_calendar`) or the person's own calendar (`calendar`, Phase 2). */
+  /**
+   * A to-do of the AI into the family calendar (`family_calendar`) or the person's own calendar (`calendar`, Phase 2) →
+   * { where, eventId }; Mail 1.19.0: taken over as a task into „Notizen & Aufgaben“ (`task`) or out again (`untask`) →
+   * { taken }.
+   */
   async todo(id, index, action = 'family_calendar', calendarId = null) {
-    if (!Number.isSafeInteger(index) || index < 0 || index > 50 || (action !== 'family_calendar' && action !== 'calendar')) throw new MailError('invalid todo', { code: 'invalid' });
+    if (!Number.isSafeInteger(index) || index < 0 || index > 50 || !TODO_ACTIONS.includes(action)) throw new MailError('invalid todo', { code: 'invalid' });
     const body = { action };
     if (action === 'calendar' && calendarId) body.calendarId = this._id(calendarId);
     const r = await this.api('POST', `ai/${this._id(id)}/todo/${index}`, { body });
+    if (action === 'task' || action === 'untask') {
+      const t = r && typeof r.todo === 'object' && r.todo ? r.todo : {};
+      return { taken: typeof t.taken === 'boolean' ? t.taken : action === 'task' };
+    }
     return { where: mail.line(r.where, 300), eventId: mail.posId(r.eventId) };
   }
 
