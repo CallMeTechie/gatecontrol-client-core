@@ -422,7 +422,8 @@ describe('NotesService: Tresor notebooks', () => {
     assert.deepEqual([n.title, n.body, n.locked], ['Kfz', '- [ ] Police prüfen\nVertrag **4711**', false]);
     // what the server keeps: no title, no text, no key
     const raw = JSON.stringify([...srv.state.notes.values()].filter((x) => x.notebookId === nb.notebook.id)) + JSON.stringify([...srv.state.vaults.values()]);
-    for (const leak of ['Kfz', 'Police', '4711', 'Versicherungen', nb.recoveryKey]) assert.ok(!raw.includes(leak), leak);
+    // markers a random ciphertext cannot hold by chance (a bare „4711“ or „Kfz“ sometimes was part of its base64)
+    for (const leak of ['"Kfz"', 'Police', 'Vertrag', 'Versicherungen', nb.recoveryKey]) assert.ok(!raw.includes(leak), leak);
     const checked = (await svc.checkNote(n.id, 0, true)).note;
     assert.equal(checked.body.split('\n')[0], '- [x] Police prüfen');
     const nav = (await svc.nav({ area: 'private' })).nav;
