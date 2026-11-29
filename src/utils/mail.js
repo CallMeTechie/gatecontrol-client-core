@@ -78,7 +78,9 @@ const CONTACT_SOURCES = Object.freeze(['contact', 'group', 'person', 'recent']);
 const FEATURES = Object.freeze(['mail', 'ai', 'microsoft', 'drive', 'familyCalendar', 'images', 'calendar', 'contacts', 'dav', 'familyOverlay', 'alltagOverlay', 'scan',
   'freeBusy', 'calendarSharing', 'resources', 'bookingRequests',
   // Mail 1.13: POST messages/copy, settings.swipe + confirmDelete, undo tokens, all: true + GET messages/ids, threads: true
-  'copy', 'swipeV2', 'undo', 'bulkAll', 'threadScope']);
+  'copy', 'swipeV2', 'undo', 'bulkAll', 'threadScope',
+  // Mail 1.19.0: the AI's to-dos are suggestions — POST ai/<id>/todo/<n> { action: 'task' | 'untask' }, `taken` per to-do
+  'todoTasks']);
 const INVITES = Object.freeze(['request', 'cancel', 'reply', 'counter']);
 const PIM_STATES = Object.freeze(['ok', 'syncing', 'auth_failed', 'unreachable', 'consent_required', 'none', 'off']);
 const SCOPE_RE = /^[A-Za-z0-9_.:/-]{1,100}$/;
@@ -585,14 +587,14 @@ function normalizeContacts(v) {
   };
 }
 
-/** GET / POST ai/<id> → { status: 'done', summary, todos, replies } | { status: 'none' }. */
+/** GET / POST ai/<id> → { status: 'done', summary, todos: [{ …, taken, index }], replies } | { status: 'none' }. */
 function normalizeAi(v) {
   const o = obj(v) || {};
   if (o.status !== 'done') return { status: 'none' };
   return {
     status: 'done',
     summary: line(o.summary, 2000),
-    todos: arr(o.todos).map((x) => {
+    todos: arr(o.todos).map((x, index) => {
       const t = obj(x);
       const kind = t && oneOf(TODO_KINDS, t.kind);
       const txt = t && line(t.text, 300);
@@ -605,6 +607,10 @@ function normalizeAi(v) {
         time: typeof t.time === 'string' && /^\d{2}:\d{2}$/.test(t.time) ? t.time : null,
         amount: Number.isFinite(amount) ? amount : null,
         currency: typeof t.currency === 'string' && /^[A-Z]{3}$/.test(t.currency) ? t.currency : null,
+        // Mail 1.19.0: taken over as a task into „Notizen & Aufgaben“; index: the position in the server's list
+        // (POST ai/<id>/todo/<index>) — kept when a to-do before it is dropped here
+        taken: t.taken === true,
+        index,
       };
     }).filter(Boolean).slice(0, 20),
     replies: arr(o.replies).map((x) => {

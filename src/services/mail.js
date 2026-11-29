@@ -897,7 +897,10 @@ class MailService extends EventEmitter {
   /** The AI's result (an existing one as it is; `again`: "Neu erstellen"). */
   async runAi(id, { again = false } = {}) { return this._run(async () => ({ ok: true, ai: await this.api.runAi(id, { again }) })); }
 
-  /** A to-do into the family calendar, or (`action: 'calendar'`) into the person's own calendar. */
+  /**
+   * A to-do into the family calendar, or (`action: 'calendar'`) into the person's own calendar; Mail 1.19.0: `task` /
+   * `untask` → { ok, taken } (into „Notizen & Aufgaben“ or out again).
+   */
   async todo(id, index, { action = 'family_calendar', calendarId = null } = {}) {
     return this._run(async () => {
       const r = await this.api.todo(id, index, action, calendarId);

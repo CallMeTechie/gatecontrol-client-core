@@ -115,7 +115,10 @@ describe('utils/mail', () => {
     assert.deepEqual(d.warnings, [{ kind: 'too_large', text: 'zu groß' }]);
     assert.deepEqual(mail.normalizeAi({ status: 'pending' }), { status: 'none' });
     const ai = mail.normalizeAi({ status: 'done', todos: [{ kind: 'deadline', text: 'x', date: '2026-11-28', time: '25:99x' }, { kind: 'nope', text: 'y' }], replies: [{ label: 'A', text: 'B' }, { label: 'C' }] });
-    assert.deepEqual(ai.todos, [{ kind: 'deadline', text: 'x', date: '2026-11-28', time: null, amount: null, currency: null }]);
+    assert.deepEqual(ai.todos, [{ kind: 'deadline', text: 'x', date: '2026-11-28', time: null, amount: null, currency: null, taken: false, index: 0 }]);
+    // Mail 1.19.0: `taken`, and the position in the server's list past a to-do dropped here
+    const tk = mail.normalizeAi({ status: 'done', todos: [{ kind: 'nope', text: 'y' }, { kind: 'task', text: 'Termin bestätigen', taken: true }, { kind: 'task', text: 'z', taken: 'yes' }] });
+    assert.deepEqual(tk.todos.map((x) => [x.text, x.taken, x.index]), [['Termin bestätigen', true, 1], ['z', false, 2]]);
     assert.equal(ai.replies.length, 1);
     assert.equal(mail.normalizeFiling({ items: [{ id: 1, from: 'Verein', suggestion: null }] }).items[0].from.name, 'Verein');
   });
@@ -563,6 +566,13 @@ describe('MailService', () => {
     const todo = await svc.todo(101, 0);
     assert.equal(todo.where, 'Familienkalender · 28.11.');
     assert.deepEqual(srv.state.todos[0].body, { action: 'family_calendar' });
+    // Mail 1.19.0: „Als Aufgabe übernehmen“ / „Aus den Aufgaben nehmen“
+    assert.deepEqual(await svc.todo(101, 1, { action: 'task' }), { ok: true, taken: true });
+    assert.deepEqual(srv.state.todos.at(-1), { id: 101, index: 1, body: { action: 'task' } });
+    assert.equal((await svc.ai(101)).ai.todos[1].taken, true);
+    assert.deepEqual(await svc.todo(101, 1, { action: 'untask' }), { ok: true, taken: false });
+    await assert.rejects(svc.todo(101, 7, { action: 'task' }), { code: 'not_found' });
+    await assert.rejects(svc.todo(101, 0, { action: 'nope' }), { code: 'invalid' });
     const sug = await svc.suggest(101, 1);
     assert.equal(sug.suggestion.path, 'Finanzen › Strom');
     const saved = await svc.saveToDrive(101, 1, { remember: true });

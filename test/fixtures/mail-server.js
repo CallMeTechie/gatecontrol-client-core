@@ -591,6 +591,12 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
       if (req.method === 'POST' && seg[2] === 'todo') {
         state.todos.push({ id, index: Number(seg[3]), body });
         if (body.action === 'calendar') return json(res, 200, { where: 'Privat · 28.11.', eventId: 999 });
+        if (body.action === 'task' || body.action === 'untask') {
+          const td = ((state.ai.get(id) || {}).todos || [])[Number(seg[3])];
+          if (!td) return err(res, 404, 'not_found');
+          td.taken = body.action === 'task';
+          return json(res, 200, { todo: { ...td, key: 'k' + seg[3], done: false } });
+        }
         if (!state.features.includes('familyCalendar')) return err(res, 409, 'familie_unavailable');
         return json(res, 200, { where: 'Familienkalender · 28.11.' });
       }

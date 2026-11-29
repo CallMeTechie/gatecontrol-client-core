@@ -46,6 +46,7 @@
  *   mail:contacts          ({ q }) → { ok, items }
  *   mail:ai                ({ id }) → { ok, ai }  ·  mail:ai:run ({ id, again? }) → { ok, ai }   again: "Neu erstellen"
  *   mail:ai:todo           ({ id, index, action?: 'family_calendar' | 'calendar', calendarId? }) → { ok, where, eventId? }
+ *                          ({ id, index, action: 'task' | 'untask' }) → { ok, taken } (Mail 1.19.0)
  *   mail:drive:suggest     ({ id, attachmentId }) → { ok, suggestion, duplicate }
  *   mail:drive:save        ({ id, attachmentId, folderId?, name?, remember? }) → { ok, savedTo }
  *   mail:drive:save-all    ({ id }) → { ok, saved, failed }
@@ -264,7 +265,7 @@ function registerMailHandlers(handle, { mail: s, getMainWindow, log }) {
   handle('mail:ai:run', byId(async (a) => s.runAi(a.id, { again: a.again === true })));
   handle('mail:ai:todo', byId(async (a) => {
     if (!Number.isSafeInteger(a.index) || a.index < 0 || a.index > 50) return invalid();
-    if (!(a.action === undefined || a.action === 'family_calendar' || a.action === 'calendar') || !(a.calendarId === undefined || a.calendarId === null || isId(a.calendarId))) return invalid();
+    if (!(a.action === undefined || ['family_calendar', 'calendar', 'task', 'untask'].includes(a.action)) || !(a.calendarId === undefined || a.calendarId === null || isId(a.calendarId))) return invalid();
     return s.todo(a.id, a.index, { action: a.action || 'family_calendar', calendarId: a.calendarId || null });
   }));
   handle('mail:drive:suggest', byId(async (a) => (isId(a.attachmentId) ? s.suggest(a.id, a.attachmentId) : invalid())));
