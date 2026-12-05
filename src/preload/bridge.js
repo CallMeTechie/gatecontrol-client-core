@@ -565,6 +565,11 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       wifiQr:           (arg) => ipcRenderer.invoke('vault:wifi-qr', arg && typeof arg === 'object' ? arg : {}),
       // 2FA key from a QR code: 'screen' | 'clipboard' | 'file' → { ok, uris: ['otpauth://totp/…'] } | { ok: false, code }
       totpQr:           (source) => ipcRenderer.invoke('vault:totp-qr', { source: typeof source === 'string' ? source : '' }),
+      // API keys: format of a pasted value; a note's lines that look like keys (masked) and their conversion
+      detectSecret:     (text) => ipcRenderer.invoke('vault:detect', { text: typeof text === 'string' ? text : '' }),
+      noteSecrets:      (id) => ipcRenderer.invoke('vault:note-secrets', { id }),
+      // opts: { mode: 'new'|'replace', picks: [{ index, title?, service? }], remove? }
+      convertNote:      (id, opts) => ipcRenderer.invoke('vault:convert-note', { id, ...(opts && typeof opts === 'object' ? { mode: opts.mode, picks: opts.picks, remove: opts.remove } : {}) }),
       touch:            () => ipcRenderer.invoke('vault:touch'),
       clearNotices:     () => ipcRenderer.invoke('vault:notices:clear'),
       onState:          (cb) => subscribe('vault:state', cb),

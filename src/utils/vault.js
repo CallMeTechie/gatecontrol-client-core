@@ -35,7 +35,9 @@ const EMERGENCY_ID_RE = /^[0-9a-f]{24}$/;
 const CODE_RE = /^[A-Za-z0-9_]{1,60}$/;
 
 const ROLES = ['read', 'write', 'manage'];
-const ITEM_TYPES = ['login', 'totp', 'note', 'card', 'wifi', 'identity'];
+const ITEM_TYPES = ['login', 'totp', 'note', 'card', 'wifi', 'identity', 'apikey'];
+// a type of a later version: kept and shown read-only (normalizeEntry keepUnknown)
+const TYPE_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const ITEM_STATES = ['live', 'trash', 'purged'];
 const EMERGENCY_STATES = ['ready', 'requested', 'granted'];
 const EMERGENCY_STEPS = ['request', 'deny', 'approve'];
@@ -362,15 +364,18 @@ const strings = (a) => (Array.isArray(a) ? a.filter((x) => typeof x === 'string'
  * `{ v: 1, type, title, fav?, notes?, urls: [], apps: [], fields: { … }, custom: [{ name, value, secret }], match? }`.
  * Field keys per type: login `username`, `password`, `totp` · totp `totp` · card `holder`, `number`,
  * `expiry` (MM/YY), `cvc`, `pin` · wifi `ssid`, `password`, `security` · identity `name`, `email`, `phone`,
- * `address`, `birthday` · note: only `notes`. Keys this version does not know are kept unchanged.
+ * `address`, `birthday` · apikey `service`, `secret`, `keyId`, `environment`, `scopes`, `envName`, `expires`,
+ * `remind`, `created`, `rotated`, `preset` (see APIKEY_FIELDS) · note: only `notes`. Keys this version does not
+ * know are kept unchanged.
  * `match` („Passt zu“): 'exact' is written, 'domain' (the default) is left out, any other value is kept
  * as it is (and matched like 'domain').
- * `v` may be left out (a new entry from the page); any other version, an unknown type → null.
+ * `v` may be left out (a new entry from the page); any other version → null. A type this version does not know
+ * → null, unless `opts.keepUnknown` (a decrypted entry of a later version: shown read-only, never saved here).
  */
-function normalizeEntry(input) {
+function normalizeEntry(input, opts = {}) {
   if (!isObj(input)) return null;
   if (input.v !== undefined && input.v !== 1) return null;
-  if (!ITEM_TYPES.includes(input.type)) return null;
+  if (!ITEM_TYPES.includes(input.type) && !(isObj(opts) && opts.keepUnknown === true && typeof input.type === 'string' && TYPE_RE.test(input.type))) return null;
   const out = {};
   // defineProperty: a key "__proto__" (JSON of another member's app) stays a kept key instead of setting the prototype
   for (const [k, v] of Object.entries(input)) {
@@ -403,6 +408,8 @@ const entryMatch = (d) => (d && d.match === MATCH_EXACT ? MATCH_EXACT : MATCH_DO
 
 const field = (d, k) => (d && d.fields && typeof d.fields[k] === 'string' ? d.fields[k] : '');
 const entryUsername = (d) => field(d, 'username') || field(d, 'email');
+/** A type this version can show and save (else: a later version's entry, read-only). */
+const isKnownType = (type) => ITEM_TYPES.includes(type);
 
 /** The second line of a list row — never a password. */
 function entrySubtitle(d) {
@@ -414,6 +421,7 @@ function entrySubtitle(d) {
     }
     case 'wifi': return field(d, 'ssid');
     case 'identity': return field(d, 'name') || field(d, 'email');
+    case 'apikey': return field(d, 'service') || field(d, 'envName');
     default: return '';
   }
 }
@@ -435,6 +443,9 @@ function entrySummary(e) {
     tags: Array.isArray(d.tags) ? d.tags.filter((x) => typeof x === 'string').slice(0, 20) : [],
     hasPassword: field(d, 'password') !== '',
     hasTotp: field(d, 'totp') !== '',
+    known: isKnownType(d.type),
+    ...(d.type === 'apikey' ? apikeySummary(d) : {}),
+    ...(d.type === 'note' ? { secretNotes: noteSecrets(d.notes).items.length } : {}),
     trashed: e.trashed,
     trashedAt: e.trashedAt || null,
     updatedAt: e.updatedAt || null,
@@ -446,12 +457,15 @@ function entrySummary(e) {
 
 /**
  * One value of an entry for the clipboard: 'username', 'password', 'totp'
- * (the current code), 'notes', 'url' (the first), 'custom:<index>' or any
- * key of `fields`. '' when the entry has none.
+ * (the current code), 'notes', 'url' (the first), 'custom:<index>', 'env'
+ * (an API key as environment variables, envText) or any key of `fields`.
+ * An API key's 'password' is its `secret`. '' when the entry has none.
  */
 function entryValue(d, name, nowMs = Date.now()) {
   if (typeof name !== 'string') return '';
   if (name === 'username') return entryUsername(d);
+  if (name === 'env') return envText(d);
+  if (name === 'password' && d.type === 'apikey') return field(d, 'secret');
   if (name === 'totp') {
     const p = parseTotp(field(d, 'totp'));
     return p ? totpCode(p, nowMs).code : '';
@@ -464,6 +478,255 @@ function entryValue(d, name, nowMs = Date.now()) {
     return c ? c.value : '';
   }
   return field(d, name);
+}
+
+// ── API key / secret (type 'apikey') ─────────────────────────────
+//
+// An API token, a key pair (AWS, OAuth client), a CI secret or an SSH key. Fields (all strings, all optional):
+//   service      provider ("GitHub", "AWS") — shown in the list and searched
+//   secret       the value (masked; several lines allowed, e.g. a private key)
+//   keyId        Access Key ID / Client-ID / public key — not secret
+//   environment  production | staging | test | development
+//   scopes       "repo, workflow" — overview only, nothing is checked
+//   envName      the variable name it is used under ("GH_TOKEN")
+//   expires      ISO day "2027-03-05"; remind: days before it ("0" = no reminder, missing = 14)
+//   created, rotated  ISO days
+//   preset       generic | github-token | github-actions | aws | oauth | ssh — only labels and suggestions
+// Deliberately no `password` / `username`: an API key is never offered for a login form. Reminders are worked out
+// on the device after the unlock; the server never learns a date.
+
+const APIKEY_FIELDS = ['service', 'secret', 'keyId', 'environment', 'scopes', 'envName', 'expires', 'remind', 'created', 'rotated', 'preset'];
+const APIKEY_ENVIRONMENTS = ['production', 'staging', 'test', 'development'];
+const APIKEY_PRESETS = ['generic', 'github-token', 'github-actions', 'aws', 'oauth', 'ssh'];
+const REMIND_CHOICES = [0, 7, 14, 30];
+const REMIND_DEFAULT = 14;
+
+/** The field keys of each type (CSV import: which `name: value` lines are fields, which are custom fields). */
+const TYPE_FIELDS = {
+  login: ['username', 'password', 'totp'],
+  totp: ['totp'],
+  note: [],
+  card: ['holder', 'number', 'expiry', 'cvc', 'pin'],
+  wifi: ['ssid', 'password', 'security', 'hidden'],
+  identity: ['name', 'email', 'phone', 'address', 'birthday'],
+  apikey: APIKEY_FIELDS,
+};
+
+const pad2 = (n) => String(n).padStart(2, '0');
+
+/** "2027-03-05" or "05.03.2027" → "2027-03-05" (a real day), else ''. */
+function isoDay(text) {
+  if (typeof text !== 'string') return '';
+  const s = text.trim();
+  let m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  let y; let mo; let d;
+  if (m) [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  else if ((m = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec(s))) [y, mo, d] = [Number(m[3]), Number(m[2]), Number(m[1])];
+  else return '';
+  const t = new Date(Date.UTC(y, mo - 1, d));
+  if (t.getUTCFullYear() !== y || t.getUTCMonth() !== mo - 1 || t.getUTCDate() !== d) return '';
+  return `${y}-${pad2(mo)}-${pad2(d)}`;
+}
+
+/** The local day of a moment as ISO ("2026-12-05"). */
+function localDay(nowMs = Date.now()) {
+  const t = new Date(nowMs);
+  return `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())}`;
+}
+
+/** ISO day + n days (local calendar days). */
+function addDays(iso, n) {
+  const day = isoDay(iso);
+  if (!day || !Number.isSafeInteger(n)) return '';
+  const [y, m, d] = day.split('-').map(Number);
+  const t = new Date(Date.UTC(y, m - 1, d + n));
+  return `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`;
+}
+
+const dayNo = (iso) => {
+  const [y, m, d] = iso.split('-').map(Number);
+  return Date.UTC(y, m - 1, d) / 86400000;
+};
+
+/** `remind` of an API key → days before the expiry (missing / unreadable: 14; "0": no reminder). */
+function remindDays(text) {
+  if (typeof text !== 'string' || !/^\d{1,3}$/.test(text.trim())) return REMIND_DEFAULT;
+  return Math.min(365, Number(text.trim()));
+}
+
+/**
+ * The expiry of an API key on the device's day → null (none) or { expires, days, remind, state }: days until it
+ * (negative: past), state 'expired' (the day is over), 'soon' (within the reminder days) or 'ok'. remind 0 = the
+ * person switched the reminder off (state stays 'ok' until the day is over).
+ */
+function expiryInfo(d, nowMs = Date.now()) {
+  if (!d || d.type !== 'apikey') return null;
+  const expires = isoDay(field(d, 'expires'));
+  if (!expires) return null;
+  const days = dayNo(expires) - dayNo(localDay(nowMs));
+  const remind = remindDays(field(d, 'remind'));
+  const state = days < 0 ? 'expired' : remind > 0 && days <= remind ? 'soon' : 'ok';
+  return { expires, days, remind, state };
+}
+
+/** A key id shortened for a list row ("AKIA…WXYZ"); a short one as it is. Not a secret. */
+function keyIdHint(keyId) {
+  const s = typeof keyId === 'string' ? keyId.trim().split(/\s+/)[0] || '' : '';
+  return s.length > 12 ? `${s.slice(0, 4)}…${s.slice(-4)}` : s;
+}
+
+/** The list metadata of an API key (no secret). */
+function apikeySummary(d) {
+  const env = field(d, 'environment');
+  return {
+    service: field(d, 'service'),
+    environment: APIKEY_ENVIRONMENTS.includes(env) ? env : '',
+    preset: APIKEY_PRESETS.includes(field(d, 'preset')) ? field(d, 'preset') : 'generic',
+    envName: field(d, 'envName'),
+    keyIdHint: keyIdHint(field(d, 'keyId')),
+    expires: isoDay(field(d, 'expires')) || null,
+    remind: remindDays(field(d, 'remind')),
+    hasSecret: field(d, 'secret') !== '',
+  };
+}
+
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+/** A value for a shell / .env line: as it is when plain, else in single quotes (POSIX). */
+const shellValue = (v) => (/^[A-Za-z0-9_\-.,:/+=@%]*$/.test(v) ? v : `'${v.replace(/'/g, "'\\''")}'`);
+
+/**
+ * An API key as environment variables ("Als Umgebungsvariablen kopieren"): `envName=secret`; an AWS key pair
+ * adds AWS_ACCESS_KEY_ID (and AWS_SECRET_ACCESS_KEY when no name is set). '' when there is nothing to name.
+ */
+function envText(d) {
+  if (!d || d.type !== 'apikey') return '';
+  const secret = field(d, 'secret');
+  const name = field(d, 'envName').trim();
+  const lines = [];
+  if (field(d, 'preset') === 'aws') {
+    if (field(d, 'keyId').trim()) lines.push(`AWS_ACCESS_KEY_ID=${shellValue(field(d, 'keyId').trim())}`);
+    if (secret) lines.push(`${ENV_NAME_RE.test(name) ? name : 'AWS_SECRET_ACCESS_KEY'}=${shellValue(secret)}`);
+  } else if (secret && ENV_NAME_RE.test(name)) lines.push(`${name}=${shellValue(secret)}`);
+  return lines.join('\n');
+}
+
+// Known formats, recognised only on this device. kind names the format for the hint below the field.
+const SECRET_PREFIXES = [
+  { re: /^github_pat_[A-Za-z0-9_]{20,}$/, preset: 'github-token', service: 'GitHub', kind: 'github-fine' },
+  { re: /^ghp_[A-Za-z0-9]{20,}$/, preset: 'github-token', service: 'GitHub', kind: 'github-classic' },
+  { re: /^gho_[A-Za-z0-9]{20,}$/, preset: 'github-token', service: 'GitHub', kind: 'github-oauth' },
+  { re: /^AKIA[A-Z0-9]{16}$/, preset: 'aws', service: 'AWS', kind: 'aws-key-id' },
+  { re: /^ASIA[A-Z0-9]{16}$/, preset: 'aws', service: 'AWS', kind: 'aws-temp-key-id' },
+  { re: /^sk_live_[A-Za-z0-9]{10,}$/, preset: 'generic', service: 'Stripe', kind: 'stripe-live', environment: 'production' },
+  { re: /^sk_test_[A-Za-z0-9]{10,}$/, preset: 'generic', service: 'Stripe', kind: 'stripe-test', environment: 'test' },
+  { re: /^glpat-[A-Za-z0-9_-]{20,}$/, preset: 'generic', service: 'GitLab', kind: 'gitlab-pat' },
+  { re: /^xoxb-[A-Za-z0-9-]{10,}$/, preset: 'generic', service: 'Slack', kind: 'slack-bot' },
+  { re: /^xoxp-[A-Za-z0-9-]{10,}$/, preset: 'generic', service: 'Slack', kind: 'slack-user' },
+];
+const PEM_HEAD_RE = /^-----BEGIN ([A-Z0-9 ]{0,40})-----/;
+const SSH_PUBLIC_RE = /^(ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp\d{3}|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/=]{16,}/;
+
+/**
+ * A pasted value → { preset, service, kind, environment? } when its format is known (GitHub ghp_ / github_pat_ /
+ * gho_, AWS AKIA / ASIA, Stripe sk_live_ / sk_test_, GitLab glpat-, Slack xoxb- / xoxp-, a PEM head, an SSH public
+ * key), else null. Only on this device — nothing is sent anywhere.
+ */
+function detectSecret(text) {
+  if (typeof text !== 'string') return null;
+  const s = text.trim();
+  if (!s || s.length > 16384) return null;
+  const pem = PEM_HEAD_RE.exec(s);
+  if (pem) {
+    const label = pem[1].trim();
+    if (label === 'OPENSSH PRIVATE KEY') return { preset: 'ssh', service: '', kind: 'ssh-private' };
+    if (/PRIVATE KEY$/.test(label)) return { preset: 'generic', service: '', kind: 'pem-private' };
+    return { preset: 'generic', service: '', kind: 'pem' };
+  }
+  if (SSH_PUBLIC_RE.test(s)) return { preset: 'ssh', service: '', kind: 'ssh-public' };
+  if (/\s/.test(s)) return null;
+  for (const p of SECRET_PREFIXES) {
+    if (p.re.test(s)) {
+      const out = { preset: p.preset, service: p.service, kind: p.kind };
+      if (p.environment) out.environment = p.environment;
+      return out;
+    }
+  }
+  return null;
+}
+
+/** A secret for a preview: its known prefix, dots and the last 4 characters ("ghp_••••••••••••WXYZ"). */
+function maskSecret(text) {
+  const s = typeof text === 'string' ? text.trim() : '';
+  if (s.length < 16 || /\s/.test(s)) return '•'.repeat(12);
+  const m = /^([a-z]{2,8}_[a-z]{2,8}_|[a-z]{2,8}[_-]|AKIA|ASIA)/.exec(s);
+  return `${m ? m[1] : ''}${'•'.repeat(12)}${s.slice(-4)}`;
+}
+
+// „Passwort“ is not among them: a password in a note is not an API key
+const KEY_WORD_RE = /(key|token|secret|pat\b|api|auth|bearer|credential|schl(ü|ue)ssel)/i;
+// matched against the line with its blanks collapsed to single spaces
+const EXPIRY_LINE_RE = /^(?:l(?:ä|ae)uft ab|g(?:ü|ue)ltig bis|ablauf(?:datum)?|expires?|expiry|valid until)(?: am| on)?:? ?(\d{1,2}\.\d{1,2}\.\d{4}|\d{4}-\d{2}-\d{2})\.?$/i;
+const unquote = (v) => (/^(["']).*\1$/.test(v) && v.length >= 2 ? v.slice(1, -1) : v);
+
+/** "Wetter-API Key" → "Wetter-API"; "GITHUB_TOKEN" → "" (a variable name is not a service). */
+function serviceOf(name) {
+  if (!name || (ENV_NAME_RE.test(name) && name === name.toUpperCase())) return '';
+  return name.replace(/[\s_-]+(key|token|secret|schl(ü|ue)ssel|pat)$/i, '').replace(/[\s_-]+$/, '').trim();
+}
+
+/** Does a value without a known format still look like a key (long, no blanks, letters and digits)? */
+const keyLike = (value, min) => value.length >= min && value.length <= 4096 && !/\s/.test(value) && /[A-Za-z]/.test(value) && /\d/.test(value);
+
+/**
+ * Lines of a note that look like API keys („In API-Key umwandeln“): `NAME=value` (also `export NAME="value"`),
+ * `Name: value` and a bare value of a known format; a following line „läuft ab 31.03.2027“ / „expires 2027-03-31“
+ * becomes the expiry of the key before it. A value counts when its format is known, or when the name says key /
+ * token / secret … and the value is long, without blanks, with letters and digits.
+ * → { items: [{ lines: [index…], title, service, preset, envName, secret, expires, environment, kind }] }
+ * (secrets included: main only; the page gets maskSecret()).
+ */
+function noteSecrets(notes) {
+  const items = [];
+  if (typeof notes !== 'string' || !notes) return { items };
+  const lines = notes.split(/\r?\n/).slice(0, 2000);
+  lines.forEach((line, i) => {
+    const s = line.trim();
+    if (!s || s.length > 4200) return;
+    const exp = s.length <= 80 ? EXPIRY_LINE_RE.exec(s.replace(/\s+/g, ' ')) : null;
+    if (exp) {
+      const last = items[items.length - 1];
+      const day = isoDay(exp[1]);
+      if (last && !last.expires && day && last.lines[last.lines.length - 1] === i - 1) {
+        last.expires = day;
+        last.lines.push(i);
+      }
+      return;
+    }
+    let m;
+    let title = '';
+    let value;
+    let envName = '';
+    if ((m = /^([A-Za-z_]\w{1,63})\s*=\s*(\S.*)$/.exec(s.replace(/^export\s+/, '')))) {
+      [title, value, envName] = [m[1], unquote(m[2].trim()), m[1]];
+    } else if ((m = /^([^:=]{1,60}?)\s*:\s*(\S+)$/.exec(s))) {
+      [title, value] = [m[1].trim(), unquote(m[2])];
+    } else if (!/\s/.test(s)) value = s;
+    else return;
+    const det = detectSecret(value);
+    if (!det && !(title && KEY_WORD_RE.test(title) && keyLike(value, envName ? 12 : 16))) return;
+    const service = (det && det.service) || serviceOf(title);
+    items.push({
+      lines: [i], title: title || service, service, preset: det ? det.preset : 'generic', envName,
+      secret: value, expires: '', environment: (det && det.environment) || '', kind: det ? det.kind : '',
+    });
+  });
+  return { items };
+}
+
+/** A note without the given lines (the ones turned into API keys); blank runs collapse. */
+function noteWithout(notes, lineIndexes) {
+  const drop = new Set(lineIndexes);
+  return String(notes || '').split(/\r?\n/).filter((_, i) => !drop.has(i)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 // ── 2FA codes (TOTP, RFC 6238) ───────────────────────────────────
@@ -577,10 +840,18 @@ const GEN = {
 const pick = (s) => s[crypto.randomInt(s.length)];
 const clampInt = (v, min, max, def) => (Number.isSafeInteger(v) ? Math.min(max, Math.max(min, v)) : def);
 
-/** Generator options with defaults: { words, length 8–64 (20), upper, digits, symbols, avoidAmbiguous, wordCount 3–8 (4) }. */
+const BYTE_FORMATS = ['hex', 'base64url'];
+
+/**
+ * Generator options with defaults: { words, length 8–64 (20), upper, digits, symbols, avoidAmbiguous, wordCount 3–8 (4),
+ * format: 'chars' | 'hex' | 'base64url' ('chars'), bytes 16–64 (32) }. hex / base64url: random bytes for a secret of
+ * one's own (webhook, signature) — `bytes` of them, written as hex or base64url without padding.
+ */
 function generatorOptions(o = {}) {
   const x = isObj(o) ? o : {};
   return {
+    format: BYTE_FORMATS.includes(x.format) ? x.format : 'chars',
+    bytes: clampInt(x.bytes, 16, 64, 32),
     words: x.words === true,
     length: clampInt(x.length, 8, 64, 20),
     upper: x.upper !== false,
@@ -599,6 +870,7 @@ function generatorOptions(o = {}) {
  */
 function generatePassword(opts = {}) {
   const o = generatorOptions(opts);
+  if (o.format !== 'chars') return crypto.randomBytes(o.bytes).toString(o.format);
   if (o.words) {
     const list = [];
     for (let i = 0; i < o.wordCount; i++) {
@@ -743,7 +1015,9 @@ const fitsApp = (data, app) => typeof app === 'string' && data.apps.some((a) => 
  * A–Z. entries: [{ data, trashed }].
  */
 function matchEntries(entries, { domain = null, app = null } = {}) {
-  const live = entries.filter((e) => !e.trashed && (e.data.type === 'login' || entryUsername(e.data) || field(e.data, 'password')));
+  // API keys and entries of a later version are never offered for a login form
+  const live = entries.filter((e) => !e.trashed && isKnownType(e.data.type) && e.data.type !== 'apikey'
+    && (e.data.type === 'login' || entryUsername(e.data) || field(e.data, 'password')));
   let hits = [];
   if (typeof domain === 'string' && domain.trim()) hits = live.filter((e) => fitsDomain(e.data, domain));
   else if (typeof app === 'string' && app.trim()) hits = live.filter((e) => fitsApp(e.data, app));
@@ -795,6 +1069,16 @@ function bitwardenItem(i) {
       const full = [s('firstName'), s('middleName'), s('lastName')].filter((x) => x.trim()).join(' ');
       const address = [s('address1'), s('address2'), [s('postalCode'), s('city')].filter(Boolean).join(' '), s('country')].filter((x) => x.trim()).join(', ');
       return entry('identity', name, { ...base, fields: nonEmpty({ name: full, email: s('email'), phone: s('phone'), address }) });
+    }
+    case 5: {
+      // SSH key → an API key with the preset "SSH-Schlüssel": private key as the secret, public key as the key id
+      const k = isObj(i.sshKey) ? i.sshKey : {};
+      const fp = str(k, 'keyFingerprint') || '';
+      return entry('apikey', name, {
+        ...base,
+        custom: fp ? [{ name: 'Fingerprint', value: fp, secret: false }, ...custom] : custom,
+        fields: nonEmpty({ preset: 'ssh', secret: str(k, 'privateKey') || '', keyId: str(k, 'publicKey') || '' }),
+      });
     }
     default: return null;
   }
@@ -849,6 +1133,7 @@ function csv(text) {
   const rows = csvRows(text);
   if (rows.length < 2) return { ok: false, code: 'unknown' };
   const header = rows[0].map((h) => h.trim().toLowerCase());
+  if (header.join(',') === EXPORT_COLUMNS.join(',')) return ownCsv(rows);
   const col = {};
   for (const [k, names] of Object.entries(CSV_COLUMNS)) {
     const n = names.find((x) => header.includes(x));
@@ -885,6 +1170,102 @@ function csv(text) {
 }
 
 /**
+ * Vault's own export (exportCsv, also the portal's): every type with its fields again. The formula escape of the
+ * other columns comes off; `fields` holds "name: value" lines (a line without "name: " continues the value before
+ * it): the type's field keys go to fields, `url:` / `app:` to the web addresses / programs, the rest to custom
+ * fields. A type this version does not know becomes a note with everything in its text.
+ */
+function ownCsv(rows) {
+  const out = [];
+  const at = (r, k) => {
+    const i = EXPORT_COLUMNS.indexOf(k);
+    const cell = r[i] === undefined ? '' : r[i];
+    return EXPORT_VERBATIM.includes(k) ? cell : unFormula(cell);
+  };
+  for (const r of rows.slice(1)) {
+    const type = at(r, 'type').trim();
+    const title = at(r, 'title');
+    const fields = {};
+    const urls = at(r, 'url').trim() ? [at(r, 'url').trim()] : [];
+    const apps = [];
+    const custom = [];
+    const pairs = [];
+    for (const line of at(r, 'fields').split(/\r?\n/)) {
+      const m = /^([^:\n]{1,60}): ?(.*)$/.exec(line);
+      if (m) pairs.push([m[1], m[2]]);
+      else if (pairs.length) pairs[pairs.length - 1][1] += `\n${line}`;
+    }
+    const known = TYPE_FIELDS[type];
+    for (const [k, val] of pairs) {
+      if (k === 'url') urls.push(val);
+      else if (k === 'app') apps.push(val);
+      else if (known && known.includes(k)) fields[k] = val;
+      else custom.push({ name: k, value: val, secret: false });
+    }
+    const user = at(r, 'username');
+    const pass = at(r, 'password');
+    if (type === 'apikey') {
+      if (user) fields.keyId = user;
+      if (pass) fields.secret = pass;
+    } else {
+      if (user && known && known.includes('username')) fields.username = user;
+      if (pass && known && known.includes('password')) fields.password = pass;
+    }
+    if (at(r, 'totp') && known && known.includes('totp')) fields.totp = at(r, 'totp');
+    const base = { title, fav: at(r, 'favorite').trim() === '1', notes: at(r, 'notes'), urls, apps, custom };
+    if (known) out.push(entry(type, title, { ...base, fields: nonEmpty(fields) }));
+    else {
+      const rest = [at(r, 'fields'), user && `username: ${user}`, pass && `password: ${pass}`].filter(Boolean).join('\n');
+      out.push(entry('note', title, { ...base, notes: [base.notes, rest].filter((x) => x.trim()).join('\n\n') }));
+    }
+  }
+  return { ok: true, source: 'Vault', entries: out.filter((e) => e && (e.title.trim() || Object.keys(e.fields).length || e.notes)) };
+}
+
+// ── Export ───────────────────────────────────────────────────────
+
+/** The columns of Vault's own CSV export (the portal writes the same). */
+const EXPORT_COLUMNS = ['vault', 'type', 'title', 'favorite', 'url', 'username', 'password', 'totp', 'notes', 'fields'];
+// kept exactly as they are: a password, secret or 2FA key must stay usable (no formula escape)
+const EXPORT_VERBATIM = ['password', 'totp'];
+const FORMULA_START = /^[=+\-@\t\r]/;
+const unFormula = (s) => (/^'[=+\-@\t\r]/.test(s) ? s.slice(1) : s);
+
+/**
+ * A CSV cell, quoted. In the other columns a value a spreadsheet would run as a formula (starting with = + - @, a
+ * tab or CR) gets a leading ' (CSV injection); the import takes it off again.
+ */
+function csvCell(v, column) {
+  let s = typeof v === 'string' ? v : v == null ? '' : String(v);
+  if (!EXPORT_VERBATIM.includes(column) && FORMULA_START.test(s)) s = `'${s}`;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Decrypted entries [{ data, vaultName }] → CSV text (UTF-8 with BOM, CRLF), one row per entry. A login's user
+ * name, password, 2FA key and first web address in their own columns (other password managers read them); an API
+ * key's secret in `password` and its key id in `username`; everything else as "name: value" lines in `fields`.
+ */
+function exportCsv(list) {
+  const lines = [EXPORT_COLUMNS.join(',')];
+  for (const x of Array.isArray(list) ? list : []) {
+    const d = x && x.data;
+    if (!d) continue;
+    const api = d.type === 'apikey';
+    const own = api ? ['keyId', 'secret'] : ['username', 'password', 'totp'];
+    const rest = [];
+    for (const k of Object.keys(d.fields || {})) if (!own.includes(k)) rest.push(`${k}: ${d.fields[k]}`);
+    (d.urls || []).slice(1).forEach((u) => rest.push(`url: ${u}`));
+    (d.apps || []).forEach((a) => rest.push(`app: ${a}`));
+    (d.custom || []).forEach((c) => rest.push(`${c.name || 'field'}: ${c.value}`));
+    const row = [x.vaultName || '', d.type, d.title, d.fav ? '1' : '', (d.urls || [])[0] || '',
+      field(d, api ? 'keyId' : 'username'), field(d, api ? 'secret' : 'password'), api ? '' : field(d, 'totp'), d.notes || '', rest.join('\n')];
+    lines.push(row.map((v, i) => csvCell(v, EXPORT_COLUMNS[i])).join(','));
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
+
+/**
  * An export of another password manager → { ok: true, source, entries } or
  * { ok: false, code: 'encrypted' (a password-protected export: export again
  * without one) | 'unknown' }. A Bitwarden JSON export (unencrypted), or a CSV
@@ -905,6 +1286,7 @@ function importCounts(entries) {
     withTotp: entries.filter((e) => field(e, 'totp')).length,
     notes: entries.filter((e) => e.type === 'note').length,
     cards: entries.filter((e) => e.type === 'card').length,
+    apikeys: entries.filter((e) => e.type === 'apikey').length,
   };
 }
 
@@ -1029,12 +1411,14 @@ module.exports = {
   parseHistory, parseEmergency, parseEmergencyList, parseAccess, parseItemsPage, parseSaveItem,
   saveItemBytes, batches, wantedKeyRev, canWrite, canManage,
   emptyState, mergePage, queueSave, stateToJson, stateFromJson, ownerKey,
-  normalizeEntry, entryUsername, entrySubtitle, entrySummary, entryValue,
+  normalizeEntry, isKnownType, entryUsername, entrySubtitle, entrySummary, entryValue,
+  APIKEY_FIELDS, APIKEY_ENVIRONMENTS, APIKEY_PRESETS, REMIND_CHOICES, REMIND_DEFAULT, TYPE_FIELDS,
+  isoDay, localDay, addDays, remindDays, expiryInfo, keyIdHint, envText, detectSecret, maskSecret, noteSecrets, noteWithout,
   base32Decode, parseTotp, totpLabel, totpCode, prettyCode,
   generatorOptions, generatePassword, passwordBits, passwordStrength, wordCount, goodMasterPassword,
   MATCH_EXACT, MATCH_DOMAIN, entryMatch,
   urlHost, exactHost, siteOf, hostFit, fitsDomain, fitsApp, byHostFit, matchEntries,
-  csvRows, parseImport, importCounts, withoutDuplicates, duplicateFlags,
+  csvRows, parseImport, importCounts, withoutDuplicates, duplicateFlags, EXPORT_COLUMNS, exportCsv,
   pushContext,
   SHARE_TARGETS, SHARE_DURATIONS, SHARE_SECURITY, wifiOf, wifiText, wifiSame, parseShare, parseShares,
 };

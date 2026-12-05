@@ -606,7 +606,7 @@ describe('VaultService: auto-lock, clipboard, generator, import, emergency, push
     await assert.rejects(a.importParse('hallo'), code('import_unknown'));
     const p = await a.importParse(csv, { vaultId: personal(a) });
     assert.equal(p.source, 'Chrome / Edge');
-    assert.deepEqual(p.counts, { total: 3, logins: 2, withTotp: 0, notes: 1, cards: 0 });
+    assert.deepEqual(p.counts, { total: 3, logins: 2, withTotp: 0, notes: 1, cards: 0, apikeys: 0 });
     assert.equal(p.duplicates, 0);
     assert.ok(!JSON.stringify(p).includes('Geheim'));
     assert.deepEqual(await a.importSave(personal(a)), { saved: 3, skipped: 0 });
