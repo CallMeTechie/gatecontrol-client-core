@@ -652,7 +652,8 @@ class VaultService extends EventEmitter {
     const key = this._keysOf(v).get(keyRev);
     if (!key || !blob) return null;
     try {
-      return vault.normalizeEntry(vc.decryptItem(key, { id, vaultId: v.id, rev, blob }));
+      // an entry of a later version's type is kept (shown read-only), not dropped as unreadable
+      return vault.normalizeEntry(vc.decryptItem(key, { id, vaultId: v.id, rev, blob }), { keepUnknown: true });
     } catch {
       return null;
     }
@@ -1487,6 +1488,9 @@ class VaultService extends EventEmitter {
     const d = vault.normalizeEntry(data);
     if (!d) throw fail('invalid');
     if (id != null && !vault.isId(id)) throw fail('invalid');
+    // an entry of a type this version does not know is read-only: saving over it would lose what it holds
+    const before = id ? this._entries.find((e) => e.id === id) : null;
+    if (before && !vault.isKnownType(before.data.type)) throw fail('read_only');
     await this._ready;
     const entryId = id || vc.newId();
     const s = this._state;
@@ -1896,7 +1900,7 @@ class VaultService extends EventEmitter {
           const k = keysByVault.has(it.vaultId) ? keysByVault.get(it.vaultId).get(it.keyRev) : null;
           if (!k || !it.blob) continue;
           let data = null;
-          try { data = vault.normalizeEntry(vc.decryptItem(k, it)); } catch { /* unreadable */ }
+          try { data = vault.normalizeEntry(vc.decryptItem(k, it), { keepUnknown: true }); } catch { /* unreadable */ }
           if (!data) continue;
           entries.push({ id: it.id, vaultId: it.vaultId, rev: it.rev, trashed: it.state === 'trash', trashedAt: it.trashedAt, updatedAt: it.updatedAt, updatedBy: it.updatedBy, device: it.device, data });
         }
@@ -1935,7 +1939,7 @@ class VaultService extends EventEmitter {
       duplicates: flags.filter(Boolean).length,
       preview: r.entries.map((e, index) => ({
         index, type: e.type, title: e.title, username: vault.entryUsername(e), host: e.urls.map(vault.urlHost).find(Boolean) || null,
-        hasPassword: !!(e.fields.password), hasTotp: !!(e.fields.totp), duplicate: flags[index],
+        hasPassword: !!(e.fields.password || e.fields.secret), hasTotp: !!(e.fields.totp), duplicate: flags[index],
       })),
     };
   }
@@ -1955,10 +1959,88 @@ class VaultService extends EventEmitter {
 
   // ── Generator, 2FA codes, clipboard ──────────────────────
 
-  /** A new password → { password, strength, bits }. */
+  /** A new password → { password, strength, bits }. Random bytes (format hex / base64url): bits = 8 × bytes. */
   generate(opts = {}) {
-    const password = vault.generatePassword(opts);
+    const o = vault.generatorOptions(opts);
+    const password = vault.generatePassword(o);
+    if (o.format !== 'chars') {
+      const bits = o.bytes * 8;
+      return { password, strength: bits >= 100 ? 'very_strong' : 'strong', bits };
+    }
     return { password, strength: vault.passwordStrength(password), bits: Math.round(vault.passwordBits(password)) };
+  }
+
+  // ── API keys ─────────────────────────────────────────────
+
+  /** The format of a pasted key, recognised here only → { match: { preset, service, kind, environment? } | null }. */
+  detectSecret(text) {
+    return { match: vault.detectSecret(text) };
+  }
+
+  /**
+   * Lines of a note that look like API keys („In API-Key umwandeln“) → { found: [{ index, title, service, preset,
+   * envName, expires, environment, kind, masked }] } — the values masked; main keeps them.
+   */
+  async noteSecrets(id) {
+    await this._ensureLoaded();
+    const e = this._find(id);
+    if (e.data.type !== 'note') return { found: [] };
+    return {
+      found: vault.noteSecrets(e.data.notes).items.map((x, index) => ({
+        index, title: x.title, service: x.service, preset: x.preset, envName: x.envName, expires: x.expires,
+        environment: x.environment, kind: x.kind, masked: vault.maskSecret(x.secret),
+      })),
+    };
+  }
+
+  /**
+   * Turns what noteSecrets() found into API keys. mode 'new': one new entry per pick in the note's vault, and with
+   * `remove` the picked lines leave the note (its earlier version stays in the history). mode 'replace': the note
+   * itself becomes the API key (one pick), the other lines stay its note. picks: [{ index, title?, service? }]
+   * → { created, ids }.
+   */
+  async convertNote(id, { mode = 'new', picks = [], remove = true } = {}) {
+    await this._ensureLoaded();
+    const e = this._find(id);
+    if (e.trashed || e.data.type !== 'note') throw fail('invalid');
+    const v = this._vault(e.vaultId);
+    if (!v) throw fail('not_found');
+    if (!vault.canWrite(v)) throw fail('read_only');
+    const found = vault.noteSecrets(e.data.notes).items;
+    const seen = new Set();
+    const chosen = [];
+    for (const p of Array.isArray(picks) ? picks : []) {
+      const it = p && Number.isSafeInteger(p.index) ? found[p.index] : null;
+      if (!it || seen.has(p.index)) continue;
+      seen.add(p.index);
+      chosen.push({ it, title: typeof p.title === 'string' ? p.title.trim() : '', service: typeof p.service === 'string' ? p.service.trim() : null });
+    }
+    if (!chosen.length || (mode === 'replace' && chosen.length !== 1) || !['new', 'replace'].includes(mode)) throw fail('invalid');
+    const today = vault.localDay(this.now());
+    const fieldsOf = ({ it, service }) => {
+      const f = { preset: it.preset, service: service === null ? it.service : service, secret: it.secret, envName: it.envName, expires: it.expires, environment: it.environment, created: today };
+      return Object.fromEntries(Object.entries(f).filter(([, x]) => typeof x === 'string' && x !== ''));
+    };
+    const used = chosen.flatMap((c) => c.it.lines);
+    if (mode === 'replace') {
+      const c = chosen[0];
+      const data = { ...e.data, type: 'apikey', fields: fieldsOf(c), notes: vault.noteWithout(e.data.notes, used) };
+      if (!data.notes) delete data.notes;
+      await this.save({ id: e.id, vaultId: e.vaultId, data });
+      return { created: 0, ids: [e.id] };
+    }
+    const ids = [];
+    for (const c of chosen) {
+      const r = await this.save({ vaultId: e.vaultId, data: { v: 1, type: 'apikey', title: c.title || c.it.title || c.it.service || 'API-Key', fields: fieldsOf(c) } });
+      ids.push(r.id);
+    }
+    if (remove) {
+      const notes = vault.noteWithout(e.data.notes, used);
+      const data = { ...e.data };
+      if (notes) data.notes = notes; else delete data.notes;
+      await this.save({ id: e.id, vaultId: e.vaultId, data });
+    }
+    return { created: ids.length, ids };
   }
 
   /** { strength, bits, good (fit as master password), words } */

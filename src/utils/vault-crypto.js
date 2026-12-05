@@ -24,7 +24,8 @@ const MAX_BLOB = 32768; // the server's limit for one entry (decoded bytes)
 const DEFAULT_KDF = { m: 65536, t: 3, p: 1 };
 // the server's bounds (account.js KDF): an account outside them could not be stored
 const KDF_BOUNDS = { m: [19456, 1048576], t: [2, 10], p: [1, 1] };
-const ITEM_TYPES = ['login', 'totp', 'note', 'card', 'wifi', 'identity'];
+// entry types this version writes; decryptItem() reads any type (a later version's entry is shown read-only)
+const ITEM_TYPES = ['login', 'totp', 'note', 'card', 'wifi', 'identity', 'apikey'];
 
 const AD = {
   userKeyPw: 'gcv1:user-key:pw',
@@ -314,7 +315,10 @@ function encryptItemBytes(vaultKey, at, plain, nonce) {
   return b64(wrap(vaultKey, padded, AD.item(at.vaultId, at.itemId, at.rev), nonce));
 }
 
-/** The sync's Item → the entry object; `rev` and ids from the Item itself, so a moved or replayed blob fails. */
+/**
+ * The sync's Item → the entry object; `rev` and ids from the Item itself, so a moved or replayed blob fails.
+ * The type is not checked: an entry of a type this version does not know is returned as it is (shown read-only).
+ */
 function decryptItem(vaultKey, item) {
   const padded = unwrap(vaultKey, item.blob, AD.item(item.vaultId, item.id, item.rev));
   let obj;

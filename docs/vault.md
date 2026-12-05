@@ -12,7 +12,7 @@ Everything is end-to-end encrypted: the server only ever sees ciphertext.
 | `VaultService` (`src/services/vault.js`) | Availability via `GET /api/v1/client/plugins`, account (setup, unlock, recovery, new password, delete), sync with an offline outbox, entries, vaults / members / roles, key changes, emergency access, import, auto-lock, "remember unlock", clipboard, pushes |
 | `registerBaseHandlers(…, { vault })` | IPC `vault:*` (`src/ipc/vault-handlers.js` lists arguments and answers) and the events `vault:state`, `vault:push` |
 | `createBridgeApi()` → `window.gatecontrol.vault` | Renderer API |
-| `vaultUtil` (`src/utils/vault.js`) | Pure helpers: server JSON, merge of the offline copy, entry JSON v1, TOTP (RFC 6238), password generator / strength, matching by web address, import (Bitwarden JSON; CSV of Chrome / Edge, Bitwarden, 1Password, KeePass, Firefox), push context |
+| `vaultUtil` (`src/utils/vault.js`) | Pure helpers: server JSON, merge of the offline copy, entry JSON v1, TOTP (RFC 6238), password generator / strength, matching by web address, import (Bitwarden JSON; CSV of Chrome / Edge, Bitwarden, 1Password, KeePass, Firefox, Vault's own export), CSV export, API keys (formats, expiry, notes with keys), push context |
 | `wifiScan` (`src/services/wifi-scan.js`) | Wi-Fi networks nearby for Wi-Fi entries (Windows Native Wifi API via koffi), see below |
 | `totpQr` (`src/services/totp-qr.js`), `totpQrUtil` (`src/utils/totp-qr.js`) | 2FA keys from QR codes (screen, clipboard, image file) for the entry editor, see below |
 | `windowsHello` (`src/services/windows-hello.js`), `src/utils/vault-hello.js` | "Mit Windows Hello entsperren": a Windows Hello key (WinRT KeyCredentialManager via koffi) and the user key wrapped under its signature, see below |
@@ -70,6 +70,62 @@ context `{ topic, event, vaultId, emergencyId, page: 'home' | 'emergency' }`).
 
 Argon2id (64 MiB, 3 passes) runs in the main process for setup, unlock, recovery
 and a new password and takes about 0.3–1 s; show a busy state.
+
+## API keys and secrets (type `apikey`)
+
+The seventh entry type: an API token, a key pair (AWS, OAuth client), a CI
+secret or an SSH key. Same entry JSON v1 as every type (`{ v, type, title, fav,
+notes, urls, match, apps, fields, custom }`); the plugin (≥ 1.6.0) and Android
+write the same. Fields, all strings, all optional:
+
+| Field | Meaning |
+|---|---|
+| `service` | provider ("GitHub", "AWS"): the list's second line, searched |
+| `secret` | the value — masked, several lines allowed (a private key) |
+| `keyId` | Access Key ID / Client-ID / public key — not secret |
+| `environment` | `production` \| `staging` \| `test` \| `development` |
+| `scopes` | "repo, workflow" — overview only, nothing is checked |
+| `envName` | the variable it is used under ("GH_TOKEN") |
+| `expires`, `remind` | ISO day; days before it to remind (`"0"` off, missing = 14) |
+| `created`, `rotated` | ISO days ("Zuletzt rotiert") |
+| `preset` | `generic` \| `github-token` \| `github-actions` \| `aws` \| `oauth` \| `ssh` — only labels and suggestions |
+
+Deliberately no `password` / `username`: an API key is never offered for a
+login form (`matchEntries` leaves it out). `entryValue(d, 'password')` of an API
+key is its `secret` (Enter in the quick search), `entryValue(d, 'env')` the
+lines `NAME=value` of "Als Umgebungsvariablen kopieren" (`envText`; an AWS key
+pair adds `AWS_ACCESS_KEY_ID`). Copies are cleared after 30 s like every copy.
+
+- **Formats recognised on the device only** (`detectSecret`, IPC `vault:detect`):
+  GitHub `ghp_` / `github_pat_` / `gho_`, AWS `AKIA` / `ASIA`, Stripe
+  `sk_live_` / `sk_test_`, GitLab `glpat-`, Slack `xoxb-` / `xoxp-`, a PEM head,
+  an SSH public key → `{ preset, service, kind, environment? }`.
+- **Expiry** (`expiryInfo(data, now)`): days until `expires` on the device's
+  day, state `expired` / `soon` (within `remind` days) / `ok`. Worked out after
+  the unlock only; the server never learns a date (no push).
+- **Notes with keys** (`noteSecrets`, IPC `vault:note-secrets` / `vault:convert-note`):
+  `NAME=value`, `export NAME="value"`, `Name: value` (name says key / token /
+  secret …, value long without blanks) and bare values of a known format; a
+  line "läuft ab 31.03.2027" right after one becomes its expiry. The page only
+  gets masked values (`maskSecret`); main creates the entries and, on request,
+  removes the lines from the note (its earlier version stays in the history).
+- **Generator**: `format: 'hex' | 'base64url'` with `bytes` 16–64 — random
+  bytes for a secret of one's own.
+- **Import / export**: Bitwarden's SSH keys (type 5) become API keys with the
+  preset `ssh`. `exportCsv()` writes the portal's columns (`vault, type, title,
+  favorite, url, username, password, totp, notes, fields`; an API key's secret
+  in `password`, its key id in `username`, the rest as `name: value` lines in
+  `fields`), and the import reads that file back with every type and field
+  (also cards, Wi-Fi and identities).
+
+### Entries of a later version
+
+A type this version does not know is no longer dropped: decrypted entries go
+through `normalizeEntry(json, { keepUnknown: true })`, the list marks them
+`known: false`, and the page shows them read-only with every field masked.
+Saving one is refused (`read_only`; a new entry of an unknown type: `invalid`;
+`encryptItem` writes only `ITEM_TYPES`), trash / restore / a key change keep it
+unchanged. This holds for every type a later version brings.
 
 ## Wi-Fi networks nearby (Wi-Fi entries)
 

@@ -68,6 +68,11 @@
  *   vault:wifi-share-end   ({ shareId }) → { ok }
  *   vault:wifi-qr          ({ id, emergencyId? }) → { ok, image: 'data:image/svg+xml;base64,…', ssid, hidden }
  *                          (the Wi-Fi QR code as a picture built in main — never its text, which holds the password)
+ *   vault:detect           ({ text }) → { ok, match: { preset, service, kind, environment? } | null }   (an API key's format,
+ *                          recognised in main only: ghp_, github_pat_, gho_, AKIA/ASIA, sk_live_/sk_test_, glpat-, xoxb-/xoxp-, PEM, SSH)
+ *   vault:note-secrets     ({ id }) → { ok, found: [{ index, title, service, preset, envName, expires, environment, kind, masked }] }
+ *                          (lines of a note that look like API keys — values only masked)
+ *   vault:convert-note     ({ id, mode: 'new'|'replace', picks: [{ index, title?, service? }], remove? }) → { ok, created, ids }
  *   vault:touch            () → { ok }
  *   vault:notices:clear    () → { ok }
  *
@@ -83,6 +88,8 @@ const VAULT_EVENTS = {
 };
 
 const MAX_SECRET = 1024;              // passwords, recovery key
+const MAX_DETECT = 16384;             // a pasted API key (a private key has several lines)
+const MAX_PICKS = 50;
 const MAX_IMPORT = 20 * 1024 * 1024;  // text of an export file
 const QR_SOURCES = ['screen', 'clipboard', 'file'];
 
@@ -163,6 +170,7 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
     return { entries: await s.match({ domain: a.domain || null, app: a.app || null }) };
   }));
   handle('vault:save', wrap(async (a) => {
+    // a type this version does not know is never written (normalizeEntry without keepUnknown)
     if ((a.id != null && !vault.isId(a.id)) || !vault.isId(a.vaultId) || !vault.normalizeEntry(a.data)) return invalid();
     return s.save({ id: a.id || null, vaultId: a.vaultId, data: a.data });
   }));
@@ -237,6 +245,17 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
   // 2FA key from a QR code (screen, clipboard image, image file): activity, needs the vault unlocked
   handle('vault:totp-qr', wrap(async (a) => (QR_SOURCES.includes(a.source)
     ? s.totpQr({ source: a.source, getWindow: getMainWindow }) : invalid())));
+  // API keys: the format of a pasted value (typing in the form), a note's lines that look like keys, converting them
+  handle('vault:detect', wrap(async (a) => (typeof a.text === 'string' && a.text.length <= MAX_DETECT ? s.detectSecret(a.text) : invalid()), passive));
+  handle('vault:note-secrets', wrap(async (a) => (vault.isId(a.id) ? s.noteSecrets(a.id) : invalid())));
+  handle('vault:convert-note', wrap(async (a) => {
+    const pick = (p) => p && typeof p === 'object' && Number.isSafeInteger(p.index) && p.index >= 0
+      && (p.title === undefined || (typeof p.title === 'string' && p.title.length <= 200))
+      && (p.service === undefined || (typeof p.service === 'string' && p.service.length <= 200));
+    if (!vault.isId(a.id) || !['new', 'replace'].includes(a.mode) || !Array.isArray(a.picks) || !a.picks.length
+      || a.picks.length > MAX_PICKS || !a.picks.every(pick)) return invalid();
+    return s.convertNote(a.id, { mode: a.mode, picks: a.picks.map((p) => ({ index: p.index, title: p.title, service: p.service })), remove: a.remove !== false });
+  }));
   handle('vault:touch', wrap(async () => {}));
   handle('vault:notices:clear', wrap(async () => { s.clearNotices(); }));
 
