@@ -322,7 +322,7 @@ describe('VaultService: API keys and later types', () => {
     const gh = fake.ghClassic();
     const weather = `wx${rnd(30)}7`;
     const notes = `Build-Rechner\nGITHUB_TOKEN=${gh}\nWetter-API Key: ${weather}\nläuft ab 31.03.2027\nTelefon Support: +49 151 00000000`;
-    const { id } = await a.save({ vaultId: personal(a), data: { type: 'note', title: 'Server-Notizen', notes } });
+    const { id } = await a.save({ vaultId: personal(a), data: { type: 'note', title: 'Server-Notizen', notes, tags: ['Server', 'Arbeit'] } });
     const found = await a.noteSecrets(id);
     assert.deepEqual(found.found.map((x) => [x.index, x.title, x.service, x.expires]), [[0, 'GITHUB_TOKEN', 'GitHub', ''], [1, 'Wetter-API Key', 'Wetter-API', '2027-03-31']]);
     assert.ok(!JSON.stringify(found).includes(gh) && !JSON.stringify(found).includes(weather), 'only masked');
@@ -336,6 +336,8 @@ describe('VaultService: API keys and later types', () => {
     assert.deepEqual([k1.type, k1.title, k1.fields.secret, k1.fields.envName, k1.fields.service, k1.fields.created], ['apikey', 'GITHUB_TOKEN', gh, 'GITHUB_TOKEN', 'GitHub', '2026-12-05']);
     const k2 = (await a.entry(r.ids[1])).data;
     assert.deepEqual([k2.title, k2.fields.service, k2.fields.expires, k2.fields.secret], ['Wetter-API Key', 'Wetterdienst', '2027-03-31', weather]);
+    assert.deepEqual([k1.tags, k2.tags], [['Arbeit', 'Server'], ['Arbeit', 'Server']], 'new API keys take the note\'s tags');
+    assert.deepEqual((await a.entry(id)).data.tags, ['Arbeit', 'Server'], 'the note keeps its own');
     assert.equal((await a.entry(id)).data.notes, 'Build-Rechner\nTelefon Support: +49 151 00000000');
     await a.copy({ id: r.ids[0], field: 'env' });
     assert.equal(clip.text, `GITHUB_TOKEN=${gh}`);

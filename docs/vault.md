@@ -9,10 +9,10 @@ Everything is end-to-end encrypted: the server only ever sees ciphertext.
 | Module | Purpose |
 |---|---|
 | `vaultCrypto` (`src/utils/vault-crypto.js`) | The crypto format (libsodium): Argon2id master key, user key, X25519 key pair, sealed vault keys, entries bound by AD; fixed test vectors shared with Android |
-| `VaultService` (`src/services/vault.js`) | Availability via `GET /api/v1/client/plugins`, account (setup, unlock, recovery, new password, delete), sync with an offline outbox, entries, vaults / members / roles, key changes, emergency access, import, auto-lock, "remember unlock", clipboard, pushes |
+| `VaultService` (`src/services/vault.js`) | Availability via `GET /api/v1/client/plugins`, account (setup, unlock, recovery, new password, delete), sync with an offline outbox, entries, vaults / members / roles, key changes, emergency access, import, tags (index, rename / remove across vaults), auto-lock, "remember unlock", clipboard, pushes |
 | `registerBaseHandlers(…, { vault })` | IPC `vault:*` (`src/ipc/vault-handlers.js` lists arguments and answers) and the events `vault:state`, `vault:push` |
 | `createBridgeApi()` → `window.gatecontrol.vault` | Renderer API |
-| `vaultUtil` (`src/utils/vault.js`) | Pure helpers: server JSON, merge of the offline copy, entry JSON v1, TOTP (RFC 6238), password generator / strength, matching by web address, import (Bitwarden JSON; CSV of Chrome / Edge, Bitwarden, 1Password, KeePass, Firefox, Vault's own export), CSV export, API keys (formats, expiry, notes with keys), push context |
+| `vaultUtil` (`src/utils/vault.js`) | Pure helpers: server JSON, merge of the offline copy, entry JSON v1, TOTP (RFC 6238), password generator / strength, matching by web address, import (Bitwarden JSON; CSV of Chrome / Edge, Bitwarden, 1Password, KeePass, Firefox, Vault's own export), CSV export, API keys (formats, expiry, notes with keys), tags (cleaning, index, suggestions, filter, renaming), push context |
 | `wifiScan` (`src/services/wifi-scan.js`) | Wi-Fi networks nearby for Wi-Fi entries (Windows Native Wifi API via koffi), see below |
 | `totpQr` (`src/services/totp-qr.js`), `totpQrUtil` (`src/utils/totp-qr.js`) | 2FA keys from QR codes (screen, clipboard, image file) for the entry editor, see below |
 | `windowsHello` (`src/services/windows-hello.js`), `src/utils/vault-hello.js` | "Mit Windows Hello entsperren": a Windows Hello key (WinRT KeyCredentialManager via koffi) and the user key wrapped under its signature, see below |
@@ -117,6 +117,68 @@ pair adds `AWS_ACCESS_KEY_ID`). Copies are cleared after 30 s like every copy.
   in `password`, its key id in `username`, the rest as `name: value` lines in
   `fields`), and the import reads that file back with every type and field
   (also cards, Wi-Fi and identities).
+
+## Tags (plugin 1.7.0)
+
+`tags` is a top-level array of strings on the entry (not in `fields`), **missing
+when there are none** — never `[]`, so an entry without tags stays byte for
+byte as before. The server is not changed. The rules are the plugin's (README
+"Tags (1.7.0)", portal `ui/logic.js`, Android `VaultTags.kt`);
+`test/fixtures/tag-vectors.json` is a copy of the plugin's file, **unchanged**,
+and `test/vault-tags.test.js` checks every case of it.
+
+| Rule | |
+|---|---|
+| Clean one tag (`cleanTag`) | Unicode NFC; U+0000–U+001F, U+007F and `,` → a blank; runs of JavaScript `\s` (the no-break space too) → one blank; trim; leading `#` (and one blank) removed; the first 40 code points, trimmed again |
+| Same tag (`tagKey`) | `toLocaleLowerCase('de')` equal — the first spelling stays (`bank` = `Bank`, `Büro` ≠ `Buro`) |
+| Per entry (`normalizeTags`) | no doubles, at most 20 (the first 20 distinct ones), sorted by `localeCompare('de', { sensitivity: 'base' })`, equal ones by their UTF-16 code units |
+| No hierarchy | `Privat/Familie` is one tag; no colours, no list of its own |
+| A later format | `tags` that is not an array of strings is kept exactly as it is (`tagsEditable` false): its strings are shown (`entryTags`), it is not edited |
+
+Older versions (core ≤ 1.9) keep `tags` when they save (unknown keys stay).
+List summaries carry `tags` (the strings, ≤ 20); the quick search already finds them.
+
+- **Pure helpers** (`vaultUtil`; the apps' renderer `vault-state.js` follows the same rules and vectors): `tagIndex` (tag → count and
+  `vaults: { vaultId: n }`, the spelling most entries use), `topTags` (the 8
+  most used of the filter bar), `canonicalTag` ("bank" → "Bank"),
+  `tagSuggestions` (the target vault's first, then the other vaults'; "Neuer
+  Tag" unless it exists; an empty field: the 6 most used of the target vault),
+  `addTag`, `tagMatch` (one tag or `{ untagged: true }`, AND with the rest),
+  `retagEntry` / `retagPlan`.
+- **"Tags verwalten"**: `tags()` (IPC `vault:tags`) → the tags of the entries
+  outside the trash, per vault, with `canChange`. `retag({ from, to | null,
+  scope?, dryRun? })` (IPC `vault:retag`) renames (onto an existing name:
+  merged; the name is taken as given — pass `canonicalTag`) or removes a tag in
+  every vault one may write, or only in `scope`. Entries in the trash change too
+  (a restored entry shows no old name); read-only vaults (`kept: { vaultId: n }`)
+  and entries of a later format or type (`locked`) are left out and counted.
+  The saves go out at once in batches ≤ 48 KB / ≤ 100, each on top of its
+  revision; a conflict takes the other version, changes it again and sends it
+  once more (no "(Konflikt)" copy); `stale_key` fetches the new key first; an
+  entry with an unsent change, and everything after a network failure, go to
+  the outbox (`queued`) and leave with the next sync. Each change is a new
+  version (the history keeps the last 10). `dryRun` gives the dialog's numbers
+  (`count`, `byVault`, `kept`, `locked`, `merge`).
+- **Import**: Bitwarden JSON `folders` / `folderId` and `collections` /
+  `collectionIds`; Bitwarden CSV `folder` (one tag — never split at a comma) and
+  `collections`; KeePass(XC) `Group` without the root group (`Root/Internet/Mail`
+  → `Internet/Mail`; entries in `Recycle Bin` / `Papierkorb` are marked and left
+  out unless chosen — then with the rest of the path as their tag); 1Password
+  `Tags` and the columns `tags`, `tag`, `folder`, `group`, `grouping`
+  (LastPass), `category`, `kategorie`, `ordner`, `collections` (split by `,` or
+  `;`). `importParse(text, opts)` / `importPreview(opts)` (IPC
+  `vault:import:preview`, without the file again) / `importSave(vaultId, opts)`
+  take the preview's choices `{ keepTags = true, extraTag = '', takeRecycled =
+  false }` and answer `recycled`, `tagsFrom` ('folders' | 'collections' |
+  'groups' | 'tags'), `tags: { tags: [{ tag, count }], tagged, untagged }` and the
+  tags of each preview row. Duplicates are found without tags and pass none on.
+- **Own CSV**: no new column (older versions would fall back to the generic
+  CSV and lose types and fields) — the tags are the line `tags: Bank, Finanzen`
+  in `fields`, after `url:` / `app:`; older versions read it as the custom field
+  "tags", newer ones as tags.
+- **API keys from a note** ("Neue anlegen"): the new entries take the note's tags.
+- **Emergency view**: the summaries carry the tags (read-only); the page builds
+  its tag bar from them.
 
 ### Entries of a later version
 

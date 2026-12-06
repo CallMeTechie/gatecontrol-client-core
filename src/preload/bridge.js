@@ -1,5 +1,11 @@
 'use strict';
 
+/** The choices of the Vault import preview (tags from folders / groups, one more tag, KeePass's recycle bin). */
+function importOpts(opts) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  return { keepTags: o.keepTags !== false, extraTag: typeof o.extraTag === 'string' ? o.extraTag : '', takeRecycled: o.takeRecycled === true };
+}
+
 /**
  * Renderer bridge shared by the Pro and Community preload scripts.
  *
@@ -543,8 +549,13 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       // step: 'request' | 'deny' | 'approve'
       emergencyStep:    (id, step) => ipcRenderer.invoke('vault:emergencyStep', { id, step }),
       emergencyOpen:    (id) => ipcRenderer.invoke('vault:emergencyOpen', { id }),
-      importParse:      (text, opts) => ipcRenderer.invoke('vault:import:parse', { text, vaultId: opts && opts.vaultId }),
-      importSave:       (vaultId, opts) => ipcRenderer.invoke('vault:import:save', { vaultId, skipDuplicates: !(opts && opts.skipDuplicates === false) }),
+      // opts: { vaultId?, keepTags?, extraTag?, takeRecycled? } (tags from folders / groups, one more tag, KeePass's recycle bin)
+      importParse:      (text, opts) => ipcRenderer.invoke('vault:import:parse', { text, ...importOpts(opts), vaultId: opts && opts.vaultId }),
+      importPreview:    (opts) => ipcRenderer.invoke('vault:import:preview', { ...importOpts(opts), vaultId: opts && opts.vaultId }),
+      importSave:       (vaultId, opts) => ipcRenderer.invoke('vault:import:save', { vaultId, skipDuplicates: !(opts && opts.skipDuplicates === false), ...importOpts(opts) }),
+      // "Tags verwalten": the tags outside the trash; rename (to: name) / remove (to: null), opts: { scope?, dryRun? }
+      tags:             () => ipcRenderer.invoke('vault:tags'),
+      retag:            (from, to, opts) => ipcRenderer.invoke('vault:retag', { from, to: to === undefined ? null : to, scope: opts && opts.scope, dryRun: !!(opts && opts.dryRun) }),
       generate:         (opts) => ipcRenderer.invoke('vault:generate', opts && typeof opts === 'object' ? opts : {}),
       strength:         (password) => ipcRenderer.invoke('vault:strength', { password }),
       // { id, emergencyId? } of an entry, or { uri } (otpauth:// or a base32 secret)
