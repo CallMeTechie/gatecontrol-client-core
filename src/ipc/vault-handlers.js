@@ -47,8 +47,16 @@
  *   vault:emergencyRemove  ({ id }) → { ok }
  *   vault:emergencyStep    ({ id, step: 'request'|'deny'|'approve' }) → { ok, emergency }
  *   vault:emergencyOpen    ({ id }) → { ok, grantor, vaults, entries }
- *   vault:import:parse     ({ text, vaultId? }) → { ok, source, counts, duplicates, preview }
- *   vault:import:save      ({ vaultId, skipDuplicates? }) → { ok, saved, skipped }
+ *   vault:import:parse     ({ text, vaultId?, keepTags?, extraTag?, takeRecycled? }) → { ok, source, counts, duplicates,
+ *                          recycled, tagsFrom, tags: { tags: [{ tag, count }], tagged, untagged }, preview: [{ …, tags }] }
+ *   vault:import:preview   ({ vaultId?, keepTags?, extraTag?, takeRecycled? }) → the same, for the parsed file (a choice changed)
+ *   vault:import:save      ({ vaultId, skipDuplicates?, keepTags?, extraTag?, takeRecycled? }) → { ok, saved, skipped }
+ *                          (keepTags: folders / groups / collections as tags, default true; extraTag: one more tag
+ *                          for every entry; takeRecycled: KeePass's recycle bin too, default false)
+ *   vault:tags             () → { ok, tags: [{ tag, key, count, vaults: { vaultId: n }, canChange }], tagged, untagged }
+ *                          (the entries outside the trash)
+ *   vault:retag            ({ from, to: string | null (remove), scope?: vaultId, dryRun? }) → { ok, count, byVault, kept,
+ *                          locked, merge, saved, queued, failed }   (every vault one may write, the trash too)
  *   vault:generate         ({ words?, length?, upper?, digits?, symbols?, avoidAmbiguous?, wordCount? }) → { ok, password, strength, bits }
  *   vault:strength         ({ password }) → { ok, strength, bits, good, words }
  *   vault:totp             ({ id, emergencyId? } | { uri }) → { ok, code, secondsLeft, period, digits }
@@ -91,6 +99,7 @@ const MAX_SECRET = 1024;              // passwords, recovery key
 const MAX_DETECT = 16384;             // a pasted API key (a private key has several lines)
 const MAX_PICKS = 50;
 const MAX_IMPORT = 20 * 1024 * 1024;  // text of an export file
+const MAX_TAG_TEXT = 200;             // a typed tag (cleaned to ≤ 40 characters in VaultService)
 const QR_SOURCES = ['screen', 'clipboard', 'file'];
 
 function fail(err) {
@@ -200,12 +209,32 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
     ? { emergency: await s.emergencyStep(a.id, a.step) } : invalid())));
   handle('vault:emergencyOpen', wrap(async (a) => (emergencyId(a.id) ? s.emergencyOpen(a.id) : invalid())));
 
-  // import
+  // import (1.7.0: folders / groups → tags, one more tag for all, KeePass's recycle bin)
+  const tagText = (v) => v === undefined || v === null || (typeof v === 'string' && v.length <= MAX_TAG_TEXT);
+  const importOpts = (a) => (tagText(a.extraTag) ? { keepTags: a.keepTags !== false, extraTag: a.extraTag || '', takeRecycled: a.takeRecycled === true } : null);
   handle('vault:import:parse', wrap(async (a) => {
-    if (typeof a.text !== 'string' || !a.text || a.text.length > MAX_IMPORT || (a.vaultId != null && !vault.isId(a.vaultId))) return invalid();
-    return s.importParse(a.text, { vaultId: a.vaultId || null });
+    const o = importOpts(a);
+    if (typeof a.text !== 'string' || !a.text || a.text.length > MAX_IMPORT || (a.vaultId != null && !vault.isId(a.vaultId)) || !o) return invalid();
+    return s.importParse(a.text, { vaultId: a.vaultId || null, ...o });
   }));
-  handle('vault:import:save', wrap(async (a) => (vault.isId(a.vaultId) ? s.importSave(a.vaultId, { skipDuplicates: a.skipDuplicates !== false }) : invalid())));
+  handle('vault:import:preview', wrap(async (a) => {
+    const o = importOpts(a);
+    if ((a.vaultId != null && !vault.isId(a.vaultId)) || !o) return invalid();
+    return s.importPreview({ vaultId: a.vaultId || null, ...o });
+  }));
+  handle('vault:import:save', wrap(async (a) => {
+    const o = importOpts(a);
+    return vault.isId(a.vaultId) && o ? s.importSave(a.vaultId, { skipDuplicates: a.skipDuplicates !== false, ...o }) : invalid();
+  }));
+
+  // tags: "Tags verwalten" (rename / remove across the vaults one may write)
+  handle('vault:tags', wrap(() => s.tags(), passive));
+  handle('vault:retag', wrap(async (a) => {
+    const to = a.to === undefined ? null : a.to;
+    if (typeof a.from !== 'string' || !a.from || a.from.length > MAX_TAG_TEXT || (to !== null && (typeof to !== 'string' || to.length > MAX_TAG_TEXT))
+      || (a.scope != null && !vault.isId(a.scope)) || (a.dryRun !== undefined && typeof a.dryRun !== 'boolean')) return invalid();
+    return s.retag({ from: a.from, to, scope: a.scope || null, dryRun: a.dryRun === true });
+  }));
 
   // generator, codes, clipboard, settings
   handle('vault:generate', wrap(async (a) => s.generate(a)));

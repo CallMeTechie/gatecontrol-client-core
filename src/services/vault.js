@@ -1920,41 +1920,205 @@ class VaultService extends EventEmitter {
   // ── Import ───────────────────────────────────────────────
 
   /**
-   * An export of another password manager (text of the file) → preview
-   * { source, counts, duplicates, preview: [{ index, type, title, username, host, hasPassword, hasTotp, duplicate }] }.
-   * The parsed entries wait in memory for importSave(); duplicates are
-   * counted against `vaultId` (or every vault).
+   * An export of another password manager (text of the file) → importPreview(opts). The parsed entries wait in
+   * memory for importPreview() / importSave(); duplicates are counted against `vaultId` (or every vault).
    */
-  async importParse(text, { vaultId = null } = {}) {
+  async importParse(text, opts = {}) {
     await this._ensureLoaded();
     this._needKeys();
     const r = vault.parseImport(text);
     if (!r.ok) throw fail(r.code === 'encrypted' ? 'import_encrypted' : 'import_unknown');
-    const existing = this._entries.filter((e) => !e.trashed && (!vaultId || e.vaultId === vaultId)).map((e) => e.data);
-    const flags = vault.duplicateFlags(r.entries, existing);
-    this._importDraft = { source: r.source, entries: r.entries };
-    return {
-      source: r.source,
-      counts: vault.importCounts(r.entries),
-      duplicates: flags.filter(Boolean).length,
-      preview: r.entries.map((e, index) => ({
-        index, type: e.type, title: e.title, username: vault.entryUsername(e), host: e.urls.map(vault.urlHost).find(Boolean) || null,
-        hasPassword: !!(e.fields.password || e.fields.secret), hasTotp: !!(e.fields.totp), duplicate: flags[index],
-      })),
+    this._importDraft = {
+      source: r.source, entries: r.entries, tagsFrom: r.tagsFrom || [], recycledFlags: r.recycledFlags || [],
     };
+    return this.importPreview(opts);
   }
 
-  /** The parsed import into `vaultId` (duplicates left out unless skipDuplicates: false) → { saved, skipped }. */
-  async importSave(vaultId, { skipDuplicates = true } = {}) {
+  /**
+   * The entries of the parsed import with the choices of the preview (1.7.0): takeRecycled (KeePass's recycle bin,
+   * default off), keepTags ("Ordner/Gruppen als Tags übernehmen", default on), extraTag (one more tag for all).
+   */
+  _importList({ keepTags = true, extraTag = '', takeRecycled = false } = {}) {
+    const draft = this._importDraft;
+    if (!draft) throw fail('no_import');
+    const chosen = draft.entries.filter((e, i) => takeRecycled === true || !draft.recycledFlags[i]);
+    return vault.importWithTags(chosen, { keep: keepTags !== false, extra: typeof extraTag === 'string' ? extraTag : '' }).filter(Boolean);
+  }
+
+  /**
+   * The preview of the parsed import (again after a choice changed, without the file again) →
+   * { source, counts, duplicates, recycled, tagsFrom, tags: { tags: [{ tag, count }], tagged, untagged },
+   *   preview: [{ index, type, title, username, host, hasPassword, hasTotp, duplicate, tags }] } — no secrets.
+   * opts: { vaultId?, keepTags?, extraTag?, takeRecycled? } (see _importList).
+   */
+  async importPreview({ vaultId = null, keepTags = true, extraTag = '', takeRecycled = false } = {}) {
     await this._ensureLoaded();
     this._needKeys();
     const draft = this._importDraft;
     if (!draft) throw fail('no_import');
+    const list = this._importList({ keepTags, extraTag, takeRecycled });
+    // what the file brings, without the extra tag (the preview's "Ordner/Gruppen werden zu Tags")
+    const brought = vault.importTags(this._importList({ keepTags: true, extraTag: '', takeRecycled }));
+    const existing = this._entries.filter((e) => !e.trashed && (!vaultId || e.vaultId === vaultId)).map((e) => e.data);
+    const flags = vault.duplicateFlags(list, existing);
+    return {
+      source: draft.source,
+      counts: vault.importCounts(list),
+      duplicates: flags.filter(Boolean).length,
+      recycled: draft.recycledFlags.filter(Boolean).length,
+      tagsFrom: draft.tagsFrom.slice(),
+      tags: brought,
+      preview: list.map((e, index) => ({
+        index, type: e.type, title: e.title, username: vault.entryUsername(e), host: e.urls.map(vault.urlHost).find(Boolean) || null,
+        hasPassword: !!(e.fields.password || e.fields.secret), hasTotp: !!(e.fields.totp), duplicate: flags[index],
+        tags: vault.entryTags(e),
+      })),
+    };
+  }
+
+  /**
+   * The parsed import into `vaultId` (duplicates left out unless skipDuplicates: false; the preview's choices
+   * keepTags, extraTag, takeRecycled) → { saved, skipped }. Duplicates are found without tags and never pass
+   * their tags on to the entries already there.
+   */
+  async importSave(vaultId, { skipDuplicates = true, keepTags = true, extraTag = '', takeRecycled = false } = {}) {
+    await this._ensureLoaded();
+    this._needKeys();
+    const draft = this._importDraft;
+    if (!draft) throw fail('no_import');
+    const all = this._importList({ keepTags, extraTag, takeRecycled });
     const existing = this._entries.filter((e) => !e.trashed && e.vaultId === vaultId).map((e) => e.data);
-    const list = skipDuplicates ? vault.withoutDuplicates(draft.entries, existing).keep : draft.entries;
+    const list = skipDuplicates ? vault.withoutDuplicates(all, existing).keep : all;
     const saved = await this.saveMany(vaultId, list);
     this._importDraft = null;
     return { saved, skipped: draft.entries.length - saved };
+  }
+
+  // ── Tags (plugin 1.7.0) ──────────────────────────────────
+
+  /**
+   * "Tags verwalten": every tag of the entries outside the trash → { tags: [{ tag, key, count, vaults: { vaultId: n },
+   * canChange }], tagged, untagged } (canChange: it is in a vault one may write).
+   */
+  async tags() {
+    await this._ensureLoaded();
+    this._needKeys();
+    const live = this._entries.filter((e) => !e.trashed).map(vault.entrySummary);
+    const writable = new Set(this._state.vaults.filter(vault.canWrite).map((v) => v.id));
+    const tagged = live.filter((e) => e.tags.length).length;
+    return {
+      tags: vault.tagIndex(live).map((it) => ({ ...it, canChange: Object.keys(it.vaults).some((vid) => writable.has(vid)) })),
+      tagged,
+      untagged: live.length - tagged,
+    };
+  }
+
+  /**
+   * Renames tag `from` to `to` (onto an existing name: merged) or removes it (`to` null) in every vault one may write,
+   * or only in `scope`; entries in the trash change too (a restored entry shows no old name). Read-only vaults and
+   * entries of a later format are left out and counted. dryRun: only what it would do (the dialog's text).
+   * → { count, byVault: { vaultId: n }, kept: { vaultId: n }, locked, merge, saved, queued, failed }.
+   * Each changed entry is a new version on the server (its history keeps the last 10).
+   */
+  async retag({ from, to = null, scope = null, dryRun = false } = {}) {
+    await this._ensureLoaded();
+    this._needKeys();
+    if (typeof from !== 'string' || (to !== null && typeof to !== 'string')) throw fail('invalid');
+    if (scope !== null && !this._vault(scope)) throw fail('not_found');
+    const writable = this._state.vaults.filter(vault.canWrite).map((v) => v.id);
+    const plan = vault.retagPlan(this._entries, { from, to, writable, scope });
+    if (!plan) throw fail('invalid');
+    const byVault = {};
+    for (const c of plan.changes) byVault[c.vaultId] = (byVault[c.vaultId] || 0) + 1;
+    const info = { count: plan.changes.length, byVault, kept: plan.kept, locked: plan.locked, merge: plan.merge };
+    if (dryRun || !plan.changes.length) return { ...info, saved: 0, queued: 0, failed: 0 };
+    await this._ready;
+    const res = await this._exclusive(() => this._retagLocked(plan.changes, from, to));
+    if (res.queued) this.syncSoon();
+    return { ...info, ...res };
+  }
+
+  /**
+   * The saves of retag(): sent right away in batches ≤ 48 KB / ≤ 100 entries, each on top of the revision it was
+   * changed from. A conflict (changed elsewhere meanwhile) takes the server's version, changes it again and sends it
+   * once more; stale_key fetches the vault's new key first. What still fails is counted. An entry with an unsent
+   * change and everything after a network failure go to the outbox (offline: sent with the next sync).
+   */
+  async _retagLocked(changes, from, to) {
+    const keys = this._keys;
+    let saved = 0;
+    let queued = 0;
+    let failed = 0;
+    const enqueue = (save) => {
+      this._setState(vault.queueSave(this._state, save));
+      queued++;
+    };
+    const encrypt = (c) => {
+      const v = this._vault(c.vaultId);
+      const q = this._state.outbox.find((o) => o.id === c.id);
+      try {
+        return v && vault.canWrite(v) ? { save: this._encryptSave(v, c.id, q ? q.baseRev : c.rev, c.data), queued: !!q } : null;
+      } catch {
+        return null;
+      }
+    };
+    let todo = changes;
+    for (let round = 0; round < 2 && todo.length; round++) {
+      if (this._keys !== keys) throw fail('locked');
+      const direct = [];
+      for (const c of todo) {
+        const x = encrypt(c);
+        if (!x || !x.save) failed++;
+        else if (x.queued) enqueue(x.save); // its earlier change is still unsent: this one goes on top of it
+        else direct.push(x.save);
+      }
+      const redo = [];
+      let stale = false;
+      let offline = false;
+      for (const batch of vault.batches(direct)) {
+        if (offline) {
+          batch.forEach(enqueue);
+          continue;
+        }
+        if (this._keys !== keys) throw fail('locked');
+        let results;
+        try {
+          results = vault.parseSaveResults(await this._req('POST', 'items', { body: { items: batch, device: this.deviceName } }));
+        } catch (err) {
+          if (!(err && err.transient)) throw err;
+          offline = true;
+          batch.forEach(enqueue);
+          continue;
+        }
+        if (!results) throw fail('invalid_answer');
+        const byId = new Map(results.map((r) => [r.id, r]));
+        for (const sent of batch) {
+          const r = byId.get(sent.id);
+          const echoed = !!r && !r.ok && r.code === 'conflict' && !!r.current && r.current.blob === sent.blob;
+          if (r && (r.ok || echoed)) saved++;
+          else if (r && round === 0 && r.code === 'conflict' && r.current) redo.push(sent.id);
+          else if (r && round === 0 && r.code === 'stale_key') {
+            stale = true;
+            redo.push(sent.id);
+          } else failed++;
+        }
+        // like a key change: a conflict takes the server's version, no copy "(Konflikt)"
+        this._applyResults(batch, results, { rekey: true });
+      }
+      if (!redo.length) break;
+      if (stale && !(await this._pull(null, this._state.seq))) throw fail('no_account');
+      this._rebuild();
+      todo = [];
+      for (const id of redo) {
+        const e = this._entries.find((x) => x.id === id);
+        // gone, or no longer carrying the tag (changed elsewhere): nothing left to do
+        const data = e ? vault.retagEntry(e.data, from, to) : null;
+        if (data) todo.push({ id, vaultId: e.vaultId, rev: e.rev, data });
+      }
+    }
+    this._rebuild();
+    this._emit();
+    return { saved, queued, failed };
   }
 
   // ── Generator, 2FA codes, clipboard ──────────────────────
@@ -1996,8 +2160,8 @@ class VaultService extends EventEmitter {
   /**
    * Turns what noteSecrets() found into API keys. mode 'new': one new entry per pick in the note's vault, and with
    * `remove` the picked lines leave the note (its earlier version stays in the history). mode 'replace': the note
-   * itself becomes the API key (one pick), the other lines stay its note. picks: [{ index, title?, service? }]
-   * → { created, ids }.
+   * itself becomes the API key (one pick), the other lines stay its note. New API keys take the note's tags.
+   * picks: [{ index, title?, service? }] → { created, ids }.
    */
   async convertNote(id, { mode = 'new', picks = [], remove = true } = {}) {
     await this._ensureLoaded();
@@ -2030,8 +2194,10 @@ class VaultService extends EventEmitter {
       return { created: 0, ids: [e.id] };
     }
     const ids = [];
+    // 1.7.0: the new API keys take the note's tags
+    const tags = vault.entryTags(e.data);
     for (const c of chosen) {
-      const r = await this.save({ vaultId: e.vaultId, data: { v: 1, type: 'apikey', title: c.title || c.it.title || c.it.service || 'API-Key', fields: fieldsOf(c) } });
+      const r = await this.save({ vaultId: e.vaultId, data: { v: 1, type: 'apikey', title: c.title || c.it.title || c.it.service || 'API-Key', fields: fieldsOf(c), ...(tags.length ? { tags } : {}) } });
       ids.push(r.id);
     }
     if (remove) {

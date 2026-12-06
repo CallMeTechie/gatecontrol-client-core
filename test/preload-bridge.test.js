@@ -122,10 +122,10 @@ describe('createBridgeApi', () => {
       'vault:addMember', 'vault:changePassword', 'vault:check', 'vault:completeRecovery', 'vault:convert-note', 'vault:copy', 'vault:createVault',
       'vault:deleteAccount', 'vault:deleteVault', 'vault:detect', 'vault:emergency', 'vault:emergencyAdd', 'vault:emergencyOpen',
       'vault:emergencyRemove', 'vault:emergencyStep', 'vault:entries', 'vault:entry', 'vault:generate', 'vault:hello:check',
-      'vault:hello:set', 'vault:history', 'vault:import:parse', 'vault:import:save', 'vault:lock', 'vault:match', 'vault:note-secrets', 'vault:notices:clear', 'vault:people', 'vault:purge',
-      'vault:recover', 'vault:removeMember', 'vault:renameVault', 'vault:restore', 'vault:save', 'vault:setRole',
+      'vault:hello:set', 'vault:history', 'vault:import:parse', 'vault:import:preview', 'vault:import:save', 'vault:lock', 'vault:match', 'vault:note-secrets', 'vault:notices:clear', 'vault:people', 'vault:purge',
+      'vault:recover', 'vault:removeMember', 'vault:renameVault', 'vault:restore', 'vault:retag', 'vault:save', 'vault:setRole',
       'vault:settings:get', 'vault:settings:set', 'vault:setup', 'vault:setup:cancel', 'vault:setup:confirm', 'vault:status',
-      'vault:strength', 'vault:sync', 'vault:totp', 'vault:totp-qr', 'vault:touch', 'vault:trash', 'vault:unlock', 'vault:unlockHello',
+      'vault:strength', 'vault:sync', 'vault:tags', 'vault:totp', 'vault:totp-qr', 'vault:touch', 'vault:trash', 'vault:unlock', 'vault:unlockHello',
       'vault:unlockRemembered', 'vault:vaults', 'vault:wifi-qr', 'vault:wifi-scan', 'vault:wifi-share', 'vault:wifi-share-end', 'vault:wifi-shares',
       'wireguard:check',
     ]);

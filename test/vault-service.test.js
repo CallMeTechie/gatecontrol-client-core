@@ -856,3 +856,195 @@ describe('vault:* IPC', () => {
     assert.ok(!Object.keys(handlers).some((c) => c.startsWith('vault:')));
   });
 });
+
+describe('VaultService: tags (plugin 1.7.0)', () => {
+  const tagged = (title, tags, extra = {}) => ({ type: 'login', title, fields: { username: 'anna', password: 'Geheim-123!' }, tags, ...extra });
+  const tagsOf = async (s, id) => (await s.entry(id)).data.tags;
+
+  async function family() {
+    const srv = vaultServer();
+    const anna = device(srv, 2, 'anna');
+    const marc = device(srv, 3, 'marc');
+    const lena = device(srv, 4, 'lena');
+    await setUp(anna);
+    await setUp(marc);
+    await setUp(lena);
+    const fam = await anna.createVault('Familie');
+    await anna.addMember(fam.id, 3, 'write');
+    await anna.addMember(fam.id, 4, 'read');
+    return { srv, anna, marc, lena, fam };
+  }
+
+  it('saved normalised, no key without tags; summaries carry them; an older entry keeps a later format', async () => {
+    const srv = vaultServer();
+    const a = device(srv, 2);
+    await setUp(a);
+    const { id } = await a.save({ vaultId: personal(a), data: tagged('Bank', ['#bank', 'Finanzen', 'Bank', 'Zeile\nzwei']) });
+    const { id: none } = await a.save({ vaultId: personal(a), data: tagged('Ohne', []) });
+    assert.deepEqual(await tagsOf(a, id), ['bank', 'Finanzen', 'Zeile zwei']);
+    assert.ok(!Object.prototype.hasOwnProperty.call((await a.entry(none)).data, 'tags'), 'never []');
+    const { id: later } = await a.save({ vaultId: personal(a), data: tagged('Später', ['Bank', { name: 'Arbeit', color: 'red' }]) });
+    assert.deepEqual(await tagsOf(a, later), ['Bank', { name: 'Arbeit', color: 'red' }], 'kept as it is');
+    const list = (await a.entries()).entries;
+    assert.deepEqual(list.map((e) => [e.title, e.tags]), [['Bank', ['bank', 'Finanzen', 'Zeile zwei']], ['Ohne', []], ['Später', ['Bank']]]);
+  });
+
+  it('tags(): the entries outside the trash, per vault; retag across the vaults one may write, the trash too', async () => {
+    const { srv, anna, marc, lena, fam } = await family();
+    const p1 = (await anna.save({ vaultId: personal(anna), data: tagged('Konto', ['Bank', 'Finanzen']) })).id;
+    const p2 = (await anna.save({ vaultId: personal(anna), data: tagged('Alt', ['bank']) })).id;
+    const f1 = (await anna.save({ vaultId: fam.id, data: tagged('Netflix', ['Streaming']) })).id;
+    const f2 = (await anna.save({ vaultId: fam.id, data: tagged('Familienkonto', ['Bank']) })).id;
+    await anna.sync();
+    await anna.trash(p2);
+
+    const t = await anna.tags();
+    assert.deepEqual(t.tags.map((x) => [x.tag, x.count, x.vaults, x.canChange]), [
+      ['Bank', 2, { [personal(anna)]: 1, [fam.id]: 1 }, true], ['Finanzen', 1, { [personal(anna)]: 1 }, true], ['Streaming', 1, { [fam.id]: 1 }, true],
+    ]);
+    assert.deepEqual([t.tagged, t.untagged], [3, 0]);
+
+    // Lena may only read "Familie": the tag stays there, named in the plan
+    await lena.sync();
+    const lt = await lena.tags();
+    assert.deepEqual(lt.tags.map((x) => [x.tag, x.canChange]), [['Bank', false], ['Streaming', false]]);
+    const lp = await lena.retag({ from: 'Bank', to: 'Geld', dryRun: true });
+    assert.deepEqual([lp.count, lp.kept], [0, { [fam.id]: 1 }]);
+
+    const dry = await anna.retag({ from: 'bank', to: 'Geld', dryRun: true });
+    assert.deepEqual([dry.count, dry.byVault, dry.merge, dry.saved], [3, { [personal(anna)]: 2, [fam.id]: 1 }, false, 0]);
+    assert.equal(srv.items.get(p1).rev, 1, 'a dry run changes nothing');
+    const one = await anna.retag({ from: 'Bank', to: 'Geld', scope: fam.id, dryRun: true });
+    assert.deepEqual(one.byVault, { [fam.id]: 1 });
+
+    const r = await anna.retag({ from: 'bank', to: 'Geld' });
+    assert.deepEqual([r.count, r.saved, r.queued, r.failed], [3, 3, 0, 0]);
+    assert.deepEqual(await tagsOf(anna, p1), ['Finanzen', 'Geld']);
+    assert.deepEqual(await tagsOf(anna, p2), ['Geld'], 'the trash changes too');
+    assert.equal((await anna.entries({ trash: true })).entries[0].trashed, true, 'and stays in the trash');
+    assert.equal(srv.items.get(f2).rev, 2, 'a new version');
+    assert.equal(srv.items.get(f1).rev, 1, 'untouched');
+    assert.equal(anna.status().pending, 0);
+    assert.equal((await anna.history(p1)).length, 1, 'the earlier version stays in the history');
+    await marc.sync();
+    assert.deepEqual(await tagsOf(marc, f2), ['Geld']);
+
+    // onto an existing name: merged; removing leaves no key
+    const m = await anna.retag({ from: 'Finanzen', to: 'geld', dryRun: true });
+    assert.equal(m.merge, true);
+    await anna.retag({ from: 'Finanzen', to: 'geld' });
+    assert.deepEqual(await tagsOf(anna, p1), ['geld'], 'the name as given (the page passes canonicalTag)');
+    await anna.retag({ from: 'Geld', to: null, scope: personal(anna) });
+    assert.equal(await tagsOf(anna, p1), undefined);
+    assert.deepEqual(await tagsOf(anna, f2), ['Geld'], 'scope: only that vault');
+    await assert.rejects(anna.retag({ from: '#', to: 'x' }), code('invalid'));
+    await assert.rejects(anna.retag({ from: 'Geld', to: ' , ' }), code('invalid'));
+    await assert.rejects(anna.retag({ from: 'Geld', to: 'x', scope: 'Zz9999999999999999999z' }), code('not_found'));
+    assert.ok(!(await titles(anna)).some((x) => x.includes('Konflikt')));
+  });
+
+  it('retag: a conflict takes the other version and changes it again (no copy); offline it waits in the outbox', async () => {
+    const { srv, anna, marc, fam } = await family();
+    const id = (await anna.save({ vaultId: fam.id, data: tagged('Router', ['Netz']) })).id;
+    await anna.sync();
+    await marc.sync();
+    // Marc changes it meanwhile; Anna's copy still has revision 1
+    await marc.save({ id, vaultId: fam.id, data: tagged('Router neu', ['Netz', 'Keller']) });
+    await marc.sync();
+    const r = await anna.retag({ from: 'Netz', to: 'Netzwerk' });
+    assert.deepEqual([r.saved, r.failed], [1, 0]);
+    assert.equal(srv.items.get(id).rev, 3);
+    assert.deepEqual([(await anna.entry(id)).title, await tagsOf(anna, id)], ['Router neu', ['Keller', 'Netzwerk']]);
+    assert.deepEqual(await titles(anna), ['Router neu'], 'no copy "(Konflikt)"');
+    assert.deepEqual(anna.status().notices, []);
+
+    srv.offline = true;
+    const off = await anna.retag({ from: 'Keller', to: 'Haus' });
+    assert.deepEqual([off.saved, off.queued, off.failed], [0, 1, 0]);
+    assert.equal(anna.status().pending, 1);
+    assert.deepEqual(await tagsOf(anna, id), ['Haus', 'Netzwerk'], 'shown at once');
+    // changed once more while offline: on top of the queued save
+    await anna.retag({ from: 'Haus', to: 'Garage' });
+    assert.equal(anna.status().pending, 1);
+    srv.offline = false;
+    await anna.sync();
+    assert.equal(anna.status().pending, 0);
+    await marc.sync();
+    assert.deepEqual(await tagsOf(marc, id), ['Garage', 'Netzwerk']);
+  });
+
+  it('import: folders / groups become tags; the choices of the preview; KeePass\'s recycle bin left out unless chosen', async () => {
+    const srv = vaultServer();
+    const a = device(srv, 2);
+    await setUp(a);
+    const csv = '"Group","Title","Username","Password","URL","Notes","TOTP"\n'
+      + '"Root/Internet/Mail","Mail","anna","Mail-Geheim-1","https://mail.example","",""\n'
+      + '"Root","Wurzel","anna","Wurzel-Geheim-2","","",""\n'
+      + '"Root/Recycle Bin/Alt","Weg","anna","Weg-Geheim-3","","",""\n';
+    const p = await a.importParse(csv, { vaultId: personal(a) });
+    assert.equal(p.source, 'KeePass');
+    assert.deepEqual([p.counts.total, p.recycled, p.tagsFrom], [2, 1, ['groups']]);
+    assert.deepEqual(p.tags, { tags: [{ tag: 'Internet/Mail', count: 1 }], tagged: 1, untagged: 1 });
+    assert.deepEqual(p.preview.map((x) => [x.title, x.tags]), [['Mail', ['Internet/Mail']], ['Wurzel', []]]);
+    assert.ok(!JSON.stringify(p).includes('Geheim'));
+    const all = await a.importPreview({ vaultId: personal(a), takeRecycled: true, keepTags: false, extraTag: '#Import 06.12.2026' });
+    assert.deepEqual(all.preview.map((x) => [x.title, x.tags]), [['Mail', ['Import 06.12.2026']], ['Wurzel', ['Import 06.12.2026']], ['Weg', ['Import 06.12.2026']]]);
+    assert.deepEqual(all.tags.tags.map((x) => x.tag), ['Alt', 'Internet/Mail'], 'what the file brings (the bin\'s rest too)');
+    assert.deepEqual(await a.importSave(personal(a), { extraTag: 'Import' }), { saved: 2, skipped: 1 });
+    const list = (await a.entries()).entries;
+    assert.deepEqual(list.map((e) => [e.title, e.tags]), [['Mail', ['Import', 'Internet/Mail']], ['Wurzel', ['Import']]]);
+    // duplicates are found without tags and pass none on
+    await a.importParse(csv);
+    assert.deepEqual(await a.importSave(personal(a), { takeRecycled: true }), { saved: 1, skipped: 2 });
+    assert.deepEqual((await a.entries()).entries.map((e) => [e.title, e.tags]), [['Mail', ['Import', 'Internet/Mail']], ['Weg', ['Alt']], ['Wurzel', ['Import']]]);
+    await assert.rejects(a.importPreview(), code('no_import'));
+  });
+
+  it('emergency view: the summaries carry the tags (read-only)', async () => {
+    const srv = vaultServer();
+    const anna = device(srv, 2, 'anna');
+    const marc = device(srv, 3, 'marc');
+    await setUp(anna);
+    await setUp(marc);
+    await anna.save({ vaultId: personal(anna), data: tagged('Testament', ['Familie', 'Wichtig']) });
+    await anna.sync();
+    const e = await anna.emergencyAdd(3, 48);
+    await marc.emergencyStep(e.id, 'request');
+    await anna.emergencyStep(e.id, 'approve');
+    const view = await marc.emergencyOpen(e.id);
+    assert.deepEqual(view.entries.map((x) => x.tags), [['Familie', 'Wichtig']]);
+    assert.deepEqual(vault.tagIndex(view.entries).map((x) => x.tag), ['Familie', 'Wichtig']);
+  });
+
+  it('IPC: vault:tags, vault:retag, vault:import:preview — arguments checked', async () => {
+    const srv = vaultServer();
+    const s = device(srv, 2, 'pc');
+    const handlers = {};
+    registerBaseHandlers({ handle: (c, fn) => { handlers[c] = fn; }, on() {} }, {
+      app: { getVersion: () => '1.0.0' }, dialog: {}, getMainWindow: () => null, store: { get() {}, set() {}, store: {} },
+      wgService: {}, apiClient: {}, killSwitch: {}, log, connectTunnel() {}, disconnectTunnel() {}, toggleKillSwitch() {},
+      installUpdate() {}, getTunnelState: () => ({}), wgConfigFile: 'wg.conf', vault: s,
+    });
+    const call = (ch, arg) => handlers[ch](null, arg);
+    await setUp(s);
+    const pv = personal(s);
+    await call('vault:save', { vaultId: pv, data: tagged('A', ['Bank']) });
+    assert.deepEqual((await call('vault:tags')).tags.map((x) => x.tag), ['Bank']);
+    assert.equal((await call('vault:retag', { from: 42, to: 'x' })).code, 'invalid');
+    assert.equal((await call('vault:retag', { from: 'Bank', to: 5 })).code, 'invalid');
+    assert.equal((await call('vault:retag', { from: 'Bank', to: 'x', scope: '../x' })).code, 'invalid');
+    assert.equal((await call('vault:retag', { from: 'Bank', to: 'x'.repeat(201) })).code, 'invalid');
+    assert.equal((await call('vault:retag', { from: 'Bank', to: 'Geld', dryRun: true })).count, 1);
+    const r = await call('vault:retag', { from: 'Bank', to: 'Geld' });
+    assert.deepEqual([r.ok, r.saved], [true, 1]);
+    assert.equal((await call('vault:retag', { from: 'Geld' })).saved, 1, 'no `to`: removed');
+    assert.equal((await call('vault:import:preview', {})).code, 'no_import');
+    const csv = 'Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes\nBank,https://bank.example,anna,pw,,,,"Bank; Finanzen",\n';
+    assert.equal((await call('vault:import:parse', { text: csv, extraTag: 7 })).code, 'invalid');
+    const p = await call('vault:import:parse', { text: csv, vaultId: pv });
+    assert.deepEqual([p.tagsFrom, p.preview[0].tags], [['tags'], ['Bank', 'Finanzen']]);
+    assert.deepEqual((await call('vault:import:preview', { keepTags: false, extraTag: 'Neu' })).preview[0].tags, ['Neu']);
+    assert.equal((await call('vault:import:save', { vaultId: pv, keepTags: false })).saved, 1);
+    assert.deepEqual((await call('vault:entries')).entries.find((e) => e.title === 'Bank').tags, []);
+  });
+});
