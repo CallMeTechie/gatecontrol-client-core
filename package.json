@@ -16,7 +16,7 @@
     "jsqr": "1.4.0",
     "koffi": "^3.5.0",
     "libsodium-wrappers-sumo": "0.8.4",
-    "unpdf": "2.2.3"
+    "unpdf": "3.0.0"
   },
   "devDependencies": {
     "qrcode-generator": "2.0.4"
