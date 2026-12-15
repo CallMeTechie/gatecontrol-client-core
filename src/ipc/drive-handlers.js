@@ -109,7 +109,7 @@
  *   drive:ops:check       ({ op: 'move'|'copy'|'trash', ids, target? }) → { ok, bulk, local, files, folders, bytes,
  *                         conflicts, blocked }                                          Drive 1.12 'bulk'
  *   drive:ops:start       ({ op, ids, target?, onConflict?: 'version'|'rename'|'skip', meta?: { name, count, target,
- *                         parents } }) → { ok, op }   (a row of the transfer list; event drive:op when it ends)
+ *                         parents, forGood? } }) → { ok, op }   (a row of the transfer list; event drive:op when it ends)
  *   drive:ops:cancel      ({ id }) → { ok, op }
  *   drive:ops:undo        ({ id }) → { ok, op }                                     until op.undoUntil
  *   drive:zip             ({ ids, name? }) → { ok, path } | { ok: false, cancelled }  Drive 1.12 'zip' ("Speichern unter …")
@@ -517,8 +517,9 @@ function registerDriveHandlers(handle, { drive: s, sync = null, maps = null, str
     if ((a.op === 'move' || a.op === 'copy') && !isId(a.target)) return invalid();
     if (!(a.onConflict === undefined || a.onConflict === null || ['version', 'rename', 'skip'].includes(a.onConflict))) return invalid();
     const m = obj(a.meta);
-    if (!optStr(m.name, 255) || !optStr(m.target, 2000) || !(m.count === undefined || m.count === null || (Number.isSafeInteger(m.count) && m.count >= 0)) || !(m.parents === undefined || m.parents === null || (Array.isArray(m.parents) && m.parents.length <= 100 && m.parents.every(isId)))) return invalid();
-    return s.opsStart({ op: a.op, ids: a.ids, target: a.target || null, onConflict: a.onConflict || null, meta: { name: m.name || null, count: m.count || null, target: m.target || null, parents: m.parents || [] } });
+    if (!optStr(m.name, 255) || !optStr(m.target, 2000) || !(m.count === undefined || m.count === null || (Number.isSafeInteger(m.count) && m.count >= 0)) || !(m.parents === undefined || m.parents === null || (Array.isArray(m.parents) && m.parents.length <= 100 && m.parents.every(isId))) || !(m.forGood === undefined || m.forGood === null || typeof m.forGood === 'boolean')) return invalid();
+    // Drive 1.37 'vaultPurge': forGood (nodes of a vault, gone for good) must reach the job's row — the bar says „endgültig gelöscht“, no "Rückgängig"
+    return s.opsStart({ op: a.op, ids: a.ids, target: a.target || null, onConflict: a.onConflict || null, meta: { name: m.name || null, count: m.count || null, target: m.target || null, parents: m.parents || [], ...(a.op === 'trash' && m.forGood === true ? { forGood: true } : {}) } });
   }));
   handle('drive:ops:cancel', wrap(async (a) => (isOpId(a.id) ? s.opCancel(String(a.id)) : invalid())));
   handle('drive:ops:undo', wrap(async (a) => (isOpId(a.id) ? s.opUndo(String(a.id)) : invalid())));
