@@ -103,6 +103,12 @@
  *   The cache on this PC (opened files, previews; never vault keys or uploads still running): cacheInfo() /
  *   clearCache().
  *
+ * - Drive 1.35 'vaultDelete' ("Tresor löschen"): what goes and how this PC may delete it (vaultDeleteInfo: its device
+ *   with a proof of a server challenge while unlocked, the recovery key, or as the area's manager when no device is
+ *   approved any more), then at once and for good (vaultDelete; refused with the folders of „Nur auf diesem Gerät“).
+ *   After it — and on the live event `vault` 'deleted' from elsewhere — the vault's keys, names, viewers, decrypted
+ *   copies and waiting uploads go on this PC (_vaultGone).
+ *
  * - Drive 1.12 'bulk' / 'zip' / 'multiLink' (the selection of many files and folders, services/drive-ops.js): what
  *   a job would do (conflicts, what cannot go), the job itself (move, copy, into the trash) as a row of the transfer
  *   list that runs on in the server, "Abbrechen", "Rückgängig"; older Drives: move and trash as a loop of single
@@ -280,6 +286,7 @@ class DriveService extends EventEmitter {
     this._vaultActive = 0;          // vault uploads / downloads running (the lock's time without use waits)
     this.vault = new DriveVault({ api: this.api, store, protect, scope: () => this._scopeNow(), deviceName, log: this.log, now, isUnlocked: () => this.vaultLock.isUnlocked() });
     this._vaultOpened = new Map();  // a decrypted file's folder → its removal timer
+    this._vaultOpenedIn = new Map(); // a decrypted file's folder → its vault id (Drive 1.35: removed when it is deleted)
     // Drive plugin 1.22: the viewer of vault files — ciphertext on the disk, plaintext only in memory (gcvault:)
     this.vaultViews = new DriveVaultViews({ dir: () => path.join(this.tempDir(), 'vault-view'), log: this.log });
     this._vaultSweep = null;        // the running sweep of the vault's temp folders (_sweepVaultTemp)
@@ -340,7 +347,10 @@ class DriveService extends EventEmitter {
         } else if (ev.data.type === 'vault') {
           // Drive 1.9: a request, an approval, a new key of a vault folder
           this.vault.onEvent(d);
-          this.emit('vault', vaultEvent(d));
+          // Drive 1.35: deleted (here or elsewhere) — its keys, decrypted copies, viewers and uploads go
+          const e = vaultEvent(d);
+          if (e.vault && e.event === 'deleted') this._vaultGone(e.vault).catch(() => {});
+          this.emit('vault', e);
         }
       };
       pc.on('hello', onHello);
@@ -397,7 +407,8 @@ class DriveService extends EventEmitter {
     if (entry.topic === DEADLINE_TOPIC && drive.posId(d.node)) {
       return { kind: 'deadline', nodeId: drive.posId(d.node), deadlineId: drive.posId(d.deadline), areaId: drive.areaIdOf(d.area) };
     }
-    if (entry.topic === VAULT_TOPIC && drive.vaultIdOf(d.vault)) {
+    // Drive 1.35: „Tresor wurde gelöscht“ has nothing to open
+    if (entry.topic === VAULT_TOPIC && drive.vaultIdOf(d.vault) && d.event !== 'deleted') {
       return { kind: 'vault', vaultId: d.vault, nodeId: drive.posId(d.node), areaId: drive.areaIdOf(d.area), event: typeof d.event === 'string' ? d.event.slice(0, 20) : null };
     }
     return null;
@@ -831,6 +842,7 @@ class DriveService extends EventEmitter {
     this.vaultViews.closeAll().catch(() => {});
     for (const t of this._vaultOpened.values()) clearTimeout(t);
     this._vaultOpened.clear();
+    this._vaultOpenedIn.clear();
     const dir = path.join(this.tempDir(), 'vault');
     fs.promises.readdir(dir).then((names) => {
       for (const n of names) {
@@ -916,6 +928,101 @@ class DriveService extends EventEmitter {
     });
   }
 
+  // ── "Tresor löschen" (Drive 1.35, 'vaultDelete') ───────
+
+  /**
+   * What "Tresor löschen …" shows first → { ok, summary, how, name, blocked } — `how`: 'device' (this PC is approved
+   * and the vaults are unlocked: its name is typed, `name`; null when it does not decrypt), 'unlock' (approved, but
+   * locked: Windows Hello first, then ask again), 'manage' (no device approved any more, the person manages the area:
+   * „LÖSCHEN“), 'recovery' (the recovery key), null (not allowed). `blocked`: the folders of „Nur auf diesem Gerät“
+   * that stop it ([{ nodeId, name, deviceName, platform, state }]; name null without a key here).
+   */
+  async vaultDeleteInfo(vaultId) {
+    return this._run(async () => {
+      await this._feature('vaultDelete');
+      const summary = await this.api.vaultSummary(vaultId);
+      const device = summary.ways.includes('device') ? await this.vault.deviceState(vaultId).catch(() => 'none') : 'none';
+      let how = null;
+      let name = null;
+      if (device === 'approved' && this.vaultLock.isUnlocked()) {
+        await this.vault.open(vaultId).catch(() => null);
+        name = this.vault.isOpen(vaultId) ? await this._vaultName(vaultId).catch(() => null) : null;
+        how = 'device';
+      } else if (device === 'approved') how = 'unlock';
+      else if (summary.ways.includes('manage')) how = 'manage';
+      else if (summary.ways.includes('recovery')) how = 'recovery';
+      const { local, ...rest } = summary;
+      return { ok: true, summary: rest, how, name, blocked: this._vaultBlocking(vaultId, local) };
+    });
+  }
+
+  /**
+   * "Endgültig löschen": the vault at once and for good → { ok, vaultId, nodeId, files, folders, bytes, via } — via
+   * 'device' (this PC's proof of a fresh challenge; only while unlocked), 'recovery' (`recoveryKey`: the typed text)
+   * or 'manage'. Folders of „Nur auf diesem Gerät“: { ok: false, code: 'local_only', blocked } (nothing deleted).
+   * Afterwards everything of the vault on this PC goes (_vaultGone).
+   */
+  async vaultDelete(vaultId, { via, recoveryKey = null } = {}) {
+    return this._run(async () => {
+      await this._feature('vaultDelete');
+      let body;
+      if (via === 'device') body = await this.vault.deleteProof(vaultId);
+      else if (via === 'recovery') body = { recoveryAuth: await this.vault.recoveryProof(recoveryKey) };
+      else if (via === 'manage') body = {};
+      else throw new DriveError('invalid way', { code: 'invalid' });
+      let r;
+      try {
+        r = await this.api.deleteVault(vaultId, body);
+      } catch (err) {
+        const b = err && err.status === 409 && err.code === 'local_only' ? err.body : null;
+        if (b && Array.isArray(b.folders)) return { ok: false, code: 'local_only', blocked: this._vaultBlocking(vaultId, drive.vaultBlockingList(b.folders)) };
+        throw err;
+      }
+      await this._vaultGone(vaultId);
+      return { ok: true, ...r };
+    });
+  }
+
+  /** The decrypted name of a vault (its keys here), else null. */
+  async _vaultName(vaultId) {
+    return this.vault.view(await this.api.vault(vaultId)).name;
+  }
+
+  /** Blocking folders for the page: their names decrypted where the vault's keys are here. */
+  _vaultBlocking(vaultId, list) {
+    return (list || []).map((f) => ({
+      nodeId: f.nodeId,
+      name: f.nameCipher && f.nodeId ? this.vault.nameOf({ id: f.nodeId, encrypted: true, vaultId, nameCipher: f.nameCipher }) : null,
+      deviceName: f.deviceName,
+      platform: f.platform,
+      state: f.state,
+    }));
+  }
+
+  /**
+   * A vault is gone (deleted here or elsewhere): its keys and names forgotten, its viewers closed, the decrypted copies
+   * of its files removed (later while a program holds one), its uploads still waiting cancelled.
+   */
+  async _vaultGone(vaultId) {
+    this.vault.drop(vaultId);
+    this._vaultRoots.delete(vaultId);
+    await this.vaultViews.closeVault(vaultId).catch(() => {});
+    for (const [dir, vid] of [...this._vaultOpenedIn]) {
+      if (vid !== vaultId) continue;
+      clearTimeout(this._vaultOpened.get(dir));
+      this._vaultOpened.delete(dir);
+      try {
+        await fs.promises.rm(dir, { recursive: true, force: true });
+        this._vaultOpenedIn.delete(dir);
+      } catch {
+        this._forgetOpened(dir, VAULT_OPEN_RETRY_MS);
+      }
+    }
+    let n = 0;
+    for (const job of [...this._jobs.values()]) if (job.vault === vaultId) n += this._cancelJob(job);
+    if (n) this._emitTransfers(true);
+  }
+
   /** A folder in a vault (the top one of an uploaded folder: a free name) → node with its name. */
   async _vaultMkdir(vaultId, parentId, name, { free = false } = {}) {
     let n = name;
@@ -966,6 +1073,7 @@ class DriveService extends EventEmitter {
       this._vaultOpened.delete(dir);
       try {
         await fs.promises.rm(dir, { recursive: true, force: true });
+        this._vaultOpenedIn.delete(dir);
       } catch {
         this._forgetOpened(dir, VAULT_OPEN_RETRY_MS);
       }
@@ -2778,6 +2886,7 @@ class DriveService extends EventEmitter {
       throw err;
     }
     this._forgetOpened(dir);
+    this._vaultOpenedIn.set(dir, node.vaultId);
     const err = await this.shell.openPath(file);
     if (err) {
       this.log.warn(`Opening a Drive vault file failed: ${err}`);

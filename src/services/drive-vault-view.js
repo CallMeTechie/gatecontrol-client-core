@@ -123,7 +123,7 @@ class DriveVaultViews {
   constructor({ dir, log = null } = {}) {
     this.dir = dir;
     this.log = log || { debug() {}, info() {}, warn() {} };
-    this._views = new Map(); // token → { file, content, mime, name, kind, size, streams: Set of { ctrl, done } }
+    this._views = new Map(); // token → { file, content, mime, name, kind, size, vaultId, streams: Set of { ctrl, done } }
   }
 
   /**
@@ -157,7 +157,7 @@ class DriveVaultViews {
       throw err;
     }
     const token = crypto.randomBytes(16).toString('hex');
-    this._views.set(token, { file, content, kind, name, mime: mimeOf(name), size: content.plainSize, streams: new Set() });
+    this._views.set(token, { file, content, kind, name, mime: mimeOf(name), size: content.plainSize, vaultId: vaultId || null, streams: new Set() });
     return { kind, name, mime: mimeOf(name), size: content.plainSize, token, url: `${SCHEME}://v/${token}` };
   }
 
@@ -183,6 +183,11 @@ class DriveVaultViews {
   }
 
   /** Everything goes (the vaults locked, the service stops). */
+  /** Every viewer of vault `vaultId` closed (Drive 1.35: the vault was deleted). */
+  async closeVault(vaultId) {
+    await Promise.all([...this._views.entries()].filter(([, v]) => v.vaultId === vaultId).map(([t]) => this.close(t)));
+  }
+
   async closeAll() {
     await Promise.all([...this._views.keys()].map((t) => this.close(t)));
   }

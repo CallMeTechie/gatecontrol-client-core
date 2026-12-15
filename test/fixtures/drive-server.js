@@ -83,9 +83,14 @@
 // state } with a readable `error`; ops blocked[].reason local_only; GET vaults/<id>/local/<nodeId>, POST
 // vaults/<id>/local/<nodeId>/forget { deviceId } (an approved device of the person; srv.localPurgePending → 409 conflict
 // purge_pending) → the placeholder into the trash; state.localForgets.
+// Drive 1.35: 'vaultDelete' („Tresor löschen“) — GET vaults/<id>/summary, POST vaults/<id>/challenge { deviceId } (HPKE of
+// 32 random bytes to the device's key; 60 s, once), POST vaults/<id>/delete { confirm: 'DELETE', deviceId + proof |
+// recoveryAuth | none (keyless, role manage) } → the vault and every node of it gone (409 local_only { folders } while a
+// placeholder lies in it, not for a keyless vault; 403 forbidden { reason }); state.vaultDeletes (the bodies).
 
 const http = require('node:http');
 const crypto = require('node:crypto');
+const V = require('../../src/utils/drive-vault');
 
 const PLUGIN = 'gatecontrol-drive';
 const API = `/api/v1/client/plugins/${PLUGIN}/api/`;
@@ -130,6 +135,9 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
   state.vaults = new Map();
   // Drive 1.32 'vaultLocal': nodeId → { deviceId, deviceName, platform, deviceState, state, since, mine, undo, purgeAt }
   state.vaultLocal = new Map();
+  // Drive 1.35 'vaultDelete': open challenges (sha256 hex of the secret → { vaultId, deviceId, until }), the deletes
+  state.vaultProofs = new Map();
+  state.vaultDeletes = [];
   state.localForgets = [];
   state.officeCalls = [];
   const snap = () => new Map([...state.nodes.values()].map((n) => [n.id, { name: n.name, parentId: n.parentId, isDir: n.isDir, deleted: !!n.deleted, mediaId: n.mediaId, size: n.size, sha256: n.sha256, mime: n.mime }]));
@@ -503,6 +511,12 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
     const i = state.insights.get(n.id);
     return i ? { status: i.status, kind: i.status === 'ready' ? i.kind : null } : { status: 'none', kind: null };
   };
+  // Drive 1.35: the placeholders inside vault `v` (Blocking of „Tresor löschen“)
+  const blockingOf = (v) => [v.nodeId, ...srv.below(v.nodeId).map((n) => n.id)].filter((id) => state.vaultLocal.has(id)).map((id) => {
+    const n = state.nodes.get(id);
+    const l = state.vaultLocal.get(id);
+    return { nodeId: id, parentId: n.parentId, nameCipher: n.nameCipher || null, keyVersion: n.keyVersion || 1, deviceId: l.deviceId, deviceName: l.deviceName, platform: l.platform, deviceState: l.deviceState, state: l.state, since: l.since };
+  });
   const localOf = (n) => {
     const l = n && state.vaultLocal.get(n.id);
     if (!l) return null;
@@ -980,6 +994,70 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
         n.deletedAt = iso(Date.now());
         logChange('delete', n);
         return json(res, 200, { ok: true, forgotten: true, trashed: 1 });
+      }
+      // Drive 1.35 'vaultDelete'
+      if (has('vaultDelete') && seg[2] === 'summary' && seg.length === 3 && req.method === 'GET') {
+        const root = state.nodes.get(v.nodeId);
+        const all = [root, ...srv.below(v.nodeId)];
+        const live = all.filter((n) => !n.deleted);
+        const approved = [...v.devices.values()].filter((d) => d.state === 'approved');
+        const a = areaOf(root);
+        const keyless = !approved.length;
+        const ways = [];
+        if (approved.some((d) => d.userId === 2)) ways.push('device');
+        if (v.recoveryPub) ways.push('recovery');
+        if (keyless && a.role === 'manage') ways.push('manage');
+        return json(res, 200, {
+          ok: true,
+          summary: {
+            vaultId: v.id, nodeId: v.nodeId, areaId: v.areaId, scope: a.kind, files: live.filter((n) => !n.isDir).length, folders: live.filter((n) => n.isDir && n.id !== v.nodeId).length,
+            bytes: live.reduce((t, n) => t + (n.size || 0), 0), versions: { count: 0, bytes: 0 }, trash: { files: all.filter((n) => n.deleted && !n.isDir).length, bytes: 0 },
+            people: new Set(approved.map((d) => d.userId)).size, devices: approved.length, keyless, canDelete: writable(root) && ways.length > 0, ways,
+            local: keyless ? [] : blockingOf(v),
+          },
+        });
+      }
+      if (has('vaultDelete') && seg[2] === 'challenge' && seg.length === 3 && req.method === 'POST') {
+        const d = v.devices.get(body.deviceId);
+        if (!d || d.userId !== 2 || d.state !== 'approved') return json(res, 403, { ok: false, code: 'forbidden', reason: 'device', error: 'forbidden' });
+        const secret = crypto.randomBytes(32);
+        const sealed = V.hpkeSeal(Buffer.from(d.publicKey, 'base64url'), Buffer.from(`gcdrive-v1:local-proof:${v.id}:${d.deviceId}`), Buffer.alloc(0), secret);
+        state.vaultProofs.set(crypto.createHash('sha256').update(secret).digest('hex'), { vaultId: v.id, deviceId: d.deviceId, until: Date.now() + 60000 });
+        return json(res, 200, { ok: true, challenge: Buffer.concat([Buffer.from([1]), sealed]).toString('base64url'), expiresAt: iso(Date.now() + 60000) });
+      }
+      if (has('vaultDelete') && seg[2] === 'delete' && seg.length === 3 && req.method === 'POST') {
+        state.vaultDeletes.push(body);
+        if (body.confirm !== 'DELETE') return json(res, 400, { ok: false, code: 'invalid', field: 'confirm', error: 'invalid' });
+        const root = state.nodes.get(v.nodeId);
+        if (!writable(root)) return refuse(res, 403, 'forbidden');
+        const approved = [...v.devices.values()].filter((d) => d.state === 'approved');
+        const keyless = !approved.length;
+        const blocking = keyless ? [] : blockingOf(v);
+        if (blocking.length) {
+          const f = blocking[0];
+          return json(res, 409, { ok: false, code: 'local_only', reason: 'vault_delete', nodeId: f.nodeId, deviceId: f.deviceId, deviceName: f.deviceName, state: f.state, folders: blocking, error: 'local_only' });
+        }
+        let via = null;
+        if (body.deviceId || body.proof) {
+          const d = v.devices.get(body.deviceId);
+          if (!d || d.userId !== 2 || d.state !== 'approved') return json(res, 403, { ok: false, code: 'forbidden', reason: 'device', error: 'forbidden' });
+          const key = crypto.createHash('sha256').update(Buffer.from(String(body.proof || ''), 'base64url')).digest('hex');
+          const pr = state.vaultProofs.get(key);
+          state.vaultProofs.delete(key);
+          if (!pr || pr.vaultId !== v.id || pr.deviceId !== d.deviceId || pr.until < Date.now()) return json(res, 403, { ok: false, code: 'forbidden', reason: 'proof', error: 'forbidden' });
+          via = 'device';
+        } else if (body.recoveryAuth) {
+          if (authHash(body.recoveryAuth) !== v.recoveryAuth) return json(res, 403, { ok: false, code: 'forbidden', reason: 'recovery_auth', error: 'forbidden' });
+          via = 'recovery';
+        } else {
+          if (!keyless || areaOf(root).role !== 'manage') return json(res, 403, { ok: false, code: 'forbidden', reason: 'manage', error: 'forbidden' });
+          via = 'manage';
+        }
+        const gone = [root, ...srv.below(v.nodeId)];
+        const live = gone.filter((n) => !n.deleted);
+        for (const n of gone) { state.nodes.delete(n.id); state.vaultLocal.delete(n.id); }
+        state.vaults.delete(v.id);
+        return json(res, 200, { ok: true, deleted: true, vaultId: v.id, nodeId: v.nodeId, files: live.filter((n) => !n.isDir).length, folders: live.filter((n) => n.isDir && n.id !== v.nodeId).length, bytes: live.reduce((t, n) => t + (n.size || 0), 0), via });
       }
       if (seg[2] === 'rotate' && req.method === 'POST') {
         if (body.keyVersion !== v.keyVersion + 1) return json(res, 409, { ok: false, code: 'conflict', keyVersion: v.keyVersion, error: 'conflict' });

@@ -1534,6 +1534,80 @@ function normalizeVaultRecovery(raw) {
   return { recoveryPub: pub, keyVersion: posId(r.keyVersion), keys: wrapsOf(r.keys) };
 }
 
+// ── "Tresor löschen" (Drive 1.35, 'vaultDelete') ─────────
+
+const VAULT_SCOPES = Object.freeze(['mine', 'family', 'team', 'child']);
+const VAULT_DELETE_WAYS = Object.freeze(['device', 'recovery', 'manage']);
+
+/**
+ * A folder of "Nur auf diesem Gerät" that stops "Tresor löschen" (summary.local, 409 local_only folders) →
+ * { nodeId, parentId, nameCipher, keyVersion, deviceId, deviceName, platform, deviceState, state, since } or null.
+ */
+function normalizeVaultBlocking(v) {
+  const o = obj(v);
+  if (!o || !LOCAL_STATES.includes(o.state)) return null;
+  return {
+    nodeId: posId(o.nodeId),
+    parentId: posId(o.parentId),
+    nameCipher: b64uOf(o.nameCipher, 2000),
+    keyVersion: posId(o.keyVersion),
+    deviceId: typeof o.deviceId === 'string' && LOCAL_ID_RE.test(o.deviceId) ? o.deviceId : null,
+    deviceName: line(o.deviceName, 80),
+    platform: typeof o.platform === 'string' && /^[a-z0-9_-]{1,20}$/.test(o.platform) ? o.platform : null,
+    deviceState: LOCAL_DEVICE_STATES.includes(o.deviceState) ? o.deviceState : null,
+    state: o.state,
+    since: msOf(o.since),
+  };
+}
+
+/** The list of blocking folders (at most 500). */
+const vaultBlockingList = (v) => arr(v).slice(0, 500).map(normalizeVaultBlocking).filter(Boolean);
+
+/**
+ * GET vaults/<id>/summary → { vaultId, nodeId, areaId, scope, files, folders, bytes, versions: { count, bytes },
+ * trash: { files, bytes }, people, devices, keyless, canDelete, ways, local } or null.
+ */
+function normalizeVaultSummary(raw) {
+  const r = obj(raw);
+  const s = r && obj(r.summary);
+  const vaultId = s && vaultIdOf(s.vaultId);
+  if (!vaultId) return null;
+  const n = (v) => count(v) || 0;
+  const versions = obj(s.versions) || {};
+  const trash = obj(s.trash) || {};
+  return {
+    vaultId,
+    nodeId: posId(s.nodeId),
+    areaId: areaIdOf(s.areaId),
+    scope: VAULT_SCOPES.includes(s.scope) ? s.scope : null,
+    files: n(s.files),
+    folders: n(s.folders),
+    bytes: n(s.bytes),
+    versions: { count: n(versions.count), bytes: n(versions.bytes) },
+    trash: { files: n(trash.files), bytes: n(trash.bytes) },
+    people: n(s.people),
+    devices: n(s.devices),
+    keyless: bool(s.keyless),
+    canDelete: bool(s.canDelete),
+    ways: VAULT_DELETE_WAYS.filter((w) => arr(s.ways).includes(w)),
+    local: vaultBlockingList(s.local),
+  };
+}
+
+/** POST vaults/<id>/delete → { vaultId, nodeId, files, folders, bytes, via } or null. */
+function normalizeVaultDeleted(raw) {
+  const r = obj(raw);
+  if (!r || r.deleted !== true) return null;
+  return {
+    vaultId: vaultIdOf(r.vaultId),
+    nodeId: posId(r.nodeId),
+    files: count(r.files) || 0,
+    folders: count(r.folders) || 0,
+    bytes: count(r.bytes) || 0,
+    via: VAULT_DELETE_WAYS.includes(r.via) ? r.via : null,
+  };
+}
+
 /** The documents office in the browser opens (contract): word processing, spreadsheets, presentations, CSV. */
 const OFFICE_EXTS = Object.freeze(['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp', 'csv']);
 
@@ -1847,6 +1921,11 @@ module.exports = {
   normalizeVaultDevice,
   normalizeVaultKeys,
   normalizeVaultRecovery,
+  VAULT_DELETE_WAYS,
+  normalizeVaultBlocking,
+  vaultBlockingList,
+  normalizeVaultSummary,
+  normalizeVaultDeleted,
   OFFICE_EXTS,
   isOfficeName,
   normalizeOffice,

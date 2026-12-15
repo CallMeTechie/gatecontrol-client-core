@@ -17,6 +17,8 @@
  *   content        header "GCDV" ‖ 0x01 ‖ kv (u32) ‖ chunkSize (u32) ‖ salt (16) = 29 bytes, then chunk i =
  *                  AES-256-GCM(fileKey, nonce 0^8 ‖ u32(i), aad = header ‖ u32(i) ‖ last (1 byte), piece);
  *                  fileKey = HKDF(TK, salt, "gcdrive-v1:content:<vaultId>"); an empty file: one empty last chunk
+ *   device proof   challenge 0x01 ‖ HPKE (as a wrap) of 32 random bytes, info "gcdrive-v1:local-proof:<vaultId>:<deviceId>";
+ *                  proof = b64u(the 32 bytes) — Drive 1.32 local/challenge, 1.35 "Tresor löschen" (openProof)
  *   recovery key   32 bytes; X25519 private key HKDF(key, salt empty, "gcdrive-v1:recovery"); its proof
  *                  recoveryAuth = b64u(HKDF(key, salt empty, "gcdrive-v1:recovery-auth"))
  *
@@ -229,6 +231,29 @@ function suite(PREFIX) {
     const tk = hpkeOpen(privRaw, pubRaw, wrapInfo(vaultId, keyVersion), Buffer.alloc(0), b.subarray(1));
     if (tk.length !== KEY_BYTES) throw new DriveVaultError('decrypt');
     return tk;
+  }
+
+  // ── the device's proof (Drive 1.32 local/challenge, 1.35 "Tresor löschen") ──
+
+  const PROOF_BYTES = 32;
+  const proofInfo = (vaultId, deviceId) => Buffer.from(`${PREFIX}:local-proof:${vaultId}:${deviceId}`);
+
+  /**
+   * A challenge of POST vaults/<id>/challenge (base64url of 0x01 ‖ enc (32) ‖ ct (48): HPKE as a wrap of 32 random
+   * bytes to the device's public key, info "<prefix>:local-proof:<vaultId>:<deviceId>", aad empty) opened with the
+   * device's raw private and public key → `proof` (base64url of the 32 bytes). Another device, vault or a tampered
+   * challenge: 'decrypt'.
+   */
+  function openProof(challenge, privRaw, pubRaw, vaultId, deviceId) {
+    const b = unb64u(challenge, WRAP_BYTES, 'challenge');
+    if (b[0] !== VERSION) throw new DriveVaultError('invalid', 'challenge');
+    const secret = hpkeOpen(privRaw, pubRaw, proofInfo(vaultId, deviceId), Buffer.alloc(0), b.subarray(1));
+    try {
+      if (secret.length !== PROOF_BYTES) throw new DriveVaultError('decrypt');
+      return b64u(secret);
+    } finally {
+      wipe(secret);
+    }
   }
 
   // ── names ───────────────────────────────────────────────────
@@ -536,7 +561,7 @@ function suite(PREFIX) {
 
   return {
     PREFIX,
-    deviceId, safetyNumber, hpkeSeal, hpkeOpen, newVaultKey, newVaultId, wrapKey, unwrapKey, encryptName, decryptName, nameVersion, keyOf, header, parseHeader, cipherSize, plainSize, encryptBuffer, decryptBuffer, encryptFile, decryptFile, openContent, newRecoveryKey, formatRecoveryKey, parseRecoveryKey, recoveryKeyPair, recoveryAuth,
+    deviceId, safetyNumber, hpkeSeal, hpkeOpen, openProof, newVaultKey, newVaultId, wrapKey, unwrapKey, encryptName, decryptName, nameVersion, keyOf, header, parseHeader, cipherSize, plainSize, encryptBuffer, decryptBuffer, encryptFile, decryptFile, openContent, newRecoveryKey, formatRecoveryKey, parseRecoveryKey, recoveryKeyPair, recoveryAuth,
   };
 }
 
