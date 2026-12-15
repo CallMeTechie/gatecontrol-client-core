@@ -933,8 +933,8 @@ class DriveService extends EventEmitter {
   /**
    * What "Tresor löschen …" shows first → { ok, summary, how, name, blocked } — `how`: 'device' (this PC is approved
    * and the vaults are unlocked: its name is typed, `name`; null when it does not decrypt), 'unlock' (approved, but
-   * locked: Windows Hello first, then ask again), 'manage' (no device approved any more, the person manages the area:
-   * „LÖSCHEN“), 'recovery' (the recovery key), null (not allowed). `blocked`: the folders of „Nur auf diesem Gerät“
+   * locked: Windows Hello first, then ask again), 'manage' (summary.keyless and 'manage' in summary.ways — whoever the server
+   * offers it to: „LÖSCHEN“), 'recovery' (the recovery key), null (not allowed). `blocked`: the folders of „Nur auf diesem Gerät“
    * that stop it ([{ nodeId, name, deviceName, platform, state }]; name null without a key here).
    */
   async vaultDeleteInfo(vaultId) {
@@ -949,7 +949,9 @@ class DriveService extends EventEmitter {
         name = this.vault.isOpen(vaultId) ? await this._vaultName(vaultId).catch(() => null) : null;
         how = 'device';
       } else if (device === 'approved') how = 'unlock';
-      else if (summary.ways.includes('manage')) how = 'manage';
+      // „LÖSCHEN“ only from the server's answer (no device approved any more, 'manage' offered) — never from the area's
+      // kind or the person's role (a family's parents may get it, too)
+      else if (summary.keyless && summary.ways.includes('manage')) how = 'manage';
       else if (summary.ways.includes('recovery')) how = 'recovery';
       const { local, ...rest } = summary;
       return { ok: true, summary: rest, how, name, blocked: this._vaultBlocking(vaultId, local) };
