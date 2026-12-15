@@ -383,7 +383,7 @@ class DriveApi {
   }
 
   /**
-   * Into the trash → { id, trashed, deleteAt }.
+   * Into the trash → { id, trashed, deleteAt, purged? } (purged: Drive 1.37 'vaultPurge', a node of a vault — for good).
    * Drive 1.5 ('deleteAfter'): with `after` (seconds) the file stays and goes into the trash then
    * (`deleteAt`); `device`: the device it was deleted on (its own folder id of PUT devices/<id>).
    */
@@ -397,6 +397,8 @@ class DriveApi {
     const deleteAt = drive.msOf(r.deleteAt) || (r.node && drive.msOf(r.node.deleteAt)) || null;
     const out = { id: drive.posId(r.id) || this._id(id), trashed: params.after ? false : r.trashed !== false };
     if (deleteAt) out.deleteAt = deleteAt;
+    // Drive 1.37 ('vaultPurge'): a node of a vault is gone for good, not in the trash
+    if (r.purged === true) out.purged = true;
     return out;
   }
 

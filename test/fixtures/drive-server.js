@@ -87,6 +87,10 @@
 // 32 random bytes to the device's key; 60 s, once), POST vaults/<id>/delete { confirm: 'DELETE', deviceId + proof |
 // recoveryAuth | none (keyless, role manage) } → the vault and every node of it gone (409 local_only { folders } while a
 // placeholder lies in it, not for a keyless vault; 403 forbidden { reason }); state.vaultDeletes (the bodies).
+// Drive 1.37: 'vaultPurge' — nothing of a vault goes into the trash: DELETE nodes/<id> of a vault node → gone for good
+// ({ id, trashed, purged: true }; the vault's folder 403 { reason: 'vault_delete' }), ops trash of vault nodes for good
+// (ops/check forGood, a job of only those without undoUntil); summary.ways 'member' (user 2 has an approved device) and
+// 'manage' also while devices are approved; POST vaults/<id>/delete with `confirm` alone → via 'member' | 'manage'.
 
 const http = require('node:http');
 const crypto = require('node:crypto');
@@ -307,7 +311,7 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
     }
     const up = new Set();
     for (let c = target; c; c = c.parentId ? state.nodes.get(c.parentId) : null) up.add(c.id);
-    const out = { files: 0, folders: 0, bytes: 0, conflicts: [], conflictsMore: 0, merges: 0, blocked: [], items: [], quota: null, limit: srv.opMaxIds, tooMany: false };
+    const out = { files: 0, folders: 0, bytes: 0, conflicts: [], conflictsMore: 0, merges: 0, blocked: [], items: [], quota: null, limit: srv.opMaxIds, tooMany: false, forGood: 0 };
     for (const id of b.ids) {
       const n = fromTrash ? state.nodes.get(Number(id)) || null : liveNode(id);
       const block = (reason) => out.blocked.push({ id: Number(id), reason });
@@ -333,6 +337,7 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
         }
       }
       out.items.push(n);
+      if (b.op === 'trash' && n.encrypted && features && features.includes('vaultPurge')) out.forGood++;
     }
     return out;
   };
@@ -389,7 +394,12 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
     for (const n of o.plan.items) {
       if (o.kind === 'move') moveInto(n, target.id, true);
       else if (o.kind === 'copy') copyInto(n, target.id, true);
-      else if (o.kind === 'trash') {
+      else if (o.kind === 'trash' && n.encrypted && features && features.includes('vaultPurge')) {
+        // Drive 1.37: a node of a vault goes for good (no step for "Rückgängig")
+        for (const d of [n, ...srv.below(n.id)]) state.nodes.delete(d.id);
+        logChange('purge', n);
+        o.res.done++;
+      } else if (o.kind === 'trash') {
         n.deleted = true; n.deletedAt = iso(Date.now());
         for (const d of srv.below(n.id)) { if (!d.deleted) { d.deleted = true; d.deletedAt = n.deletedAt; } }
         logChange('delete', n);
@@ -1004,9 +1014,11 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
         const a = areaOf(root);
         const keyless = !approved.length;
         const ways = [];
-        if (approved.some((d) => d.userId === 2)) ways.push('device');
+        const mine = approved.some((d) => d.userId === 2);
+        if (mine) ways.push('device');
+        if (mine && has('vaultPurge')) ways.push('member');
         if (v.recoveryPub) ways.push('recovery');
-        if (keyless && a.role === 'manage') ways.push('manage');
+        if ((keyless || has('vaultPurge')) && a.role === 'manage') ways.push('manage');
         return json(res, 200, {
           ok: true,
           summary: {
@@ -1049,8 +1061,10 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
         } else if (body.recoveryAuth) {
           if (authHash(body.recoveryAuth) !== v.recoveryAuth) return json(res, 403, { ok: false, code: 'forbidden', reason: 'recovery_auth', error: 'forbidden' });
           via = 'recovery';
+        } else if (has('vaultPurge') && approved.some((d) => d.userId === 2)) {
+          via = 'member';
         } else {
-          if (!keyless || areaOf(root).role !== 'manage') return json(res, 403, { ok: false, code: 'forbidden', reason: 'manage', error: 'forbidden' });
+          if ((!keyless && !has('vaultPurge')) || areaOf(root).role !== 'manage') return json(res, 403, { ok: false, code: 'forbidden', reason: 'manage', error: 'forbidden' });
           via = 'manage';
         }
         const gone = [root, ...srv.below(v.nodeId)];
@@ -1684,6 +1698,15 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
           logChange('mark', n);
           return json(res, 200, { ok: true, id: n.id, deleteAt: n.deleteAt });
         }
+        // Drive 1.37 'vaultPurge': a node of a vault goes for good; the vault's folder only by „Tresor löschen“
+        if (n.encrypted && has('vaultPurge')) {
+          if (isVaultRoot(n)) return json(res, 403, { ok: false, code: 'forbidden', reason: 'vault_delete', error: 'forbidden' });
+          const gone = [n, ...srv.below(n.id)];
+          for (const d of gone) state.nodes.delete(d.id);
+          logChange('delete', n);
+          logChange('purge', n);
+          return json(res, 200, { ok: true, id: n.id, trashed: gone.length, purged: true });
+        }
         n.deleted = true;
         n.deletedAt = iso(Date.now());
         for (const d of srv.below(n.id)) { d.deleted = true; d.deletedAt = n.deletedAt; }
@@ -1819,13 +1842,13 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
         ...(o.kind === 'copy' ? { transfer: has('copyServer') ? 'server' : 'client', transfersLeft: 0 } : {}),
         error: o.error || null,
         results: { done: o.res.done, skipped: o.res.skipped, failedCount: o.res.failed.length, failed: o.res.failed, resultIds: o.res.resultIds },
-        undoUntil: o.state === 'done' && o.kind !== 'undo' && !o.undoneBy ? iso(o.finishedAt + srv.undoMs) : null,
+        undoUntil: o.state === 'done' && o.kind !== 'undo' && !o.undoneBy && !(o.plan && o.plan.forGood && o.plan.forGood === o.plan.items.length) ? iso(o.finishedAt + srv.undoMs) : null,
         createdAt: iso(o.createdAt),
       });
       if (seg[1] === 'check' && req.method === 'POST') {
         const r = srv.opPlan(body);
         if (r.error) return refuse(res, r.error[0], r.error[1]);
-        return json(res, 200, { ok: true, items: r.items.length, files: r.files, folders: r.folders, bytes: r.bytes, conflicts: r.conflicts, conflictsMore: 0, merges: r.merges, blocked: r.blocked, quota: r.quota, limit: r.limit, tooMany: r.tooMany });
+        return json(res, 200, { ok: true, items: r.items.length, files: r.files, folders: r.folders, bytes: r.bytes, conflicts: r.conflicts, conflictsMore: 0, merges: r.merges, blocked: r.blocked, quota: r.quota, limit: r.limit, tooMany: r.tooMany, ...(has('vaultPurge') && body.op === 'trash' ? { forGood: r.forGood } : {}) });
       }
       if (seg.length === 1 && req.method === 'POST') {
         const r = srv.opPlan(body);

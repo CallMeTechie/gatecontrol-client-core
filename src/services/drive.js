@@ -933,13 +933,16 @@ class DriveService extends EventEmitter {
   /**
    * What "Tresor löschen …" shows first → { ok, summary, how, name, blocked } — `how`: 'device' (this PC is approved
    * and the vaults are unlocked: its name is typed, `name`; null when it does not decrypt), 'unlock' (approved, but
-   * locked: Windows Hello first, then ask again), 'manage' (summary.keyless and 'manage' in summary.ways — whoever the server
-   * offers it to: „LÖSCHEN“), 'recovery' (the recovery key), null (not allowed). `blocked`: the folders of „Nur auf diesem Gerät“
-   * that stop it ([{ nodeId, name, deviceName, platform, state }]; name null without a key here).
+   * locked: Windows Hello first, then ask again), 'member' (Drive 1.37 'vaultPurge': 'member' in summary.ways — the person
+   * has an approved device of the vault, not this PC: „LÖSCHEN“), 'manage' ('manage' in summary.ways — whoever the server
+   * offers it to: „LÖSCHEN“; before 1.37 only while summary.keyless), 'recovery' (the recovery key), null (not allowed).
+   * `blocked`: the folders of „Nur auf diesem Gerät“ that stop it ([{ nodeId, name, deviceName, platform, state }]; name
+   * null without a key here).
    */
   async vaultDeleteInfo(vaultId) {
     return this._run(async () => {
       await this._feature('vaultDelete');
+      const purge = await this.api.has('vaultPurge').catch(() => false);
       const summary = await this.api.vaultSummary(vaultId);
       const device = summary.ways.includes('device') ? await this.vault.deviceState(vaultId).catch(() => 'none') : 'none';
       let how = null;
@@ -949,9 +952,11 @@ class DriveService extends EventEmitter {
         name = this.vault.isOpen(vaultId) ? await this._vaultName(vaultId).catch(() => null) : null;
         how = 'device';
       } else if (device === 'approved') how = 'unlock';
-      // „LÖSCHEN“ only from the server's answer (no device approved any more, 'manage' offered) — never from the area's
-      // kind or the person's role (a family's parents may get it, too)
-      else if (summary.keyless && summary.ways.includes('manage')) how = 'manage';
+      // „LÖSCHEN“ only from the server's answer — never from the area's kind or the person's role (a family's parents may
+      // get it, too): Drive 1.37 ('vaultPurge') 'member' (an own approved device elsewhere) before 'manage', which then
+      // holds while devices are approved; before 1.37 'manage' only once no device is approved any more (keyless)
+      else if (purge && summary.ways.includes('member')) how = 'member';
+      else if (summary.ways.includes('manage') && (summary.keyless || purge)) how = 'manage';
       else if (summary.ways.includes('recovery')) how = 'recovery';
       const { local, ...rest } = summary;
       return { ok: true, summary: rest, how, name, blocked: this._vaultBlocking(vaultId, local) };
@@ -960,8 +965,8 @@ class DriveService extends EventEmitter {
 
   /**
    * "Endgültig löschen": the vault at once and for good → { ok, vaultId, nodeId, files, folders, bytes, via } — via
-   * 'device' (this PC's proof of a fresh challenge; only while unlocked), 'recovery' (`recoveryKey`: the typed text)
-   * or 'manage'. Folders of „Nur auf diesem Gerät“: { ok: false, code: 'local_only', blocked } (nothing deleted).
+   * 'device' (this PC's proof of a fresh challenge; only while unlocked), 'recovery' (`recoveryKey`: the typed text),
+   * 'member' (Drive 1.37 'vaultPurge') or 'manage' (the last two: `confirm` alone — the server decides which holds). Folders of „Nur auf diesem Gerät“: { ok: false, code: 'local_only', blocked } (nothing deleted).
    * Afterwards everything of the vault on this PC goes (_vaultGone).
    */
   async vaultDelete(vaultId, { via, recoveryKey = null } = {}) {
@@ -971,6 +976,7 @@ class DriveService extends EventEmitter {
       if (via === 'device') body = await this.vault.deleteProof(vaultId);
       else if (via === 'recovery') body = { recoveryAuth: await this.vault.recoveryProof(recoveryKey) };
       else if (via === 'manage') body = {};
+      else if (via === 'member' && await this.api.has('vaultPurge').catch(() => false)) body = {};
       else throw new DriveError('invalid way', { code: 'invalid' });
       let r;
       try {
@@ -1266,6 +1272,7 @@ class DriveService extends EventEmitter {
     return this._run(async () => ({ ok: true, node: await this.api.move(id, parentId) }));
   }
 
+  /** Into the trash → { ok, id, trashed, purged? } — Drive 1.37 ('vaultPurge'): a node of a vault goes for good (`purged`). */
   async remove(id) {
     return this._run(async () => ({ ok: true, ...(await this.api.trash(id)) }));
   }
@@ -1402,7 +1409,8 @@ class DriveService extends EventEmitter {
 
   /**
    * The folder `id` back to how it was at `at` → { ok, at, before, restored, reverted, trashed, moved, failed }.
-   * Nothing is lost: new files go into the trash, replaced contents become older versions.
+   * Nothing is lost: new files go into the trash, replaced contents become older versions — but in a folder of a vault
+   * (Drive 1.37 'vaultPurge', the preview's `forGood`) the new files go for good.
    * "Rückgängig" is another time travel to `before`.
    */
   async timeTravel(id, at) {

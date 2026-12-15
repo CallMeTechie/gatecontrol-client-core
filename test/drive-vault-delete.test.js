@@ -310,7 +310,7 @@ describe('„LÖSCHEN“ only from summary.ways and summary.keyless', () => {
     const svc = Object.create(DriveService.prototype);
     Object.assign(svc, {
       _run: (fn) => fn(), _feature: async () => {}, _vaultBlocking: () => [],
-      api: { vaultSummary: async () => ({ ...summary, local: [] }) },
+      api: { vaultSummary: async () => ({ ...summary, local: [] }), has: async () => false },
       vault: { deviceState: async () => device },
       vaultLock: { isUnlocked: () => false },
     });

@@ -24,7 +24,9 @@
  *     encrypted for "Beide behalten"); into the trash as any job; copying in a vault is not offered.
  *
  * Rows of jobs: { id: 'o<job>', dir: 'op', opId, kind, state: running | done | failed | cancelled, name, count,
- * targetId, targetName, total, done, bytesTotal, bytesDone, results, undoUntil, undoable, local, undo, code, at }.
+ * targetId, targetName, total, done, bytesTotal, bytesDone, results, undoUntil, undoable, local, undo, code, at, forGood }
+ * (forGood: Drive 1.37 'vaultPurge' — a trash of nodes of a vault, gone for good, never undoable; the page says so in
+ * `meta.forGood` from ops/check).
  */
 
 const MessengerApi = require('./messenger-api');
@@ -228,6 +230,8 @@ class DriveOps {
       count: drive.count(meta.count) || list.length,
       target: label(meta.target),
       parents: (Array.isArray(meta.parents) ? meta.parents : []).map(drive.posId).filter(Boolean).slice(0, 100),
+      // Drive 1.37 ('vaultPurge'): nodes of a vault go for good (ops/check forGood) — no "Rückgängig" for the job
+      forGood: op === 'trash' && meta.forGood === true,
       ids: list,
       op,
       targetId: tgt,
@@ -254,7 +258,7 @@ class DriveOps {
       name: meta.name || job.name || null, count: meta.count || job.count || job.total || 0,
       targetId: job.targetId || meta.targetId || null, targetName: meta.target || job.targetName || job.targetPath || null,
       total: 0, done: 0, bytesTotal: 0, bytesDone: 0, results: null, undoUntil: null, undoable: false,
-      local: false, undo, code: null, at: this.now(),
+      local: false, undo, code: null, at: this.now(), forGood: !undo && !!meta.forGood,
     };
     this._ops.set(job.id, { row, meta, local: false, cancel: false });
     this._rowFn(row);
@@ -280,7 +284,7 @@ class DriveOps {
   }
 
   _finish(j, patch) {
-    const undoable = patch.state === 'done' && !j.local && !j.row.undo && Number.isFinite(patch.undoUntil) && patch.undoUntil > this.now();
+    const undoable = patch.state === 'done' && !j.local && !j.row.undo && !j.row.forGood && Number.isFinite(patch.undoUntil) && patch.undoUntil > this.now();
     this._setFn(j.row.id, { ...patch, undoable });
     Object.assign(j.row, patch, { undoable });
     if (j.local) this._ops.delete(j.row.opId);
@@ -359,7 +363,7 @@ class DriveOps {
     const row = {
       id: `o${opId}`, dir: 'op', opId, kind: op, state: 'running', name: meta.name, count: meta.count,
       targetId: tgt, targetName: meta.target, total: list.length, done: 0, bytesTotal: 0, bytesDone: 0,
-      results: null, undoUntil: null, undoable: false, local: true, undo: false, code: null, at: this.now(),
+      results: null, undoUntil: null, undoable: false, local: true, undo: false, code: null, at: this.now(), forGood: !!meta.forGood,
     };
     const j = { row, meta, local: true, cancel: false };
     this._ops.set(opId, j);
