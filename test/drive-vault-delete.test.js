@@ -305,6 +305,31 @@ describe('DriveService: „Tresor löschen“ (Drive 1.35)', () => {
   });
 });
 
+describe('„LÖSCHEN“ only from summary.ways and summary.keyless', () => {
+  const svcWith = (summary, device = 'none') => {
+    const svc = Object.create(DriveService.prototype);
+    Object.assign(svc, {
+      _run: (fn) => fn(), _feature: async () => {}, _vaultBlocking: () => [],
+      api: { vaultSummary: async () => ({ ...summary, local: [] }) },
+      vault: { deviceState: async () => device },
+      vaultLock: { isUnlocked: () => false },
+    });
+    return svc;
+  };
+  const base = { vaultId: 'Vt9bJm0n2QwErTyUiOpAsD', areaId: 'family:1', scope: 'family', keyless: true, ways: ['manage', 'recovery'] };
+
+  it('a family vault without an approved device: manage when the server offers it (parents), whatever the area', async () => {
+    assert.equal((await svcWith(base).vaultDeleteInfo(base.vaultId)).how, 'manage');
+    assert.equal((await svcWith({ ...base, areaId: 'team:1', scope: 'team' }).vaultDeleteInfo(base.vaultId)).how, 'manage');
+  });
+
+  it('not without keyless or without manage in ways (then the recovery key)', async () => {
+    assert.equal((await svcWith({ ...base, keyless: false }).vaultDeleteInfo(base.vaultId)).how, 'recovery');
+    assert.equal((await svcWith({ ...base, ways: ['recovery'] }).vaultDeleteInfo(base.vaultId)).how, 'recovery');
+    assert.equal((await svcWith({ ...base, scope: 'mine', areaId: 'mine:2', ways: [] }).vaultDeleteInfo(base.vaultId)).how, null);
+  });
+});
+
 describe('DriveVaultViews.closeVault', () => {
   it('closes the viewers of that vault only', async () => {
     const views = new DriveVaultViews({ dir: () => tmpDir('dvd-view-'), log });
