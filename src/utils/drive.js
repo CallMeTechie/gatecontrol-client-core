@@ -595,7 +595,7 @@ function albumIdOf(v) {
 
 /**
  * GET nodes/<id>/timetravel?at= → { at, historySince, restore, revert, trash, move, total, sample: [{ op, name, path }], limited,
- * lost, ops, max } or null. lost: files whose content of then is gone already (they stay as they are); ops / max: the steps
+ * lost, ops, max, forGood? } or null. lost: files whose content of then is gone already (they stay as they are); ops / max: the steps
  * of this time travel and the most the plugin does at once (more: 400 invalid { field: 'at' }).
  */
 function normalizeTimeTravelPreview(raw) {
@@ -612,6 +612,8 @@ function normalizeTimeTravelPreview(raw) {
   out.total = out.restore + out.revert + out.trash + out.move;
   out.ops = count(r.ops) ?? out.total;
   out.max = count(r.max) || null;
+  // Drive 1.37 ('vaultPurge'): a folder of a vault — what `trash` counts goes for good (its undo cannot bring it back)
+  if (bool(r.forGood)) out.forGood = true;
   return out;
 }
 
@@ -1537,7 +1539,8 @@ function normalizeVaultRecovery(raw) {
 // ── "Tresor löschen" (Drive 1.35, 'vaultDelete') ─────────
 
 const VAULT_SCOPES = Object.freeze(['mine', 'family', 'team', 'child']);
-const VAULT_DELETE_WAYS = Object.freeze(['device', 'recovery', 'manage']);
+// Drive 1.37 ('vaultPurge'): 'member' — the person has an approved device of the vault (any, not this PC): `confirm` alone
+const VAULT_DELETE_WAYS = Object.freeze(['device', 'member', 'recovery', 'manage']);
 
 /**
  * A folder of "Nur auf diesem Gerät" that stops "Tresor löschen" (summary.local, 409 local_only folders) →
@@ -1755,6 +1758,8 @@ function normalizeOpCheck(raw) {
     quota: q ? { needed: count(q.needed) || 0, free: count(q.free) } : null,
     limit: count(r.limit),
     tooMany: bool(r.tooMany),
+    // Drive 1.37 ('vaultPurge'), op trash: how many of the ids are nodes of a vault — they go for good, no undo
+    forGood: count(r.forGood) || 0,
   };
 }
 
