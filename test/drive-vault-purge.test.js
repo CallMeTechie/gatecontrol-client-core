@@ -129,6 +129,20 @@ describe("DriveService: deleting in a vault with 'vaultPurge'", () => {
     assert.equal(srv.state.nodes.has(b.id), false);
   });
 
+  it('IPC drive:ops:start passes meta.forGood on to the job: the row (and the event drive:op) keep it', async () => {
+    const { svc, a, b } = await setup();
+    const h = {};
+    const sent = [];
+    registerDriveHandlers((ch, fn) => { h[ch] = fn; }, { drive: svc, getMainWindow: () => ({ isDestroyed: () => false, webContents: { send: (c, p) => sent.push([c, p]) } }), log });
+    assert.equal((await h['drive:ops:start'](null, { op: 'trash', ids: [a.id], meta: { forGood: 'yes' } })).code, 'invalid');
+    const r = await h['drive:ops:start'](null, { op: 'trash', ids: [a.id, b.id], meta: { name: 'Steuer 2025', count: 2, parents: [], forGood: true } });
+    assert.equal(r.ok, true);
+    assert.equal(r.op.forGood, true);
+    const [, done] = await until(() => sent.find(([ch, p]) => ch === 'drive:op' && p && p.state === 'done'));
+    assert.equal(done.forGood, true);
+    assert.equal(done.undoable, false);
+  });
+
   it('forGood in meta only counts for a trash; a row of an undo never has it', async () => {
     const { svc, a } = await setup();
     const r = await svc.opsStart({ op: 'trash', ids: [a.id], meta: { forGood: 'yes' } });
