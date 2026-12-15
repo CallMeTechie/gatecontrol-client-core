@@ -785,6 +785,9 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
         rotate:   (vaultId) => ipcRenderer.invoke('drive:vault:rotate', { vaultId }),
         // Drive 1.32 'vaultLocal': "Platzhalter entfernen" (the folder lies only on a lost device)
         localForget: (vaultId, nodeId) => ipcRenderer.invoke('drive:vault:local:forget', { vaultId, nodeId }),
+        // Drive 1.35 'vaultDelete': "Tresor löschen" — what goes first, then at once and for good
+        deleteInfo: (vaultId) => ipcRenderer.invoke('drive:vault:delete-info', { vaultId }),
+        remove:     (vaultId, opts) => ipcRenderer.invoke('drive:vault:delete', { vaultId, via: opts && opts.via, recoveryKey: opts && opts.recoveryKey }),
         onEvent:  (cb) => subscribe('drive:vault', cb),
         // Drive 1.11: the vault lock (Windows Hello first)
         lockStatus:   () => ipcRenderer.invoke('drive:vault:lock-status'),

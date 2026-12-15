@@ -23,6 +23,10 @@
  *   decrypted names (the device key stays under DPAPI). A vault made here or opened with its recovery key keeps the
  *   keys it got that way until the next lock.
  *
+ * - Drive 1.35 "Tresor löschen": this PC's device state for a vault (deviceState), the device's proof of a server
+ *   challenge (deleteProof; only while unlocked), the recovery key's proof (recoveryProof); drop() forgets a vault that
+ *   is gone (after the delete and on the live event `vault` 'deleted').
+ *
  * Errors: DriveError (MessengerApi) with code 'vault_unsupported' · 'vault_locked' (no key here) · 'recovery_key'
  * (wrong recovery key) · 'safety' (the safety number did not match) · the plugin's codes.
  */
@@ -75,7 +79,7 @@ class DriveVault {
     this._keys = new Map();   // vaultId → Map keyVersion → TK
     this._current = new Map(); // vaultId → the vault's current key version (last seen)
     this._states = new Map();  // vaultId → { state, at }
-    this._names = new Map();   // node id → decrypted name
+    this._names = new Map();   // node id → { name, vaultId } (decrypted)
     this._opening = new Map();
   }
 
@@ -324,17 +328,23 @@ class DriveVault {
     if (!m) return null;
     try {
       const name = this.V.decryptName(m, node.vaultId, node.nameCipher);
-      this._names.set(node.id, name);
-      while (this._names.size > NAMES_MAX) this._names.delete(this._names.keys().next().value);
+      this._remember(node.id, name, node.vaultId);
       return name;
     } catch {
       return null;
     }
   }
 
+  _remember(id, name, vaultId) {
+    this._names.delete(id);
+    this._names.set(id, { name, vaultId });
+    while (this._names.size > NAMES_MAX) this._names.delete(this._names.keys().next().value);
+  }
+
   /** The name remembered for node `id` (breadcrumbs), or null. */
   knownName(id) {
-    return this._names.get(id) || null;
+    const n = this._names.get(id);
+    return n ? n.name : null;
   }
 
   /** A name → { nameCipher, keyVersion } under the current key. */
@@ -353,7 +363,7 @@ class DriveVault {
     const mine = dev ? v.myDevices.find((d) => d.deviceId === dev.id) : null;
     let name = null;
     const m = this.keysOf(v.id);
-    if (m && v.nameCipher) { try { name = this.V.decryptName(m, v.id, v.nameCipher); this._names.set(v.nodeId, name); } catch { name = null; } }
+    if (m && v.nameCipher) { try { name = this.V.decryptName(m, v.id, v.nameCipher); this._remember(v.nodeId, name, v.id); } catch { name = null; } }
     if (v.keyVersion) this._current.set(v.id, Math.max(this._current.get(v.id) || 0, v.keyVersion));
     return {
       id: v.id, nodeId: v.nodeId, areaId: v.areaId, parentId: v.parentId, name, keyVersion: v.keyVersion,
@@ -404,7 +414,7 @@ class DriveVault {
       this._keys.set(id, new Map([[1, Buffer.from(tk)]]));
       this._current.set(id, 1);
       this._states.set(id, { state: 'open', at: this.now() });
-      this._names.set(r.node.id, name);
+      this._remember(r.node.id, name, id);
       return { vault: this.view(r.vault), node: { ...r.node, name, vaultRoot: true }, recoveryKey: rec.text };
     } finally {
       this.V.wipe(tk);
@@ -552,6 +562,71 @@ class DriveVault {
     const kv = drive.posId(data.keyVersion);
     if (kv) this._current.set(id, Math.max(this._current.get(id) || 0, kv));
     if (data.event === 'approved' || data.event === 'rotated') this._states.delete(id);
+    // Drive 1.35: deleted (here or elsewhere) — its keys and names go
+    if (data.event === 'deleted') this.drop(id);
+  }
+
+  // ── "Tresor löschen" (Drive 1.35, 'vaultDelete') ──────────
+
+  /** The vault is gone: its keys overwritten, its key version, state and decrypted names forgotten (the device stays). */
+  drop(vaultId) {
+    const m = this._keys.get(vaultId);
+    if (m) for (const k of m.values()) this.V.wipe(k);
+    this._keys.delete(vaultId);
+    this._current.delete(vaultId);
+    this._states.delete(vaultId);
+    this._opening.delete(vaultId);
+    for (const [id, n] of [...this._names]) if (n.vaultId === vaultId) this._names.delete(id);
+  }
+
+  /**
+   * This PC's device for the vault: 'approved' | 'pending' | 'revoked' | 'none' (never asked, no device key here) |
+   * 'unsupported' (no DPAPI) — asked at the server (GET keys?deviceId), nothing unwrapped.
+   */
+  async deviceState(vaultId) {
+    this._ensureScope();
+    if (!this.supported()) return 'unsupported';
+    const dev = await this.device({ create: false });
+    if (!dev) return 'none';
+    try {
+      return (await this.api.vaultKeys(vaultId, dev.id)).state;
+    } catch (err) {
+      if (err && err.status === 404) return 'none';
+      throw err;
+    }
+  }
+
+  /**
+   * The device's proof for "Tresor löschen" → { deviceId, proof }: a challenge of the server (60 s, once) opened with
+   * the device key — only while the vaults are unlocked (Windows Hello), else 'vault_locked'.
+   */
+  async deleteProof(vaultId) {
+    this._ensureScope();
+    this._need();
+    if (!this.isUnlocked()) throw new DriveError('vaults are locked', { code: 'vault_locked' });
+    const dev = await this.device({ create: false });
+    if (!dev) throw new DriveError('no vault device on this PC', { code: 'forbidden' });
+    const { challenge } = await this.api.vaultChallenge(vaultId, dev.id);
+    const priv = this._private();
+    try {
+      return { deviceId: dev.id, proof: this.V.openProof(challenge, priv, this._device.publicRaw, vaultId, dev.id) };
+    } catch (err) {
+      if (err instanceof this.V.DriveVaultError) throw new DriveError('the challenge did not open', { code: 'vault_decrypt' });
+      throw err;
+    } finally {
+      this.V.wipe(priv);
+    }
+  }
+
+  /** The recovery key's proof (recoveryAuth) of the typed text — a wrong text: 'recovery_key'. */
+  async recoveryProof(text) {
+    let key;
+    try { key = await this.V.parseRecoveryKey(text); } catch { throw new DriveError('not a recovery key', { code: 'recovery_key' }); }
+    try {
+      return this.V.recoveryAuth(key);
+    } finally {
+      this.V.wipe(key);
+    }
   }
 }
 

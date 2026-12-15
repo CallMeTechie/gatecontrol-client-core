@@ -90,6 +90,10 @@
  *                         entfernen" of a folder that lies only on another device (409 conflict purge_pending | state);
  *                         a write into a placeholder fails with 409 local_only | local_moving and its deviceName
  *   drive:tree            ({ id }) → { ok, items: [{ id, name, hasDirs }], more }    Drive 1.11: the menu's folder tree
+ *   drive:vault:delete-info ({ vaultId }) → { ok, summary, how: 'device'|'unlock'|'manage'|'recovery'|null, name, blocked }
+ *                         Drive 1.35 'vaultDelete': what goes, how this PC may delete it, folders of „Nur auf diesem Gerät“
+ *   drive:vault:delete    ({ vaultId, via: 'device'|'recovery'|'manage', recoveryKey? }) → { ok, vaultId, nodeId, files,
+ *                         folders, bytes, via } | { ok: false, code: 'local_only', blocked }   at once and for good
  *   drive:vault:lock-status () → { ok, enforced, unlocked, settings, hello: { available, reason }, choices, lastLock }
  *   drive:vault:unlock    ({ vaultId? }) → { ok, unlocked, state? } | { ok: false, code: 'hello_cancelled' | 'hello_not_set_up' | … }
  *   drive:vault:lock      () → { ok, unlocked: false }                              "Jetzt sperren"
@@ -470,6 +474,13 @@ function registerDriveHandlers(handle, { drive: s, sync = null, maps = null, str
   handle('drive:vault:recover', byVault(async (a) => (isStr(a.recoveryKey, 200) ? s.vaultRecover(a.vaultId, a.recoveryKey) : invalid())));
   handle('drive:vault:rotate', byVault(async (a) => s.vaultRotate(a.vaultId)));
   handle('drive:vault:local:forget', byVault(async (a) => (isId(a.nodeId) ? s.vaultLocalForget(a.vaultId, a.nodeId) : invalid())));
+  // Drive 1.35 'vaultDelete': "Tresor löschen" (at once and for good)
+  handle('drive:vault:delete-info', byVault(async (a) => s.vaultDeleteInfo(a.vaultId)));
+  handle('drive:vault:delete', byVault(async (a) => {
+    if (!['device', 'recovery', 'manage'].includes(a.via)) return invalid();
+    if (a.via === 'recovery' && !isStr(a.recoveryKey, 200)) return invalid();
+    return s.vaultDelete(a.vaultId, { via: a.via, recoveryKey: a.via === 'recovery' ? a.recoveryKey : null });
+  }));
   // ── Drive 1.11 ─────────────────────────────────────────
   handle('drive:tree', byId(async (a) => s.tree(a.id)));
   handle('drive:vault:lock-status', wrap(async () => s.vaultLockStatus()));

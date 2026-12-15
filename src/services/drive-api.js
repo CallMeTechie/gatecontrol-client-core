@@ -47,6 +47,9 @@
  *          entfernen" from another own device (no proof; 409 conflict { reason: 'purge_pending' | 'state' }). Writes
  *          into a placeholder: 409 local_only / local_moving { nodeId, deviceId, deviceName, state }.
  *          (Drive 1.9 'vault'; POST nodes, uploads/commit and PATCH nodes/<id> take encrypted, nameCipher, keyVersion)
+ *   GET    …/api/vaults/<id>/summary · POST vaults/<id>/challenge { deviceId } · POST vaults/<id>/delete { confirm:
+ *          'DELETE', deviceId?, proof? | recoveryAuth? }   Drive 1.35 'vaultDelete' („Tresor löschen“: at once and for
+ *          good; 409 local_only { folders } while a folder lies on one device only)
  *   POST   …/api/ops/check { op, ids, target? } · POST ops { op, ids, target?, onConflict? } · GET ops/<id> · GET ops?state
  *   DELETE …/api/ops/<id> · POST ops/<id>/undo                   Drive 1.12 'bulk': jobs for many nodes (move, copy, trash …)
  *   POST   …/api/zip { ids, name? } → { url, name, expiresAt }    Drive 1.12 'zip' · POST links { nodeIds, … }: 'multiLink'
@@ -1404,6 +1407,42 @@ class DriveApi {
   async vaultLocalForget(id, nodeId, deviceId) {
     const r = await this.api('POST', `vaults/${this._vaultId(id)}/local/${this._id(nodeId)}/forget`, { body: { deviceId: this._deviceId(deviceId) } });
     return { forgotten: !!(r && r.forgotten === true), trashed: !!(r && r.trashed) };
+  }
+
+  // ── "Tresor löschen" (Drive 1.35, 'vaultDelete') ─────────
+
+  /** GET vaults/<id>/summary → what goes and who may delete it (utils/drive.js normalizeVaultSummary). */
+  async vaultSummary(id) {
+    const s = drive.normalizeVaultSummary(await this.api('GET', `vaults/${this._vaultId(id)}/summary`));
+    if (!s) throw new DriveError('bad summary answer', { code: 'bad_response' });
+    return s;
+  }
+
+  /** POST vaults/<id>/challenge { deviceId } → { challenge, expiresAt }: the device's proof (60 s, once). */
+  async vaultChallenge(id, deviceId) {
+    const r = await this.api('POST', `vaults/${this._vaultId(id)}/challenge`, { body: { deviceId: this._deviceId(deviceId) } });
+    if (!r || !isB64u(r.challenge, 200)) throw new DriveError('bad challenge answer', { code: 'bad_response' });
+    return { challenge: r.challenge, expiresAt: drive.isoOf(r.expiresAt) };
+  }
+
+  /**
+   * POST vaults/<id>/delete { confirm: 'DELETE', deviceId?, proof?, recoveryAuth? } → { vaultId, nodeId, files, folders,
+   * bytes, via } — at once and for good. 409 local_only { folders } while a folder lies on one device only.
+   */
+  async deleteVault(id, { deviceId = null, proof = null, recoveryAuth = null } = {}) {
+    const body = { confirm: 'DELETE' };
+    if (deviceId || proof) {
+      if (!isB64u(proof, 100)) throw new DriveError('invalid proof', { code: 'invalid' });
+      body.deviceId = this._deviceId(deviceId);
+      body.proof = proof;
+    }
+    if (recoveryAuth) {
+      if (!isB64u(recoveryAuth, 100)) throw new DriveError('invalid recovery proof', { code: 'invalid' });
+      body.recoveryAuth = recoveryAuth;
+    }
+    const r = drive.normalizeVaultDeleted(await this.api('POST', `vaults/${this._vaultId(id)}/delete`, { body }));
+    if (!r) throw new DriveError('bad delete answer', { code: 'bad_response' });
+    return r;
   }
 
   /** Streams the media `mediaId` into `dest` → { bytes, mime }. */
