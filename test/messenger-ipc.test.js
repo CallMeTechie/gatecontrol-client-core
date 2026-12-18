@@ -75,7 +75,7 @@ function setup(extra = {}) {
   const ctx = {
     app: { getVersion: () => '1.0.0', setLoginItemSettings() {}, getPath: () => tmp },
     dialog: { showSaveDialog: async () => ({ canceled: false, filePath: path.join(tmp, 'saved.pdf') }) },
-    getMainWindow: () => ({ isDestroyed: () => false, webContents: { send: (ch, p) => sent.push([ch, p]) } }),
+    getMainWindow: () => extra.window || ({ isDestroyed: () => false, webContents: { send: (ch, p) => sent.push([ch, p]) } }),
     store: createMemoryStore(),
     wgService: { writeConfig: async () => {} },
     apiClient: { configure() {}, setPeerId() {}, register: async () => ({ peerId: 7 }), ping: async () => ({ ok: true }) },
@@ -164,6 +164,20 @@ describe('messenger IPC', () => {
     messenger.emit('unread', 4);
     notifier.emit('navigate', { conversationId: 12 });
     assert.deepEqual(sent, [['chat:messages', { conversationId: 12, reason: 'new' }], ['chat:unread', 4], ['chat:navigate', { conversationId: 12 }]]);
+  });
+
+  it('a chat toast that started the app: its navigation waits for the loaded page', () => {
+    const got = [];
+    const wc = new EventEmitter();
+    let loading = true;
+    wc.isLoading = () => loading;
+    wc.send = (ch, p) => got.push([ch, p]);
+    const { notifier } = setup({ window: { isDestroyed: () => false, webContents: wc } });
+    notifier.emit('navigate', { conversationId: 12 });
+    assert.deepEqual(got, []);
+    loading = false;
+    wc.emit('did-finish-load');
+    assert.deepEqual(got, [['chat:navigate', { conversationId: 12 }]]);
   });
 
   it('saves a chat file and opens safe types only', async () => {

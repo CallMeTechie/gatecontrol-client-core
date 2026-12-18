@@ -586,7 +586,18 @@ function registerMessengerHandlers(handle, {
     try { win.webContents.send(channel, payload); } catch (err) { log.debug(`${channel} not delivered: ${err.message}`); }
   };
   for (const [event, channel] of Object.entries(CHAT_EVENTS)) m.on(event, (payload) => send(channel, payload));
-  if (chatNotifier && typeof chatNotifier.on === 'function') chatNotifier.on('navigate', (payload) => send('chat:navigate', payload));
+  if (chatNotifier && typeof chatNotifier.on === 'function') {
+    chatNotifier.on('navigate', (payload) => {
+      // a chat toast that started the app: the page is still loading, its listener is there once it has loaded
+      const win = getMainWindow && getMainWindow();
+      const wc = win && !(typeof win.isDestroyed === 'function' && win.isDestroyed()) ? win.webContents : null;
+      if (wc && typeof wc.isLoading === 'function' && wc.isLoading() && typeof wc.once === 'function') {
+        wc.once('did-finish-load', () => send('chat:navigate', payload));
+        return;
+      }
+      send('chat:navigate', payload);
+    });
+  }
 }
 
 module.exports = { registerMessengerHandlers, CHAT_EVENTS };
