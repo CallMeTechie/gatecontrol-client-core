@@ -50,11 +50,13 @@
  * (`network`, `timeout`, `not_configured`, `http_<status>`), and this
  * service's own: `locked`, `wrong_password`, `recovery_key`, `weak_password`,
  * `read_only`, `too_large`, `no_setup`, `not_remembered`, `remember_failed`,
- * `unsupported`, `empty`, `import_encrypted`, `import_unknown`, `invalid_answer`, `hello_on` (remember while Windows
+ * `unsupported`, `empty`, `import_encrypted`, `import_unknown`, `import_backup_codes` (a file of backup codes, no export),
+ * `invalid_answer`, `hello_on` (remember while Windows
  * Hello is on); Windows Hello: `hello_unavailable`, `hello_off`, `hello_cancelled`, `hello_locked`, `hello_failed`,
  * `hello_invalid` (the Hello key is gone or changed: turned off), `hello_blocked` (too many tries); wifiScan(): `no_adapter`,
  * `service_off`, `radio_off`, `location_denied`, `failed`; totpQr(): `none_found`, `hotp`, `invalid_code`,
- * `no_image`, `unsupported`, `cancelled`, `failed`.
+ * `no_image`, `unsupported`, `cancelled`, `failed`; backup codes (plugin 1.8.0): `too_large`, `encrypted`, `no_text`,
+ * `unreadable`, `format`, `missing`, `changed`, `cancelled`, `not_found`, `read_only`.
  *
  * Events: 'state' (status()), 'push' (context of a Vault push message).
  */
@@ -68,6 +70,7 @@ const { PLUGINS_PATH } = require('../utils/messenger');
 const vc = require('../utils/vault-crypto');
 const vault = require('../utils/vault');
 const vh = require('../utils/vault-hello');
+const vpdf = require('../utils/vault-pdf');
 const { t } = require('../i18n');
 
 const { MessengerError } = MessengerApi;
@@ -85,6 +88,10 @@ const MAX_NOTICES = 5;
 const WIFI_CODES = ['no_adapter', 'service_off', 'radio_off', 'location_denied'];
 const QR_SOURCES = ['screen', 'clipboard', 'file'];
 const QR_CODES = ['none_found', 'hotp', 'invalid_code', 'no_image', 'unsupported', 'cancelled'];
+// backup codes (plugin 1.8.0): a file of codes is small — text up to 64 KB, a PDF up to 5 MB (vault-pdf.js MAX_BYTES)
+const BACKUP_TEXT_EXT = ['txt', 'text', 'csv', 'md', ''];
+const BACKUP_FILES_MAX = 10;
+const BACKUP_TOKENS_MAX = 20;
 
 function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
 
@@ -119,6 +126,10 @@ class VaultService extends EventEmitter {
    * @param {object} [opts.log]
    * @param {Function} [opts.wifiScan] - Wi-Fi scan for Wi-Fi entries (default: services/wifi-scan.js scanWifi; tests)
    * @param {Function} [opts.totpQr] - QR code reader for 2FA keys (default: services/totp-qr.js scanTotpQr; tests)
+   * @param {object} [opts.dialog] - Electron dialog: „Datei wählen …“ of the backup code import (showOpenDialog)
+   * @param {Function} [opts.getMainWindow] - the window the dialog belongs to
+   * @param {(p: string) => Promise<void>} [opts.trashItem] - „Originaldatei löschen?“ of the backup code import: into
+   *   the recycle bin (Electron shell.trashItem); without it the offer is not made
    * @param {object} [opts.hello] - Windows Hello provider (services/windows-hello.js createWindowsHello(), or a fake):
    *   { available(), create(name, challenge), sign(name, challenge), remove(name) }; without it Hello is off
    * @param {string} [opts.helloName] - prefix of the Windows Hello key's name (one key per app and login)
@@ -129,7 +140,7 @@ class VaultService extends EventEmitter {
   constructor({
     apiClient, log, dir = null, protect = null, clipboard = null, notificationCenter = null, pushClient = null,
     powerMonitor = null, deviceName = null, kdf = null, api = null, timing = {}, now = Date.now, wifiScan = null,
-    totpQr = null, hello = null, helloName = 'GateControl Vault',
+    totpQr = null, hello = null, helloName = 'GateControl Vault', dialog = null, getMainWindow = null, trashItem = null,
   } = {}) {
     super();
     this.log = log || noopLog();
@@ -147,6 +158,10 @@ class VaultService extends EventEmitter {
     this._wifiScan = typeof wifiScan === 'function' ? wifiScan : null;
     this._totpQr = typeof totpQr === 'function' ? totpQr : null;
     this._qrRun = null;
+    this.dialog = dialog && typeof dialog.showOpenDialog === 'function' ? dialog : null;
+    this.getMainWindow = typeof getMainWindow === 'function' ? getMainWindow : () => null;
+    this.trashItem = typeof trashItem === 'function' ? trashItem : null;
+    this._backupFiles = new Map(); // token → { path, size, mtimeMs } of a file read for the backup code import
     this.hello = hello && typeof hello.sign === 'function' ? hello : null;
     this.helloName = helloName;
     this._helloOn = false;
@@ -629,6 +644,7 @@ class VaultService extends EventEmitter {
     this._decrypted.clear();
     this._emergency.clear();
     this._importDraft = null;
+    this._backupFiles.clear();
     this._recovering = false;
     // a setup not yet confirmed holds keys too: it starts over after a lock
     this._wipeSetup();
@@ -1409,8 +1425,15 @@ class VaultService extends EventEmitter {
           outbox = outbox.filter((o) => o.id !== sent.id);
         }
       } else if (res.code === 'conflict' && res.current) {
+        // 1.8.0: only backup codes ticked on both sides (a shared vault): both merged and sent again, no copy
+        const merged = !rekey && this._keys ? this._backupMerged(sent, queued, res.current, items.get(sent.id)) : null;
         // both versions stay: the server's as the entry, ours as a copy
         items.set(sent.id, res.current);
+        if (merged) {
+          outbox = outbox.filter((o) => o.id !== sent.id).concat(merged.save ? [merged.save] : []);
+          s = { ...s, items, outbox };
+          continue;
+        }
         // (a key change's save conflicting: just the newer version; a queued change of it meets it on its own)
         // locked meanwhile (no keys for the copy): ours stays queued and meets the conflict again once unlocked
         if (!rekey && this._keys) {
@@ -1439,6 +1462,36 @@ class VaultService extends EventEmitter {
   _plainOf(save) {
     const v = this._vault(save.vaultId);
     return v ? this._decryptBlob(v, save.id, save.baseRev + 1, save.keyRev, save.blob) : null;
+  }
+
+  /**
+   * A conflict that differs only in the used marks of backup codes (two people ticked codes of a shared entry at the
+   * same time) → { save } (the merged entry on top of the server's revision, to send) or { save: null } (the server's
+   * version already holds everything), else null (a normal conflict: the copy "(Konflikt)"). The rules are
+   * utils/vault.js backupMerge (the same as the portal and Android, backup-code-vectors.json "merge"); base is the
+   * version ours was made from, when the copy still has it.
+   */
+  _backupMerged(sent, queued, current, baseItem) {
+    try {
+      const mineSave = queued || sent;
+      if (current.vaultId !== mineSave.vaultId) return null;
+      const v = this._vault(mineSave.vaultId);
+      if (!v || !vault.canWrite(v)) return null;
+      const mine = this._plainOf(mineSave);
+      const theirs = this._decryptBlob(v, current.id, current.rev, current.keyRev, current.blob);
+      if (!mine || !theirs || (mine.backup === undefined && theirs.backup === undefined)) return null;
+      const base = baseItem && baseItem.rev === mineSave.baseRev && baseItem.blob
+        ? this._decryptBlob(v, baseItem.id, baseItem.rev, baseItem.keyRev, baseItem.blob) : null;
+      const merged = vault.backupMerge(mine, theirs, base);
+      if (!merged) return null;
+      if (vault.sameEntry(merged, theirs)) return { save: null };
+      const save = this._encryptSave(v, mineSave.id, current.rev, merged);
+      if (!save) return null;
+      this.log.info('Vault: a conflict of backup code marks merged');
+      return { save };
+    } catch {
+      return null;
+    }
   }
 
   _conflictCopy(save) {
@@ -1927,7 +1980,8 @@ class VaultService extends EventEmitter {
     await this._ensureLoaded();
     this._needKeys();
     const r = vault.parseImport(text);
-    if (!r.ok) throw fail(r.code === 'encrypted' ? 'import_encrypted' : 'import_unknown');
+    // 1.8.0 'import_backup_codes': no export, but a file of backup codes — the page opens the backup code import
+    if (!r.ok) throw fail(r.code === 'encrypted' ? 'import_encrypted' : r.code === 'backup_codes' ? 'import_backup_codes' : 'import_unknown');
     this._importDraft = {
       source: r.source, entries: r.entries, tagsFrom: r.tagsFrom || [], recycledFlags: r.recycledFlags || [],
     };
@@ -1938,25 +1992,29 @@ class VaultService extends EventEmitter {
    * The entries of the parsed import with the choices of the preview (1.7.0): takeRecycled (KeePass's recycle bin,
    * default off), keepTags ("Ordner/Gruppen als Tags übernehmen", default on), extraTag (one more tag for all).
    */
-  _importList({ keepTags = true, extraTag = '', takeRecycled = false } = {}) {
+  _importList({ keepTags = true, extraTag = '', takeRecycled = false, takeBackup = true } = {}) {
     const draft = this._importDraft;
     if (!draft) throw fail('no_import');
     const chosen = draft.entries.filter((e, i) => takeRecycled === true || !draft.recycledFlags[i]);
-    return vault.importWithTags(chosen, { keep: keepTags !== false, extra: typeof extraTag === 'string' ? extraTag : '' }).filter(Boolean);
+    const tagged = vault.importWithTags(chosen, { keep: keepTags !== false, extra: typeof extraTag === 'string' ? extraTag : '' }).filter(Boolean);
+    // 1.8.0 „Backup-Codes übernehmen“ (default on): codes in a note or a custom field of a login become its `backup`
+    return vault.importWithBackup(tagged, { take: takeBackup !== false, today: vault.localDay(this.now()) }).filter(Boolean);
   }
 
   /**
    * The preview of the parsed import (again after a choice changed, without the file again) →
    * { source, counts, duplicates, recycled, tagsFrom, tags: { tags: [{ tag, count }], tagged, untagged },
    *   preview: [{ index, type, title, username, host, hasPassword, hasTotp, duplicate, tags }] } — no secrets.
-   * opts: { vaultId?, keepTags?, extraTag?, takeRecycled? } (see _importList).
+   * opts: { vaultId?, keepTags?, extraTag?, takeRecycled?, takeBackup? } (see _importList). 1.8.0 backup: how many
+   * logins hold backup codes in a note or a custom field („Backup-Codes übernehmen“).
    */
-  async importPreview({ vaultId = null, keepTags = true, extraTag = '', takeRecycled = false } = {}) {
+  async importPreview({ vaultId = null, keepTags = true, extraTag = '', takeRecycled = false, takeBackup = true } = {}) {
     await this._ensureLoaded();
     this._needKeys();
     const draft = this._importDraft;
     if (!draft) throw fail('no_import');
-    const list = this._importList({ keepTags, extraTag, takeRecycled });
+    const list = this._importList({ keepTags, extraTag, takeRecycled, takeBackup });
+    const backup = vault.importBackupCount(this._importList({ keepTags, extraTag, takeRecycled, takeBackup: false }));
     // what the file brings, without the extra tag (the preview's "Ordner/Gruppen werden zu Tags")
     const brought = vault.importTags(this._importList({ keepTags: true, extraTag: '', takeRecycled }));
     const existing = this._entries.filter((e) => !e.trashed && (!vaultId || e.vaultId === vaultId)).map((e) => e.data);
@@ -1968,6 +2026,7 @@ class VaultService extends EventEmitter {
       recycled: draft.recycledFlags.filter(Boolean).length,
       tagsFrom: draft.tagsFrom.slice(),
       tags: brought,
+      backup,
       preview: list.map((e, index) => ({
         index, type: e.type, title: e.title, username: vault.entryUsername(e), host: e.urls.map(vault.urlHost).find(Boolean) || null,
         hasPassword: !!(e.fields.password || e.fields.secret), hasTotp: !!(e.fields.totp), duplicate: flags[index],
@@ -1981,12 +2040,12 @@ class VaultService extends EventEmitter {
    * keepTags, extraTag, takeRecycled) → { saved, skipped }. Duplicates are found without tags and never pass
    * their tags on to the entries already there.
    */
-  async importSave(vaultId, { skipDuplicates = true, keepTags = true, extraTag = '', takeRecycled = false } = {}) {
+  async importSave(vaultId, { skipDuplicates = true, keepTags = true, extraTag = '', takeRecycled = false, takeBackup = true } = {}) {
     await this._ensureLoaded();
     this._needKeys();
     const draft = this._importDraft;
     if (!draft) throw fail('no_import');
-    const all = this._importList({ keepTags, extraTag, takeRecycled });
+    const all = this._importList({ keepTags, extraTag, takeRecycled, takeBackup });
     const existing = this._entries.filter((e) => !e.trashed && e.vaultId === vaultId).map((e) => e.data);
     const list = skipDuplicates ? vault.withoutDuplicates(all, existing).keep : all;
     const saved = await this.saveMany(vaultId, list);
@@ -2207,6 +2266,233 @@ class VaultService extends EventEmitter {
       await this.save({ id: e.id, vaultId: e.vaultId, data });
     }
     return { created: ids.length, ids };
+  }
+
+  // ── Backup codes (plugin 1.8.0) ──────────────────────────
+
+  /**
+   * The text of a file, a paste or a PDF → the codes in it (utils/vault.js parseBackupCodes) and the entries they may
+   * belong to. { text } (a paste, a dropped text file read by the page) or { bytes, fileName } (a file: a PDF is read
+   * with utils/vault-pdf.js, a text decoded as UTF-8 / UTF-16 / Windows-1252) → { kind: 'text' | 'pdf', fileName,
+   * found: { codes: [{ c, used, sure, n? }], shape, expected, service, serviceFrom, account, single, lines, ignored,
+   * error }, target: { best, ranked: [{ id, vaultId, title, username, score, why, backupTotal, backupLeft }] } }.
+   * Codes: `too_large` (text > 64 KB, PDF > 5 MB), `encrypted` (a protected PDF), `no_text` (a scan without a text
+   * layer), `unreadable`. Nothing is kept: the bytes are dropped after reading, nothing is written to disk.
+   */
+  async backupParse({ text = null, bytes = null, fileName = '' } = {}) {
+    await this._ensureLoaded();
+    this._needKeys();
+    const name = typeof fileName === 'string' ? fileName.slice(0, 260) : '';
+    let kind = 'text';
+    let body = typeof text === 'string' ? text : null;
+    if (body === null) {
+      const b = bytes instanceof Uint8Array ? bytes : null;
+      if (!b) throw fail('invalid');
+      if (Buffer.from(b.subarray(0, 1024)).toString('latin1').includes('%PDF-')) {
+        kind = 'pdf';
+        const r = await vpdf.textItems(b);
+        if (r.error) throw fail(r.error === 'not_pdf' ? 'unreadable' : r.error);
+        if (!r.items.length) throw fail('no_text');
+        body = vault.pdfText(r.items);
+      } else {
+        if (b.length > vault.MAX_BACKUP_TEXT * 4) throw fail('too_large');
+        body = vault.decodeText(b);
+      }
+    }
+    if (body.length > vault.MAX_BACKUP_TEXT) throw fail('too_large');
+    const found = vault.parseBackupCodes(body, { fileName: name });
+    this._needKeys();
+    return { kind, fileName: name, found, target: this._backupTargets(found) };
+  }
+
+  /** The entries the codes may belong to (backupTarget over the writable login / 2FA entries), with what the dialog shows. */
+  _backupTargets(found) {
+    const live = this._entries.filter((e) => !e.trashed && vault.backupPlace(e.data) && vault.backupEditable(e.data));
+    const summaries = live.map(vault.entrySummary);
+    const writable = this._state.vaults.filter(vault.canWrite).map((v) => v.id);
+    const r = vault.backupTarget(summaries, { service: found.service, account: found.account }, { writable });
+    const byId = new Map(summaries.map((e) => [e.id, e]));
+    return {
+      best: r.best,
+      ranked: r.ranked.map((x) => {
+        const e = byId.get(x.id);
+        return { ...x, vaultId: e.vaultId, title: e.title, username: e.username, backupTotal: e.backupTotal == null ? null : e.backupTotal, backupLeft: e.backupLeft == null ? null : e.backupLeft };
+      }),
+    };
+  }
+
+  /**
+   * A file of the backup code import (picked in the dialog or dropped on the page): read into memory (a text up to
+   * 64 KB, a PDF up to 5 MB; only .txt, .text, .csv, .md, .pdf or no extension) → backupParse() plus a token for
+   * backupTrash() („Originaldatei löschen?“). Never followed: links; a folder, a missing file → `missing`.
+   */
+  async _backupFile(p) {
+    if (typeof p !== 'string' || !path.isAbsolute(p) || p.length > 4096) throw fail('invalid');
+    const base = path.basename(p);
+    const ext = path.extname(base).slice(1).toLowerCase();
+    const pdf = ext === 'pdf';
+    if (!pdf && !BACKUP_TEXT_EXT.includes(ext)) throw fail('format');
+    // one handle for the check and the read (no gap in which the path could change); a text file: 64 KB of characters
+    // may take up to 4 bytes each (UTF-8) — parseBackupCodes checks the text again
+    const max = pdf ? vpdf.MAX_BYTES : vault.MAX_BACKUP_TEXT * 4;
+    let fh;
+    try { fh = await fs.promises.open(p, 'r'); } catch { throw fail('missing'); }
+    let st;
+    let bytes;
+    try {
+      st = await fh.stat();
+      if (!st.isFile()) throw fail('missing');
+      if (!st.size) throw fail('empty');
+      if (st.size > max) throw fail('too_large');
+      const buf = Buffer.alloc(st.size);
+      const { bytesRead } = await fh.read(buf, 0, st.size, 0);
+      bytes = new Uint8Array(buf.buffer, buf.byteOffset, bytesRead);
+    } finally {
+      await fh.close().catch(() => {});
+    }
+    const r = await this.backupParse({ bytes, fileName: base });
+    let token = null;
+    if (this.trashItem) {
+      token = vc.newId();
+      this._backupFiles.set(token, { path: p, size: st.size, mtimeMs: st.mtimeMs });
+      while (this._backupFiles.size > BACKUP_TOKENS_MAX) this._backupFiles.delete(this._backupFiles.keys().next().value);
+    }
+    return { ...r, token };
+  }
+
+  /**
+   * Files of the backup code import, one result each (the dialog shows them one after the other): paths the preload
+   * read from dropped File objects (Electron webUtils) → { files: [{ …backupParse(), token, name }], rejected: [{ name,
+   * code }] }. At most 10.
+   */
+  async backupFiles(paths) {
+    await this._ensureLoaded();
+    this._needKeys();
+    const files = [];
+    const rejected = [];
+    const all = Array.isArray(paths) ? paths : [];
+    for (const p of all.slice(0, BACKUP_FILES_MAX)) {
+      const name = typeof p === 'string' ? path.basename(p).slice(0, 260) : '';
+      try {
+        files.push({ ...(await this._backupFile(p)), name });
+      } catch (err) {
+        if (err && err.code === 'locked') throw err;
+        rejected.push({ name, code: (err && err.code) || 'unreadable' });
+      }
+    }
+    for (const p of all.slice(BACKUP_FILES_MAX, BACKUP_FILES_MAX + 50)) rejected.push({ name: typeof p === 'string' ? path.basename(p).slice(0, 260) : '', code: 'too_many' });
+    return { files, rejected };
+  }
+
+  /** „Datei wählen …“ of the backup code import (text files and PDFs) → backupFiles(), or `cancelled`. */
+  async backupPick() {
+    this._needKeys();
+    if (!this.dialog) throw fail('unsupported');
+    const win = this.getMainWindow();
+    const opts = {
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: t('vault.backupFileFilter'), extensions: ['txt', 'text', 'csv', 'md', 'pdf'] }, { name: t('vault.backupFileAll'), extensions: ['*'] }],
+    };
+    const r = win ? await this.dialog.showOpenDialog(win, opts) : await this.dialog.showOpenDialog(opts);
+    if (!r || r.canceled || !Array.isArray(r.filePaths) || !r.filePaths.length) throw fail('cancelled');
+    return this.backupFiles(r.filePaths);
+  }
+
+  /**
+   * „Originaldatei löschen?“ after the codes were saved: the file of a token from backupFiles() into the recycle bin
+   * (shell.trashItem — never deleted for good), only while it is still the file that was read (size, time).
+   * Codes: `unsupported` (no recycle bin here), `not_found` (unknown token), `changed` (the file changed or is gone).
+   */
+  async backupTrash(token) {
+    if (!this.trashItem) throw fail('unsupported');
+    const f = typeof token === 'string' ? this._backupFiles.get(token) : null;
+    if (!f) throw fail('not_found');
+    this._backupFiles.delete(token);
+    let st;
+    try { st = await fs.promises.lstat(f.path); } catch { throw fail('changed'); }
+    if (!st.isFile() || st.size !== f.size || st.mtimeMs !== f.mtimeMs) throw fail('changed');
+    try {
+      await this.trashItem(f.path);
+    } catch {
+      throw fail('failed');
+    }
+    return {};
+  }
+
+  /** A login / 2FA entry one may change the backup codes of (unlocked, writable vault, not a later format). */
+  _backupEntry(id) {
+    const e = this._find(id);
+    if (e.trashed || !vault.backupPlace(e.data)) throw fail('invalid');
+    const v = this._vault(e.vaultId);
+    if (!v) throw fail('not_found');
+    if (!vault.canWrite(v) || !vault.backupEditable(e.data)) throw fail('read_only');
+    return e;
+  }
+
+  /**
+   * Saves a set of backup codes: { id } replaces the codes of that login / 2FA entry (the old set stays in its
+   * history), else { vaultId, title } makes „Neuer Eintrag“ (a login without a password, only with the codes).
+   * codes: [{ c, used? }] (used true → today), source: file | pdf | paste | manual | note | import → { id, total }.
+   */
+  async backupSave({ id = null, vaultId = null, title = '', codes = [], source = 'manual' } = {}) {
+    await this._ensureLoaded();
+    this._needKeys();
+    const list = (Array.isArray(codes) ? codes : []).slice(0, vault.MAX_BACKUP_CODES * 2);
+    const today = vault.localDay(this.now());
+    const src = vault.BACKUP_SOURCES.includes(source) ? source : 'manual';
+    let data;
+    let target;
+    if (id) {
+      const e = this._backupEntry(id);
+      data = vault.backupApply(e.data, list, { today, source: src });
+      target = { id: e.id, vaultId: e.vaultId };
+    } else {
+      const name = typeof title === 'string' ? title.trim().slice(0, 200) : '';
+      if (!name) throw fail('invalid');
+      data = vault.backupNewEntry(name, list, { today, source: src });
+      target = { id: null, vaultId };
+    }
+    if (!data || !data.backup) throw fail('empty');
+    const r = await this.save({ id: target.id, vaultId: target.vaultId, data });
+    return { id: r.id, total: data.backup.codes.length };
+  }
+
+  /**
+   * Ticks one backup code (used: true → today) or opens it again (false) → { left, total }. The code by its text
+   * (compared without blanks / "-", any case). Needs a writable vault (read role and emergency access: `read_only`).
+   * Each tick is a new version (history); a conflict of ticks only is merged on its own (see _backupMerged).
+   */
+  async backupMark(id, code, used) {
+    await this._ensureLoaded();
+    const e = this._backupEntry(id);
+    const data = vault.backupSetUsed(e.data, code, used ? vault.localDay(this.now()) : null);
+    if (!data) throw fail('not_found');
+    await this.save({ id: e.id, vaultId: e.vaultId, data });
+    const info = vault.backupInfo(data);
+    return { left: info.left, total: info.total };
+  }
+
+  /**
+   * Codes an entry keeps in its note or a custom field („In der Notiz stehen 10 Backup-Codes. Übernehmen?“) →
+   * { offer: { from: 'note' | 'custom', codes: [{ c, used }], lines | index, name? } | null }.
+   */
+  async backupOffer(id) {
+    await this._ensureLoaded();
+    const e = this._find(id);
+    if (e.trashed) return { offer: null };
+    return { offer: vault.backupOffer(e.data) };
+  }
+
+  /** Takes the offer over into the codes (replacing a set); remove: the note lines / the custom field go → { id, total }. */
+  async backupTakeOver(id, { remove = true } = {}) {
+    await this._ensureLoaded();
+    const e = this._backupEntry(id);
+    const offer = vault.backupOffer(e.data);
+    if (!offer) throw fail('empty');
+    const data = vault.backupTakeOver(e.data, offer, { remove: remove !== false, today: vault.localDay(this.now()) });
+    if (!data || !data.backup) throw fail('empty');
+    await this.save({ id: e.id, vaultId: e.vaultId, data });
+    return { id: e.id, total: data.backup.codes.length };
   }
 
   /** { strength, bits, good (fit as master password), words } */

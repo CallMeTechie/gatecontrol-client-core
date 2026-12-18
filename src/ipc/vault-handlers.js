@@ -47,8 +47,10 @@
  *   vault:emergencyRemove  ({ id }) → { ok }
  *   vault:emergencyStep    ({ id, step: 'request'|'deny'|'approve' }) → { ok, emergency }
  *   vault:emergencyOpen    ({ id }) → { ok, grantor, vaults, entries }
- *   vault:import:parse     ({ text, vaultId?, keepTags?, extraTag?, takeRecycled? }) → { ok, source, counts, duplicates,
- *                          recycled, tagsFrom, tags: { tags: [{ tag, count }], tagged, untagged }, preview: [{ …, tags }] }
+ *   vault:import:parse     ({ text, vaultId?, keepTags?, extraTag?, takeRecycled?, takeBackup? }) → { ok, source, counts, duplicates,
+ *                          recycled, tagsFrom, tags: { tags: [{ tag, count }], tagged, untagged }, backup, preview: [{ …, tags }] }
+ *                          (1.8.0: code import_backup_codes — a file of backup codes, no export: vault:backup:parse;
+ *                          takeBackup „Backup-Codes übernehmen“ from notes / custom fields, default true)
  *   vault:import:preview   ({ vaultId?, keepTags?, extraTag?, takeRecycled? }) → the same, for the parsed file (a choice changed)
  *   vault:import:save      ({ vaultId, skipDuplicates?, keepTags?, extraTag?, takeRecycled? }) → { ok, saved, skipped }
  *                          (keepTags: folders / groups / collections as tags, default true; extraTag: one more tag
@@ -81,6 +83,21 @@
  *   vault:note-secrets     ({ id }) → { ok, found: [{ index, title, service, preset, envName, expires, environment, kind, masked }] }
  *                          (lines of a note that look like API keys — values only masked)
  *   vault:convert-note     ({ id, mode: 'new'|'replace', picks: [{ index, title?, service? }], remove? }) → { ok, created, ids }
+ *   vault:backup:parse     ({ text, fileName? }) → { ok, kind, fileName, found: { codes: [{ c, used, sure, n? }], shape, expected,
+ *                          service, serviceFrom, account, single, lines: [{ t, k }], ignored, error }, target: { best,
+ *                          ranked: [{ id, vaultId, title, username, score, why, backupTotal, backupLeft }] } }   (a paste;
+ *                          plugin 1.8.0, utils/vault.js parseBackupCodes)
+ *   vault:backup:pick      () → { ok, files: [{ …parse, token, name }], rejected: [{ name, code }] }   (file dialog: text,
+ *                          PDF — read in main, utils/vault-pdf.js; codes cancelled, unsupported)
+ *   vault:backup:files     ({ paths }) → the same, for dropped files (paths from Electron webUtils in the preload)
+ *                          (rejected codes: format, missing, empty, too_large, encrypted, no_text, unreadable, too_many)
+ *   vault:backup:trash     ({ token }) → { ok }   („Originaldatei löschen?“: into the recycle bin, only the file read;
+ *                          codes unsupported, not_found, changed, failed)
+ *   vault:backup:save      ({ id } | { vaultId, title }, codes: [{ c, used? }], source?) → { ok, id, total }   (a new set
+ *                          replaces the entry's codes — the old ones stay in its history; without id: „Neuer Eintrag“)
+ *   vault:backup:mark      ({ id, code, used }) → { ok, left, total }   (tick / untick; read role: read_only)
+ *   vault:backup:offer     ({ id }) → { ok, offer: { from: 'note'|'custom', codes, lines | index, name? } | null }
+ *   vault:backup:takeover  ({ id, remove? }) → { ok, id, total }   (codes of the note / custom field into the section)
  *   vault:touch            () → { ok }
  *   vault:notices:clear    () → { ok }
  *
@@ -101,6 +118,8 @@ const MAX_PICKS = 50;
 const MAX_IMPORT = 20 * 1024 * 1024;  // text of an export file
 const MAX_TAG_TEXT = 200;             // a typed tag (cleaned to ≤ 40 characters in VaultService)
 const QR_SOURCES = ['screen', 'clipboard', 'file'];
+const MAX_BACKUP_PATHS = 60;          // dropped files of the backup code import (10 read, the rest „too many“)
+const MAX_BACKUP_INPUT = 100;         // codes of a save (normalised to ≤ 50)
 
 function fail(err) {
   return { ok: false, code: (err && err.code) || 'failed', error: (err && err.message) || 'failed', status: (err && err.status) || null };
@@ -211,7 +230,7 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
 
   // import (1.7.0: folders / groups → tags, one more tag for all, KeePass's recycle bin)
   const tagText = (v) => v === undefined || v === null || (typeof v === 'string' && v.length <= MAX_TAG_TEXT);
-  const importOpts = (a) => (tagText(a.extraTag) ? { keepTags: a.keepTags !== false, extraTag: a.extraTag || '', takeRecycled: a.takeRecycled === true } : null);
+  const importOpts = (a) => (tagText(a.extraTag) ? { keepTags: a.keepTags !== false, extraTag: a.extraTag || '', takeRecycled: a.takeRecycled === true, takeBackup: a.takeBackup !== false } : null);
   handle('vault:import:parse', wrap(async (a) => {
     const o = importOpts(a);
     if (typeof a.text !== 'string' || !a.text || a.text.length > MAX_IMPORT || (a.vaultId != null && !vault.isId(a.vaultId)) || !o) return invalid();
@@ -285,6 +304,28 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
       || a.picks.length > MAX_PICKS || !a.picks.every(pick)) return invalid();
     return s.convertNote(a.id, { mode: a.mode, picks: a.picks.map((p) => ({ index: p.index, title: p.title, service: p.service })), remove: a.remove !== false });
   }));
+  // backup codes (plugin 1.8.0): read a paste, a file (picked, dropped) or a PDF in main, save / tick / take over
+  const bkCode = (c) => c && typeof c === 'object' && typeof c.c === 'string' && c.c.length <= 256
+    && (c.used === undefined || c.used === null || typeof c.used === 'boolean' || (typeof c.used === 'string' && c.used.length <= 32));
+  handle('vault:backup:parse', wrap(async (a) => {
+    if (typeof a.text !== 'string' || !a.text || a.text.length > vault.MAX_BACKUP_TEXT) return invalid();
+    if (a.fileName !== undefined && (typeof a.fileName !== 'string' || a.fileName.length > 260)) return invalid();
+    return s.backupParse({ text: a.text, fileName: a.fileName || '' });
+  }));
+  handle('vault:backup:pick', wrap(() => s.backupPick()));
+  handle('vault:backup:files', wrap(async (a) => (Array.isArray(a.paths) && a.paths.length <= MAX_BACKUP_PATHS && a.paths.every((p) => typeof p === 'string' && p.length <= 4096)
+    ? s.backupFiles(a.paths) : invalid())));
+  handle('vault:backup:trash', wrap(async (a) => (typeof a.token === 'string' && vault.isId(a.token) ? s.backupTrash(a.token) : invalid())));
+  handle('vault:backup:save', wrap(async (a) => {
+    if ((a.id != null && !vault.isId(a.id)) || (a.id == null && (!vault.isId(a.vaultId) || !name(a.title)))
+      || !Array.isArray(a.codes) || !a.codes.length || a.codes.length > MAX_BACKUP_INPUT || !a.codes.every(bkCode)
+      || (a.source !== undefined && !vault.BACKUP_SOURCES.includes(a.source))) return invalid();
+    return s.backupSave({ id: a.id || null, vaultId: a.vaultId || null, title: a.title || '', codes: a.codes.map((c) => ({ c: c.c, used: c.used })), source: a.source || 'manual' });
+  }));
+  handle('vault:backup:mark', wrap(async (a) => (vault.isId(a.id) && typeof a.code === 'string' && a.code.length <= 256 && typeof a.used === 'boolean'
+    ? s.backupMark(a.id, a.code, a.used) : invalid())));
+  handle('vault:backup:offer', wrap(async (a) => (vault.isId(a.id) ? s.backupOffer(a.id) : invalid()), passive));
+  handle('vault:backup:takeover', wrap(async (a) => (vault.isId(a.id) ? s.backupTakeOver(a.id, { remove: a.remove !== false }) : invalid())));
   handle('vault:touch', wrap(async () => {}));
   handle('vault:notices:clear', wrap(async () => { s.clearNotices(); }));
 

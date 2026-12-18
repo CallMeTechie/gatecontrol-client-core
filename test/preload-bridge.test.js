@@ -119,7 +119,8 @@ describe('createBridgeApi', () => {
       'signin:cancel', 'signin:methods', 'signin:microsoft', 'signin:password', 'support:send', 'system:run-as', 'traffic:stats',
       'tunnel:connect', 'tunnel:disconnect', 'tunnel:reconnect', 'tunnel:status', 'update:check', 'update:install',
       'update:policy',
-      'vault:addMember', 'vault:changePassword', 'vault:check', 'vault:completeRecovery', 'vault:convert-note', 'vault:copy', 'vault:createVault',
+      'vault:addMember', 'vault:backup:files', 'vault:backup:mark', 'vault:backup:offer', 'vault:backup:parse', 'vault:backup:pick',
+      'vault:backup:save', 'vault:backup:takeover', 'vault:backup:trash', 'vault:changePassword', 'vault:check', 'vault:completeRecovery', 'vault:convert-note', 'vault:copy', 'vault:createVault',
       'vault:deleteAccount', 'vault:deleteVault', 'vault:detect', 'vault:emergency', 'vault:emergencyAdd', 'vault:emergencyOpen',
       'vault:emergencyRemove', 'vault:emergencyStep', 'vault:entries', 'vault:entry', 'vault:generate', 'vault:hello:check',
       'vault:hello:set', 'vault:history', 'vault:import:parse', 'vault:import:preview', 'vault:import:save', 'vault:lock', 'vault:match', 'vault:note-secrets', 'vault:notices:clear', 'vault:people', 'vault:purge',
@@ -154,6 +155,16 @@ describe('createBridgeApi', () => {
     // without webUtils nothing is read from the objects
     createBridgeApi(ipc, i18n).print.addDropped([{ name: 'x', path: 'C:\\Windows\\win.ini' }]);
     assert.deepEqual(ipc.calls.invoke.at(-1), ['print:dropped', { paths: [] }]);
+  });
+
+  it('vault.backupDropped: the paths of dropped backup code files come from webUtils only', async () => {
+    const ipc = fakeIpcRenderer();
+    const real = { name: 'beispiel-cloud-backup-codes.txt' };
+    const webUtils = { getPathForFile: (f) => { if (f !== real) throw new TypeError('not a File'); return 'C:\\Users\\test\\beispiel-cloud-backup-codes.txt'; } };
+    createBridgeApi(ipc, i18n, { webUtils }).vault.backupDropped([real, { name: 'x', path: 'C:\\Windows\\win.ini' }]);
+    assert.deepEqual(ipc.calls.invoke.at(-1), ['vault:backup:files', { paths: ['C:\\Users\\test\\beispiel-cloud-backup-codes.txt'] }]);
+    createBridgeApi(ipc, i18n).vault.backupDropped([{ name: 'x', path: 'C:\\Windows\\win.ini' }]);
+    assert.deepEqual(ipc.calls.invoke.at(-1), ['vault:backup:files', { paths: [] }]);
   });
 
   it('subscriptions pass the payload and unsubscribe the same handler', () => {
