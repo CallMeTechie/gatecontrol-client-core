@@ -132,6 +132,36 @@ context }` — instead of the portal (Notizen & Aufgaben, the morning hint
 Without `protocol` the toasts have no buttons; a click on the toast still
 opens the entry (event `navigate`). Unknown/stale nonces only open the inbox.
 
+### 5a. Toast clicks without the toast object (Electron `Notification.handleActivation`)
+
+A click on a toast that lives on in the Windows notification center (the
+banner is gone, the app was restarted, or the center no longer keeps the object
+after `MAX_TOASTS`) reaches no `click` event. On Windows with Electron's
+`Notification.handleActivation` the center registers the app's one callback
+(`start()` / `listenActivations()`; Electron keeps only one) and every toast
+carries its activation argument as `launch`:
+
+- an inbox entry: `gcnotify|open|<id>|<nonce>` — the nonce is an HMAC-SHA256 of
+  the id with a random key kept in the store (`notificationsLaunchKey`), so it
+  survives a restart but cannot be made up for another entry; a wrong nonce
+  only opens the inbox, nothing is opened or read;
+- a local toast (`notify()`): `gcnotify|local|<id>` — brings the app up when
+  the object is gone (a live one runs its `onClick` as before).
+
+The activation opens the entry like a click on its toast: the page that claimed
+it (`addClickRoute`, e.g. Mail on its message) or the inbox entry, and marks it
+read. An entry the cache does not know is fetched from the server first; in the
+first `coldStartMs` (30 s) after the start the pages get up to
+`activationWaitMs` (8 s) to claim a plugin's entry (their services are still
+starting). A live toast reports a click both as `click` and through the
+callback: it opens once. `handleArgv()` also takes `gcnotify|…` from the
+command line. The `navigate` event (and `chat:navigate`) waits for the loaded
+page when the click started the app.
+
+Chat toasts (`gcchat|…`, `ChatNotifier`) come through the same callback:
+`addActivationHandler(handler)`; a chat activation before its handler is there
+(cold start) is handed to it when it registers.
+
 ### 6. Tray
 
 ```js
@@ -359,7 +389,8 @@ accepts an optional `agent` (e.g. a proxy agent) if an app ever needs one.
 | `routes()` / `setRoute(topic, dest)` | where each kind of notification appears (`PushClient.fetchRoutes()` / `setRoute()`): `{ ok, routes }` / `{ ok: false, error }` |
 | `openTarget({ route, topic, data })` | a notice card's link: `navigate` `{ route, id: null, context }` when a click route claims the notification → `{ ok: true, route }`, else `{ ok: false }` |
 | `notify({ title, body, priority, collapseKey, force, onClick })` | local app notification through the same wrapper |
-| `handleArgv(argv)` / `handleProtocolUrl(url)` | toast button activation |
+| `handleArgv(argv)` / `handleProtocolUrl(url)` | toast button activation (and a toast's body click on the command line) |
+| `listenActivations()` / `handleActivation(details)` / `addActivationHandler(handler)` / `supportsActivation()` | the app's one `Notification.handleActivation` callback (Windows): opens the entry of a toast also without its object (section 5a); other services' toasts (chat) through `addActivationHandler` |
 | `openInbox(id?)` | show the window on the inbox (event `navigate`) |
 | `addClickRoute(route, resolve)` / `clickTarget(entry)` | an app page claims its entries: a toast click opens `route` (event `navigate` `{ route, id, context }`, context = `resolve(entry)`) instead of the inbox while `resolve` answers; used by `SchoolService` (`plg-gatecontrol-schule`) |
 | `addToastImage(resolve)` | a service adds a picture to the toasts of its pushes: `resolve(entry)` → `null` (not its push: the toast shows at once) or a Promise of an absolute image file (shown below the text, `<image src>` in the toast XML); the toast waits at most `toastImageWaitMs` (5 s), not at all when the entry was read / withdrawn meanwhile; used by `CamerasService` (camera pushes of Tür & Kamera, the push's `imageUrl` or a fresh still). Entries keep `image_url` (`/notify-media/…`) when the push has a picture |

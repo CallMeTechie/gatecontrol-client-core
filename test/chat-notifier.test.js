@@ -31,7 +31,8 @@ function fakeNotification({ activation = true } = {}) {
     static isSupported() { return true; }
   }
   FakeNotification.created = created;
-  if (activation) FakeNotification.handleActivation = (cb) => { FakeNotification.activate = cb; };
+  FakeNotification.registrations = 0;
+  if (activation) FakeNotification.handleActivation = (cb) => { FakeNotification.registrations++; FakeNotification.activate = cb; };
   return FakeNotification;
 }
 
@@ -160,7 +161,29 @@ describe('ChatNotifier', () => {
     await new Promise((r) => setTimeout(r, 5));
     N.activate({ arguments: reply.replace('|12|', '|13|'), type: 'reply', userInputs: { reply: '   ' } });
     assert.deepEqual(nav.at(-1), { conversationId: 13 });
-    assert.equal(N.activate({ arguments: 'gatecontrol-notify', type: 'click' }), false);
+    // not a chat toast: the center's (a toast from before core 1.9 brings up the inbox), no chat opens
+    const navs = nav.length;
+    assert.equal(N.activate({ arguments: 'gatecontrol-notify', type: 'click' }), true);
+    assert.equal(nav.length, navs);
+  });
+
+  it('one activation callback (Electron keeps only one): the center\'s, which hands chat toasts here', async () => {
+    const { N, nc, push, nav } = setup();
+    assert.equal(N.registrations, 1);
+    nc.start();
+    assert.equal(N.registrations, 1);
+    // a chat toast and an inbox toast through the same callback
+    push.emit('notification', chatPush(1));
+    await tick();
+    N.activate({ arguments: /launch="([^"]+)"/.exec(N.created[0].opts.toastXml)[1], type: 'click' });
+    assert.deepEqual(nav, [{ conversationId: 12 }]);
+    const navs = [];
+    nc.on('navigate', (e) => navs.push(e));
+    nc.handleNotification({ seq: 90, id: 9090, topic: 'devices', title: 'Gateway', body: 'offline', created_at: new Date().toISOString() });
+    const launch = /launch="([^"]+)"/.exec(N.created.at(-1).opts.toastXml)[1];
+    assert.equal(N.activate({ arguments: launch, type: 'click' }), true);
+    await tick();
+    assert.deepEqual(navs, [{ route: 'inbox', id: 9090 }]);
   });
 
   it('cold start: an activation for an unknown toast still replies to that chat', async () => {

@@ -51,7 +51,8 @@ function actionUrl(scheme, nonce) {
  * @param {boolean} [opts.silent=false] - no sound
  * @param {Array<{ label: string, nonce: string }>} [opts.buttons] - max. 5 (Windows limit)
  * @param {string} [opts.scheme] - protocol for the buttons; none → no buttons
- * @param {string} [opts.launch] - argument of a body click (foreground)
+ * @param {string} [opts.launch] - argument of a body click (foreground; notifyArgs() / notifyLocalArgs(), which
+ *   Notification.handleActivation reports even when the toast object is gone — NotificationCenter.handleActivation)
  * @param {string} [opts.imagePath] - app logo override (absolute file path)
  * @param {string} [opts.inlineImagePath] - a picture below the text (absolute file path, e.g. a camera still)
  * @returns {string}
@@ -104,6 +105,39 @@ function parseActionUrl(url, scheme) {
   if (u.hostname !== 'notify' || u.pathname !== '/action') return null;
   const t = u.searchParams.get('t');
   return t && /^[A-Za-z0-9_-]{8,64}$/.test(t) ? t : null;
+}
+
+// Body click of an inbox entry's toast: `gcnotify|open|<entry id>|<nonce>`. The nonce is an HMAC of the id with a
+// key the app keeps (NotificationCenter), so it is still valid after a restart (the toast lives on in the Windows
+// notification center) but cannot be made up for another entry. Local toasts (notify()) carry `gcnotify|local|<id>`:
+// a click on one only brings the app up.
+const NOTIFY_ARG_RE = /^gcnotify\|open\|([1-9]\d{0,14})\|([A-Za-z0-9_-]{16,64})$/;
+const NOTIFY_LOCAL_RE = /^gcnotify\|local\|([0-9a-f]{12})$/;
+
+/** Activation argument (toast `launch`) of an inbox entry's toast. */
+function notifyArgs(id, nonce) {
+  return `gcnotify|open|${id}|${nonce}`;
+}
+
+/** Activation argument of a local toast (notify()); `localId` is 12 hex digits. */
+function notifyLocalArgs(localId) {
+  return `gcnotify|local|${localId}`;
+}
+
+/**
+ * Parse the activation argument of a notification toast →
+ * { action: 'open', id, nonce } | { action: 'local', localId } | null (anything else, also a malformed one).
+ */
+function parseNotifyArgs(args) {
+  if (typeof args !== 'string' || args.length > 120) return null;
+  const s = args.trim();
+  let m = NOTIFY_ARG_RE.exec(s);
+  if (m) {
+    const id = Number(m[1]);
+    return Number.isSafeInteger(id) ? { action: 'open', id, nonce: m[2] } : null;
+  }
+  m = NOTIFY_LOCAL_RE.exec(s);
+  return m ? { action: 'local', localId: m[1] } : null;
 }
 
 const CHAT_ARG_RE = /^gcchat\|(open|reply|read)\|(\d{1,15})\|(\d{0,15})\|(\d{0,15})\|([A-Za-z0-9_-]{8,64})$/;
@@ -177,4 +211,7 @@ function buildChatToastXml({
   return lines.join('');
 }
 
-module.exports = { buildToastXml, parseActionUrl, actionUrl, xmlEscape, buildChatToastXml, chatArgs, parseChatArgs };
+module.exports = {
+  buildToastXml, parseActionUrl, actionUrl, xmlEscape, buildChatToastXml, chatArgs, parseChatArgs,
+  notifyArgs, notifyLocalArgs, parseNotifyArgs,
+};

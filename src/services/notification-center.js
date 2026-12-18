@@ -13,6 +13,11 @@
  *     portal (one-time login link) or mute the topic for 1 h;
  *   - click → show the app window on the inbox entry (event 'navigate'),
  *     or on an app page that claimed the entry (addClickRoute, e.g. Schule);
+ *     on Windows also when the toast object is gone (from the notification
+ *     center, after a restart): the one Notification.handleActivation callback
+ *     of the app (listenActivations) gets the toast's signed activation
+ *     argument (gcnotify|open|<id>|<nonce>), chat toasts through
+ *     addActivationHandler;
  *     openTarget() does the same for a notification shown as a notice card
  *     in a chat (Messenger 1.6);
  *   - where each kind of notification appears (core 1.191 push routes:
@@ -51,7 +56,7 @@ const EventEmitter = require('events');
 const crypto = require('crypto');
 const { t } = require('../i18n');
 const { readNotificationSettings } = require('../utils/notify-schema');
-const { buildToastXml, parseActionUrl } = require('../utils/toast-xml');
+const { buildToastXml, parseActionUrl, notifyArgs, notifyLocalArgs, parseNotifyArgs, parseChatArgs } = require('../utils/toast-xml');
 const notifyRoutes = require('../utils/notify-routes');
 const { isNotifyMediaPath } = require('../utils/messenger');
 const { portalTab } = require('../utils/portal');
@@ -78,6 +83,14 @@ function isToastDenied(error) {
 }
 const MUTE_MS = 60 * 60 * 1000;
 const MAX_TOASTS = 50; // toast references kept for close() (Action Center)
+// A live toast reports a click twice: as the object's 'click' and through Notification.handleActivation.
+const OPEN_DEDUPE_MS = 1500;
+// A chat toast activation that came before the chat handler (cold start) waits this long for it.
+const PENDING_ACTIVATION_MS = 60 * 1000;
+const ACTIVATION_POLL_MS = 250;
+// Body click of a toast from before the activation arguments (core 1.9): only "the app's toast".
+const LEGACY_LAUNCH = 'gatecontrol-notify';
+const LAUNCH_KEY_RE = /^[0-9a-f]{64}$/;
 const QUIET_PORTAL_TARGET = '/portal#benachrichtigungen'; // portal tab "Meine Benachrichtigungen"
 
 const URGENCY = { info: 'low', normal: 'normal', high: 'normal', critical: 'critical' };
@@ -181,11 +194,16 @@ class NotificationCenter extends EventEmitter {
    * @param {number} [opts.burstLimit=5] - at most this many toasts …
    * @param {number} [opts.burstWindowMs=10000] - … per window (inbox gets everything)
    * @param {() => number} [opts.now=Date.now]
+   * @param {string} [opts.launchKeyStoreKey='notificationsLaunchKey'] - store key of the key that signs the toasts'
+   *   activation arguments (handleActivation; kept so a toast still opens its entry after a restart)
+   * @param {number} [opts.coldStartMs=30000] - an activation this soon after the start (the click started the app) …
+   * @param {number} [opts.activationWaitMs=8000] - … waits at most this long for a page to claim the entry
    */
   constructor({
     store, log, pushClient, Notification, platform = process.platform, protocol = null, icon = null,
     toastImagePath = null, showWindow, openPortal, storeKey = 'notifications', inboxKey = 'notificationsInbox',
     maxItems = MAX_ITEMS, staleToastMs = 6 * 60 * 60 * 1000, burstLimit = 5, burstWindowMs = 10000, now = Date.now,
+    launchKeyStoreKey = 'notificationsLaunchKey', coldStartMs = 30 * 1000, activationWaitMs = 8000,
   } = {}) {
     super();
     this.store = store;
@@ -204,6 +222,15 @@ class NotificationCenter extends EventEmitter {
     this.burstLimit = burstLimit;
     this.burstWindowMs = burstWindowMs;
     this.now = now;
+    this.launchKeyStoreKey = launchKeyStoreKey;
+    this.coldStartMs = coldStartMs;
+    this.activationWaitMs = activationWaitMs;
+    this._bornAt = now();
+    this._launchKey = null;            // Buffer (HMAC key of the activation arguments), loaded on first use
+    this._activationHandlers = [];     // services' toasts activated through the same callback (ChatNotifier)
+    this._activationListening = false; // Notification.handleActivation registered
+    this._pendingActivations = [];     // chat activations before the chat handler: { details, at }
+    this._lastOpen = { id: null, at: 0 };
 
     this.pushClient = null;
     this._chat = null;
@@ -284,9 +311,10 @@ class NotificationCenter extends EventEmitter {
     this.pushClient = null;
   }
 
-  /** Start the push client (when attached). */
+  /** Start the push client (when attached) and listen to toast activations (Windows). */
   start() {
     if (this.pushClient) this.pushClient.start();
+    this.listenActivations();
   }
 
   /** Stop the push client and timers; the inbox cache stays. */
@@ -1053,6 +1081,8 @@ class NotificationCenter extends EventEmitter {
         toastXml: buildToastXml({
           title, body, attribution, priority: entry.priority, silent: decision.silent,
           buttons, scheme: this.protocol, imagePath: this.toastImagePath, inlineImagePath: inlineImage,
+          // a click on the toast reaches handleActivation also when this object is gone (notification center, restart)
+          launch: entry.id > 0 ? notifyArgs(entry.id, this._launchNonce(entry.id)) : notifyLocalArgs(String(id).slice(6)),
         }),
       };
     } else {
@@ -1102,11 +1132,174 @@ class NotificationCenter extends EventEmitter {
   }
 
   _onToastClick(id) {
+    this._openEntry(id).catch((err) => this.log.warn(`Opening the notification failed: ${err.message}`));
+  }
+
+  /**
+   * Open an entry like a click on its toast: the app comes up on the page that claimed it (clickTarget) or on the
+   * inbox entry, and it is read. The same entry twice within OPEN_DEDUPE_MS (a live toast reports its click as the
+   * object's 'click' and through handleActivation) opens once. From an activation (`activation: true`): an entry the
+   * cache does not know (yet) is fetched from the server first, and shortly after the start of the app (the click
+   * started it, the services are still starting) the pages get up to activationWaitMs to claim a plugin's entry.
+   */
+  async _openEntry(id, { activation = false } = {}) {
+    const at = this.now();
+    if (this._lastOpen.id === id && at - this._lastOpen.at >= 0 && at - this._lastOpen.at < OPEN_DEDUPE_MS) return;
+    this._lastOpen = { id, at };
     this._show();
-    const entry = this._items.find((e) => e.id === id);
-    const target = entry ? this.clickTarget(entry) : null;
+    let entry = this._items.find((e) => e.id === id);
+    if (!entry && activation && this.pushClient) {
+      await this.refresh().catch(() => null);
+      entry = this._items.find((e) => e.id === id);
+    }
+    let target = entry ? this.clickTarget(entry) : null;
+    // only plugin pushes have pages that claim them (Mail, Schule, …); the others open the inbox at once
+    const claimable = !!entry && typeof entry.topic === 'string' && entry.topic.startsWith('plugin:');
+    if (!target && claimable && activation && at - this._bornAt < this.coldStartMs) target = await this._awaitClickTarget(entry);
     this.emit('navigate', target ? { route: target.route, id, context: target.context } : { route: 'inbox', id });
     this.markRead([id]).catch(() => {});
+  }
+
+  /** clickTarget(entry) again every ACTIVATION_POLL_MS until a page claims it or activationWaitMs passed (→ null). */
+  _awaitClickTarget(entry) {
+    const until = Date.now() + this.activationWaitMs;
+    return new Promise((resolve) => {
+      const step = () => {
+        const target = this.clickTarget(this._items.find((e) => e.id === entry.id) || entry);
+        if (target || Date.now() >= until) { resolve(target); return; }
+        const timer = setTimeout(step, ACTIVATION_POLL_MS);
+        if (timer.unref) timer.unref();
+      };
+      step();
+    });
+  }
+
+  // ── Toast activation (Notification.handleActivation, Windows) ──
+
+  /** Does Electron report toast activations (Windows, Notification.handleActivation)? */
+  supportsActivation() {
+    if (this.platform !== 'win32') return false;
+    const N = this._NotificationClass();
+    return !!N && typeof N.handleActivation === 'function';
+  }
+
+  /**
+   * Register the app's one Notification.handleActivation callback (Electron keeps only one, so the other toasts —
+   * ChatNotifier — come through addActivationHandler). It reports a click on a toast also when the toast object is
+   * gone: from the Windows notification center, after a restart (cold start: the click started the app) and after
+   * MAX_TOASTS. Idempotent. → true when listening.
+   */
+  listenActivations() {
+    if (this._activationListening) return true;
+    if (!this.supportsActivation()) return false;
+    try {
+      this._NotificationClass().handleActivation((details) => this.handleActivation(details));
+      this._activationListening = true;
+    } catch (err) {
+      this.log.warn(`Toast activation unavailable: ${err.message}`);
+    }
+    return this._activationListening;
+  }
+
+  /**
+   * A service whose toasts are activated through the same callback (ChatNotifier, `gcchat|…`):
+   * handler(details) → true when it was one of its toasts. Chat activations that came before it (cold start) are
+   * handed to it now. Starts listening (listenActivations).
+   * @returns {() => void} removes the handler again
+   */
+  addActivationHandler(handler) {
+    if (typeof handler !== 'function') throw new TypeError('addActivationHandler: handler required');
+    this._activationHandlers.push(handler);
+    const now = this.now();
+    const pending = this._pendingActivations.splice(0).filter((p) => now - p.at >= 0 && now - p.at < PENDING_ACTIVATION_MS);
+    for (const p of pending) {
+      let taken = false;
+      try { taken = handler(p.details) === true; } catch (err) { this.log.warn(`Toast activation failed: ${err.message}`); }
+      if (!taken) this._pendingActivations.push(p);
+    }
+    this.listenActivations();
+    return () => { this._activationHandlers = this._activationHandlers.filter((h) => h !== handler); };
+  }
+
+  /**
+   * One toast activation { arguments, type, reply?, userInputs? } (Notification.handleActivation): the services'
+   * handlers first (chat), then the center's own toasts — `gcnotify|open|<id>|<nonce>` opens that entry like a click
+   * on its toast (its page, else the inbox; the nonce must be the one this app signed), `gcnotify|local|<id>` and a
+   * toast from before (`gatecontrol-notify`) bring the app up. Anything else is ignored.
+   * @returns {boolean} true when handled
+   */
+  handleActivation(details) {
+    const raw = details && typeof details === 'object' && typeof details.arguments === 'string' ? details.arguments : '';
+    if (!raw || raw.length > 4096) return false;
+    for (const h of this._activationHandlers.slice()) {
+      try {
+        if (h(details) === true) return true;
+      } catch (err) {
+        this.log.warn(`Toast activation failed: ${err.message}`);
+      }
+    }
+    if (this._activateNotify(raw)) return true;
+    if (raw.trim() === LEGACY_LAUNCH) {
+      this.openInbox(null);
+      return true;
+    }
+    // a chat toast before the chat handler is there (cold start): kept for it a little while
+    if (parseChatArgs(raw)) {
+      this._pendingActivations.push({ details, at: this.now() });
+      if (this._pendingActivations.length > 5) this._pendingActivations.shift();
+      return true;
+    }
+    return false;
+  }
+
+  /** `gcnotify|…` (handleActivation, handleArgv) → true when it was one (handled), false for anything else. */
+  _activateNotify(raw) {
+    const args = parseNotifyArgs(raw);
+    if (!args) return false;
+    if (args.action === 'local') {
+      // a live toast runs its own click handler (onClick); one from the notification center brings the app up
+      if (!this._toasts.has(`local:${args.localId}`)) this._show();
+      return true;
+    }
+    if (!this._launchNonceOk(args.id, args.nonce)) {
+      // not signed here (another installation, a made-up argument): the inbox, nothing is opened or read
+      this.log.warn('Toast activation with an unknown token: the inbox opens');
+      this.openInbox(null);
+      return true;
+    }
+    this._openEntry(args.id, { activation: true }).catch((err) => this.log.warn(`Opening the notification failed: ${err.message}`));
+    return true;
+  }
+
+  /** The key of the activation arguments (32 random bytes, kept in the store so toasts outlive a restart). */
+  _launchKeyBytes() {
+    if (this._launchKey) return this._launchKey;
+    let hex = null;
+    try {
+      const v = this.store && this.store.get(this.launchKeyStoreKey);
+      if (typeof v === 'string' && LAUNCH_KEY_RE.test(v)) hex = v;
+    } catch (err) {
+      this.log.warn(`Toast activation key unreadable: ${err.message}`);
+    }
+    if (!hex) {
+      hex = crypto.randomBytes(32).toString('hex');
+      try { if (this.store) this.store.set(this.launchKeyStoreKey, hex); } catch (err) {
+        this.log.warn(`Toast activation key could not be saved: ${err.message}`);
+      }
+    }
+    this._launchKey = Buffer.from(hex, 'hex');
+    return this._launchKey;
+  }
+
+  /** The nonce of an entry's toast activation: HMAC-SHA256 of its id, 22 characters base64url. */
+  _launchNonce(id) {
+    return crypto.createHmac('sha256', this._launchKeyBytes()).update(`gcnotify|open|${id}`).digest('base64url').slice(0, 22);
+  }
+
+  _launchNonceOk(id, nonce) {
+    const want = Buffer.from(this._launchNonce(id));
+    const got = Buffer.from(String(nonce || ''));
+    return want.length === got.length && crypto.timingSafeEqual(want, got);
   }
 
   // ── App pages that open their own entries ────────────────
@@ -1171,12 +1364,17 @@ class NotificationCenter extends EventEmitter {
 
   /**
    * Toast button activation: the app passes the URL (or the whole argv of
-   * `second-instance`). Returns true when it was a notification action.
+   * `second-instance`, or process.argv at the start). A toast's body click
+   * (`gcnotify|open|<id>|<nonce>`), when Windows hands it over on the command
+   * line, opens its entry (handleActivation). Returns true when it was a
+   * notification action.
    */
   handleArgv(argv) {
     const list = Array.isArray(argv) ? argv : [argv];
     for (const arg of list) {
-      if (typeof arg !== 'string' || !this.protocol || !arg.toLowerCase().startsWith(`${this.protocol}:`)) continue;
+      if (typeof arg !== 'string') continue;
+      if (arg.startsWith('gcnotify|') && this._activateNotify(arg)) return true;
+      if (!this.protocol || !arg.toLowerCase().startsWith(`${this.protocol}:`)) continue;
       return this.handleProtocolUrl(arg);
     }
     return false;

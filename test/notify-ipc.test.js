@@ -187,6 +187,24 @@ describe('notify IPC', () => {
     assert.deepEqual(await handlers['notify:test']({}), { ok: false, error: 'not_configured' });
   });
 
+  it('a navigate while the page is still loading (the click started the app) waits for the loaded page', () => {
+    const { center, setWindow } = setup();
+    const sent = [];
+    const wc = new EventEmitter();
+    let loading = true;
+    wc.isLoading = () => loading;
+    wc.send = (ch, payload) => sent.push([ch, payload]);
+    setWindow({ isDestroyed: () => false, webContents: wc });
+    center.emit('navigate', { route: 'inbox', id: 11 });
+    center.emit('status', center.status());
+    assert.deepEqual(sent.map((s) => s[0]), ['notify:status'], 'other events as before');
+    loading = false;
+    wc.emit('did-finish-load');
+    assert.deepEqual(sent.at(-1), ['notify:navigate', { route: 'inbox', id: 11 }]);
+    center.emit('navigate', { route: 'inbox', id: 12 });
+    assert.deepEqual(sent.at(-1), ['notify:navigate', { route: 'inbox', id: 12 }]);
+  });
+
   it('forwards center events to the main window, skips a destroyed window', () => {
     const { center, sent, setWindow } = setup();
     center.handleNotification(n(1));

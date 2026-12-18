@@ -1054,7 +1054,16 @@ function registerNotifyHandlers(handle, { notificationCenter: nc, getMainWindow,
     nc.on(event, (payload) => {
       const win = getMainWindow && getMainWindow();
       if (!win || (typeof win.isDestroyed === 'function' && win.isDestroyed()) || !win.webContents) return;
-      try { win.webContents.send(channel, payload); } catch (err) { log.debug(`${channel} not delivered: ${err.message}`); }
+      const send = () => {
+        try { win.webContents.send(channel, payload); } catch (err) { log.debug(`${channel} not delivered: ${err.message}`); }
+      };
+      // a toast click that started the app: the page is still loading, its listener is there once it has loaded
+      const wc = win.webContents;
+      if (event === 'navigate' && typeof wc.isLoading === 'function' && wc.isLoading() && typeof wc.once === 'function') {
+        wc.once('did-finish-load', send);
+        return;
+      }
+      send();
     });
   }
 }

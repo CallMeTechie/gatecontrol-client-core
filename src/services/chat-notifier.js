@@ -13,7 +13,8 @@
  *     Tag `chat-<id>` + Group `chats` — a new message replaces the toast of
  *     the same chat.
  *   - Reply field + "Gelesen" when Electron reports toast activations
- *     (Notification.handleActivation, Electron ≥ 39 on Windows): the reply
+ *     (Notification.handleActivation, Electron ≥ 39 on Windows; the one
+ *     callback is the NotificationCenter's, addActivationHandler): the reply
  *     goes through the messenger outbox (clientId, `source: "notification"`)
  *     and then reads the chat like `mark_read`. Without it: "Gelesen" as a
  *     protocol button (the app's toast protocol), or no button; a click
@@ -141,7 +142,13 @@ class ChatNotifier extends EventEmitter {
     });
     if (this.mode === 'input') {
       try {
-        this._NotificationClass().handleActivation((details) => this.handleActivation(details));
+        if (this.nc && typeof this.nc.addActivationHandler === 'function') {
+          // Electron keeps one activation callback: the center's, which hands chat toasts (gcchat|…) here first
+          this._unsub.push(this.nc.addActivationHandler((details) => this.handleActivation(details)));
+          if (typeof this.nc.listenActivations === 'function' && !this.nc.listenActivations()) throw new Error('not reported by the notification center');
+        } else {
+          this._NotificationClass().handleActivation((details) => this.handleActivation(details));
+        }
       } catch (err) {
         this.log.warn(`Chat toast activation unavailable: ${err.message}`);
         this.mode = this.protocol ? 'protocol' : 'none';
@@ -310,7 +317,8 @@ class ChatNotifier extends EventEmitter {
   // ── Activation (toast buttons, reply field, click) ───────
 
   /**
-   * Notification.handleActivation callback: { arguments, type, reply,
+   * Notification.handleActivation callback (through
+   * NotificationCenter.addActivationHandler): { arguments, type, reply,
    * userInputs }. Only chat toasts (`gcchat|…`) are handled here.
    * @returns {boolean} true when it was a chat toast
    */
