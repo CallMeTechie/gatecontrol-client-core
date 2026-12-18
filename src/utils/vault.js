@@ -14,9 +14,13 @@
  *     unsent change of it), the outbox (one save per entry, the first base
  *     revision stays), JSON of the copy — encrypted records only;
  *   - the entry JSON v1 `{ v: 1, type, title, fav, notes, urls, apps,
- *     fields, custom, match?, tags? }` (unknown keys are kept as they are);
+ *     fields, custom, match?, tags?, backup? }` (unknown keys are kept as they are);
  *   - tags (plugin 1.7.0, test/fixtures/tag-vectors.json): cleaning, the tag
  *     index, suggestions, renaming / removing a tag across vaults;
+ *   - backup codes (plugin 1.8.0, test/fixtures/backup-code-vectors.json): the
+ *     key `backup` of a login / 2FA entry, reading codes out of a text file, a
+ *     paste or a PDF's text items, the entry they belong to, the counts, codes
+ *     in a note, a conflict that differs only in used marks;
  *   - 2FA codes (TOTP, RFC 6238), the password generator and its strength
  *     estimate, matching by web address, import of other password managers'
  *     exports, the Vault context of a push message.
@@ -354,7 +358,7 @@ function ownerKey(scope) {
 
 // ── Entry JSON v1 ────────────────────────────────────────────────
 
-const ENTRY_KNOWN = new Set(['v', 'type', 'title', 'fav', 'notes', 'urls', 'apps', 'fields', 'custom', 'match', 'tags']);
+const ENTRY_KNOWN = new Set(['v', 'type', 'title', 'fav', 'notes', 'urls', 'apps', 'fields', 'custom', 'match', 'tags', 'backup']);
 
 /** „Passt zu“ of an entry's web addresses: 'exact' = only the very host; missing / 'domain' = the whole domain (default). */
 const MATCH_EXACT = 'exact';
@@ -373,6 +377,8 @@ const strings = (a) => (Array.isArray(a) ? a.filter((x) => typeof x === 'string'
  * as it is (and matched like 'domain').
  * `tags` (1.7.0): a list of strings is normalised (normalizeTags; none left → no key, never `[]`); anything else
  * (a later version's format) is kept exactly as it is.
+ * `backup` (1.8.0, login / 2FA): { codes: [{ c, used? }], added?, source? } normalised (normalizeBackup; no code left
+ * → no key, never `{ codes: [] }`); another shape (a later version's) is kept exactly as it is (shown read-only).
  * `v` may be left out (a new entry from the page); any other version → null. A type this version does not know
  * → null, unless `opts.keepUnknown` (a decrypted entry of a later version: shown read-only, never saved here).
  */
@@ -410,6 +416,13 @@ function normalizeEntry(input, opts = {}) {
       if (tags.length) out.tags = tags;
     } else out.tags = clone(input.tags);
   }
+  // 1.8.0: backup codes normalised (none left: no key); another shape (a later version's) kept exactly as it is
+  if (input.backup !== undefined) {
+    if (isBackupShape(input.backup)) {
+      const backup = normalizeBackup(input.backup);
+      if (backup) out.backup = backup;
+    } else out.backup = clone(input.backup);
+  }
   return out;
 }
 
@@ -436,6 +449,12 @@ function entrySubtitle(d) {
   }
 }
 
+/** { backupLeft, backupTotal } of a login / 2FA entry with backup codes, else {} (no badge). */
+function backupCounts(d) {
+  const bk = backupPlace(d) ? backupInfo(d) : null;
+  return bk ? { backupLeft: bk.left, backupTotal: bk.total } : {};
+}
+
 /** A list row: titles, user names and metadata, no secret. */
 function entrySummary(e) {
   const d = e.data;
@@ -456,6 +475,9 @@ function entrySummary(e) {
     known: isKnownType(d.type),
     ...(d.type === 'apikey' ? apikeySummary(d) : {}),
     ...(d.type === 'note' ? { secretNotes: noteSecrets(d.notes).items.length } : {}),
+    // 1.8.0: the counts of a login's / 2FA entry's backup codes (never the codes); the programs for backupTarget
+    apps: d.apps.slice(0, 20),
+    ...backupCounts(d),
     trashed: e.trashed,
     trashedAt: e.trashedAt || null,
     updatedAt: e.updatedAt || null,
@@ -467,7 +489,7 @@ function entrySummary(e) {
 
 /**
  * One value of an entry for the clipboard: 'username', 'password', 'totp'
- * (the current code), 'notes', 'url' (the first), 'custom:<index>', 'env'
+ * (the current code), 'notes', 'url' (the first), 'custom:<index>', 'backup:<index>' (1.8.0: one backup code), 'env'
  * (an API key as environment variables, envText) or any key of `fields`.
  * An API key's 'password' is its `secret`. '' when the entry has none.
  */
@@ -482,6 +504,13 @@ function entryValue(d, name, nowMs = Date.now()) {
   }
   if (name === 'notes') return typeof d.notes === 'string' ? d.notes : '';
   if (name === 'url') return d.urls[0] || '';
+  // 1.8.0: one backup code by its place in the list ('backup:<index>', a later shape: none)
+  const bk = /^backup:(\d{1,2})$/.exec(name);
+  if (bk) {
+    const b = isBackupShape(d.backup) ? normalizeBackup(d.backup) : null;
+    const c = b ? b.codes[Number(bk[1])] : null;
+    return c ? c.c : '';
+  }
   const m = /^custom:(\d{1,3})$/.exec(name);
   if (m) {
     const c = d.custom[Number(m[1])];
@@ -1474,11 +1503,14 @@ function ownCsv(rows) {
     }
     const known = Object.prototype.hasOwnProperty.call(TYPE_FIELDS, type) ? TYPE_FIELDS[type] : null;
     let tags = [];
+    let backup = [];
     for (const [k, val] of pairs) {
       if (k === 'url') urls.push(val);
       else if (k === 'app') apps.push(val);
       // no column of its own: older versions read the line as the custom field "tags"
       else if (k === 'tags') tags = tags.concat(val.split(','));
+      // 1.8.0: "backup: 1047 2291 ✓, 3385 6102" (older versions: the custom field "backup")
+      else if (k === 'backup') backup = backup.concat(backupFromCsv(val));
       else if (known && known.includes(k)) fields[k] = val;
       else custom.push({ name: k, value: val, secret: false });
     }
@@ -1493,6 +1525,7 @@ function ownCsv(rows) {
     }
     if (at(r, 'totp') && known && known.includes('totp')) fields.totp = at(r, 'totp');
     const base = { title, fav: at(r, 'favorite').trim() === '1', notes: at(r, 'notes'), urls, apps, custom, tags: tags.length ? tags : undefined };
+    if (backup.length) base.backup = { codes: backup, added: localDay(), source: 'import' };
     if (known) out.push(entry(type, title, { ...base, fields: nonEmpty(fields) }));
     else {
       const rest = [at(r, 'fields'), user && `username: ${user}`, pass && `password: ${pass}`].filter(Boolean).join('\n');
@@ -1540,6 +1573,9 @@ function exportCsv(list) {
     (d.apps || []).forEach((a) => rest.push(`app: ${a}`));
     const tags = entryTags(d);
     if (tags.length) rest.push(`tags: ${tags.join(', ')}`);
+    // 1.8.0: the backup codes as one line, a used one with " ✓" (no column of its own either)
+    const bk = backupCsvLine(d);
+    if (bk) rest.push(bk);
     (d.custom || []).forEach((c) => rest.push(`${c.name || 'field'}: ${c.value}`));
     const row = [x.vaultName || '', d.type, d.title, d.fav ? '1' : '', (d.urls || [])[0] || '',
       field(d, api ? 'keyId' : 'username'), field(d, api ? 'secret' : 'password'), api ? '' : field(d, 'totp'), d.notes || '', rest.join('\n')];
@@ -1557,11 +1593,15 @@ function exportCsv(list) {
  * Tags (1.7.0): Bitwarden folders / collections, KeePass groups (without the root group), 1Password tags, LastPass
  * `grouping` and the columns of TAG_COLUMNS; tagsFrom: what they came from ('folders' | 'collections' | 'groups' |
  * 'tags'); recycledFlags[i]: entry i lay in KeePass's recycle bin (recycled: how many) — left out unless chosen.
+ * 1.8.0: { ok: false, code: 'backup_codes' } — no export, but a file of backup codes (the backup code import takes it).
  */
 function parseImport(text) {
   if (typeof text !== 'string') return { ok: false, code: 'unknown' };
   const t = text.replace(/^﻿/, '').trim();
-  return t.startsWith('{') ? bitwardenJson(t) : csv(t);
+  const r = t.startsWith('{') ? bitwardenJson(t) : csv(t);
+  // 1.8.0: no export, but a file of backup codes — the backup code import takes it
+  if (!r.ok && r.code === 'unknown' && t.length <= MAX_BACKUP_TEXT && isBackupCodeText(t)) return { ok: false, code: 'backup_codes' };
+  return r;
 }
 
 /** Counts of an import for the preview. */
@@ -1629,6 +1669,707 @@ function duplicateFlags(found, existing) {
     seen.add(k);
     return dup;
   });
+}
+
+// ── Backup codes (plugin 1.8.0) ──────────────────────────────────
+//
+// The one-time codes a service hands out when 2FA is set up, kept on a login or 2FA entry: the top-level key
+// `backup` = { codes: [{ c, used? }], added?, source? } — not in `fields` (those are strings only, and an unknown field
+// would show as a custom field). No key without codes (never { codes: [] }), so an entry without codes stays byte
+// for byte as before. The same rules as the portal (ui/logic.js) and Android (VaultBackupCodes.kt);
+// test/fixtures/backup-code-vectors.json (a copy of the plugin's, unchanged) holds the cases each of them checks:
+//   - a code: NFC; U+0000–U+001F, U+007F and "," → a blank; runs of JavaScript \s → one blank; trimmed; 1–64 code
+//     points (a longer one is dropped, never cut); kept as the original writes it (to compare with the printout);
+//   - the same code: without blanks and "-", toUpperCase() equal — the first stays, used when either one is;
+//   - at most 50 codes, in the order they came; `used` an ISO day ("2026-12-02") or missing — another value (a later
+//     version's) is kept as it is and counts as used; other keys of the object and of each code are kept;
+//   - a `backup` that is not { codes: [{ c: string, … }] } is kept exactly as it is and shown read-only.
+// Counted only after the unlock, on this device: the server never learns a code, a count or a service.
+
+const MAX_BACKUP_CODES = 50;
+const MAX_BACKUP_CHARS = 64;
+const MAX_BACKUP_TEXT = 65536;
+const BACKUP_TYPES = ['login', 'totp'];
+const BACKUP_SOURCES = ['file', 'pdf', 'paste', 'manual', 'note', 'import'];
+const BACKUP_LOW = 2;
+
+const sv = (v) => (v === null || v === undefined ? '' : String(v));
+/** Folded for comparing names: lower case (de), without accents / umlaut dots. */
+const fold = (s) => sv(s).toLocaleLowerCase('de-DE').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+/** One code as every client stores it ('' when it is not a code: empty, or longer than 64 code points). */
+function cleanBackupCode(raw) {
+  if (typeof raw !== 'string') return '';
+  // eslint-disable-next-line no-control-regex
+  const s = raw.normalize('NFC').replace(/[\u0000-\u001f\u007f,]/g, ' ').replace(/\s+/g, ' ').trim();
+  return s && Array.from(s).length <= MAX_BACKUP_CHARS ? s : '';
+}
+
+/** The key two codes are the same by: the cleaned code without blanks and "-", upper case ("k7m2-qp9x" = "K7M2 QP9X"). */
+const backupKey = (raw) => cleanBackupCode(raw).replace(/[ -]/g, '').toUpperCase();
+const isBackupShape = (b) => isObj(b) && Array.isArray(b.codes) && b.codes.every((x) => isObj(x) && typeof x.c === 'string');
+/** Can this version change an entry's backup codes? (none, or the shape above; anything else is a later format) */
+const backupEditable = (d) => !d || d.backup === undefined || isBackupShape(d.backup);
+/** Does the entry's type have the section "Backup-Codes" (login, 2FA)? Other types keep the key, unshown. */
+const backupPlace = (d) => !!d && BACKUP_TYPES.includes(d.type);
+const usedOf = (v) => (v === undefined || v === null || v === false || v === '' ? undefined : clone(v));
+const isUsed = (x) => !!x && x.used !== undefined && x.used !== null && x.used !== false && x.used !== '';
+const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+/** The earlier of two `used` values (ISO days compared as text; another value: the first one given wins). */
+function earlierUsed(a, b) {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return typeof a === 'string' && typeof b === 'string' && ISO_DAY_RE.test(a) && ISO_DAY_RE.test(b) && b < a ? b : a;
+}
+// defineProperty: a key "__proto__" (JSON of another member's app) stays a kept key instead of setting the prototype
+const keep = (o, k, v) => Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
+
+/** A `backup` value → the object to store, or null when no code is left (then the entry has no key). */
+function normalizeBackup(b) {
+  if (!isBackupShape(b)) return null;
+  const codes = [];
+  const byKey = new Map();
+  for (const x of b.codes) {
+    const c = cleanBackupCode(x.c);
+    const k = c.replace(/[ -]/g, '').toUpperCase();
+    if (!k) continue;
+    const used = usedOf(x.used);
+    const had = byKey.get(k);
+    if (had) {
+      const u = earlierUsed(had.used, used);
+      if (u !== undefined) had.used = u;
+      continue;
+    }
+    if (codes.length >= MAX_BACKUP_CODES) continue;
+    const o = { c };
+    if (used !== undefined) o.used = used;
+    for (const n of Object.keys(x)) if (n !== 'c' && n !== 'used' && x[n] !== undefined) keep(o, n, clone(x[n]));
+    byKey.set(k, o);
+    codes.push(o);
+  }
+  if (!codes.length) return null;
+  const out = { codes };
+  if (b.added !== undefined && b.added !== null && b.added !== '') out.added = clone(b.added);
+  if (b.source !== undefined && b.source !== null && b.source !== '') out.source = clone(b.source);
+  for (const n of Object.keys(b)) if (!['codes', 'added', 'source'].includes(n) && b[n] !== undefined) keep(out, n, clone(b[n]));
+  return out;
+}
+
+/** 'empty' | 'low' | 'ok' of a count (the warning: 2 or fewer left yellow, none red; never for a single code). */
+function backupState(total, left) {
+  if (!(total >= 2)) return 'ok';
+  if (left <= 0) return 'empty';
+  return left <= BACKUP_LOW ? 'low' : 'ok';
+}
+
+/**
+ * The counts of an entry's codes → null (none, or a later format) or { total, left, used, single, state, added,
+ * source, lastUsed }. state: 'empty' (none left), 'low' (2 or fewer left) or 'ok' — a single recovery code (total 1)
+ * is never low.
+ */
+function backupInfo(d) {
+  if (!d || !isBackupShape(d.backup)) return null;
+  const b = normalizeBackup(d.backup);
+  if (!b) return null;
+  const total = b.codes.length;
+  const used = b.codes.filter(isUsed);
+  const left = total - used.length;
+  const last = used.map((x) => x.used).filter((u) => typeof u === 'string' && isoDay(u)).sort().pop() || null;
+  return {
+    total, left, used: used.length, single: total === 1, state: backupState(total, left),
+    added: typeof b.added === 'string' && isoDay(b.added) ? b.added : null, source: typeof b.source === 'string' ? b.source : null, lastUsed: last,
+  };
+}
+
+/** The summaries whose codes run out („Wenige Backup-Codes“): fewest left first, then by title. */
+function backupLowSummaries(list) {
+  return (Array.isArray(list) ? list : []).filter((e) => e && !e.trashed && e.backupTotal != null && backupState(e.backupTotal, e.backupLeft) !== 'ok')
+    .sort((a, b) => a.backupLeft - b.backupLeft || sv(a.title).localeCompare(sv(b.title), 'de', { sensitivity: 'base' }));
+}
+
+/** An entry with one code (by its key) marked used on `day` (null: open again) → its new data, or null (no such code). */
+function backupSetUsed(d, key, day) {
+  if (!d || !isBackupShape(d.backup)) return null;
+  const k = backupKey(key);
+  const out = clone(d);
+  let hit = false;
+  for (const x of out.backup.codes) {
+    if (hit || backupKey(x.c) !== k) continue;
+    hit = true;
+    if (day) x.used = day; else delete x.used;
+  }
+  return hit ? normalizeEntry(out, { keepUnknown: true }) : null;
+}
+
+/**
+ * A new set of codes for an entry (the import replaces the old set — it stays in the history): codes [{ c, used }]
+ * (used: true → today, a day as it is), o.source / o.today → the entry's new data. No codes → the key goes.
+ */
+function backupApply(d, codes, o = {}) {
+  const x = o || {};
+  const day = x.today || localDay();
+  const out = clone(d);
+  const list = (Array.isArray(codes) ? codes : []).filter(isObj).map((c) => {
+    const r = { c: sv(c.c) };
+    if (c.used === true) r.used = day;
+    else if (typeof c.used === 'string' && c.used) r.used = c.used;
+    return r;
+  });
+  const b = normalizeBackup({ codes: list, added: day, source: BACKUP_SOURCES.includes(x.source) ? x.source : undefined });
+  if (b) out.backup = b; else delete out.backup;
+  return normalizeEntry(out, { keepUnknown: true });
+}
+
+/** „Neuer Eintrag“ of the import: a login without a password, only with the codes. */
+function backupNewEntry(title, codes, o) {
+  return backupApply({ v: 1, type: 'login', title: sv(title).trim(), urls: [], apps: [], fields: {}, custom: [] }, codes, o);
+}
+
+// a stable text of a value (keys sorted) — two entries compared whatever order their keys came in
+function canon(v) {
+  if (Array.isArray(v)) return `[${v.map(canon).join(',')}]`;
+  if (isObj(v)) return `{${Object.keys(v).sort().filter((k) => v[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}`;
+  return JSON.stringify(v === undefined ? null : v);
+}
+/** Are two entries the same (whatever order their keys came in)? */
+const sameEntry = (a, b) => canon(normalizeEntry(a, { keepUnknown: true })) === canon(normalizeEntry(b, { keepUnknown: true }));
+function withoutUsed(d) {
+  const x = clone(d);
+  if (isBackupShape(x.backup)) for (const c of x.backup.codes) delete c.used;
+  return canon(x);
+}
+function usedByKey(d) {
+  const m = new Map();
+  if (d && isBackupShape(d.backup)) for (const c of d.backup.codes) m.set(backupKey(c.c), usedOf(c.used));
+  return m;
+}
+
+/**
+ * A save's conflict that differs only in which codes are used → the merged entry, else null (the normal conflict).
+ * mine: what this device wanted to save, theirs: the server's newer version, base (optional): the version mine was
+ * made from. Without base: theirs, each code used on the earliest day either side has (used wins). With base (a
+ * three-way merge): when only the used marks differ between mine and theirs, or one side changed nothing but used
+ * marks since base, the other side's entry with each code's mark taken from the side that changed it (mine first).
+ */
+function backupMerge(mine, theirs, base) {
+  const m = normalizeEntry(mine);
+  const t = normalizeEntry(theirs);
+  const b = base ? normalizeEntry(base) : null;
+  if (!m || !t || (base && !b) || !backupEditable(m) || !backupEditable(t) || (b && !backupEditable(b))) return null;
+  const sm = withoutUsed(m);
+  const st = withoutUsed(t);
+  const sb = b ? withoutUsed(b) : null;
+  let result;
+  if (sm === st) result = t;
+  else if (b && sb === st) result = m;
+  else if (b && sb === sm) result = t;
+  else return null;
+  const mu = usedByKey(m);
+  const tu = usedByKey(t);
+  const bu = b ? usedByKey(b) : null;
+  const out = clone(result);
+  if (isBackupShape(out.backup)) {
+    for (const c of out.backup.codes) {
+      const k = backupKey(c.c);
+      let u;
+      if (bu) {
+        const mv = mu.has(k) ? mu.get(k) : undefined;
+        const bv = bu.has(k) ? bu.get(k) : undefined;
+        u = mu.has(k) && canon(mv) !== canon(bv) ? mv : tu.has(k) ? tu.get(k) : mv;
+      } else u = earlierUsed(tu.get(k), mu.get(k));
+      if (u === undefined) delete c.used; else c.used = u;
+    }
+  }
+  return normalizeEntry(out);
+}
+
+// ── Reading codes out of a text ──────────────────────────────────
+//
+// parseBackupCodes(text, { fileName }) → { codes: [{ c, used, sure, n? }], shape, expected, service, serviceFrom,
+// account, single, lines, ignored, error } — the same steps as the portal and Android (backup-code-vectors.json):
+//   1. at most 64 KB of text (decodeText reads a file's bytes: UTF-8, UTF-16 with BOM, else Windows-1252);
+//   2. NFKC; no-break / figure / narrow spaces → a blank, a tab → three; typographic dashes → "-"; CR LF / CR → LF;
+//   3. each line splits into columns at 3 or more blanks, at "," / ";" and before a list number in the line ("6. ");
+//   4. list marks at the start go ("1.", "1)", "-", "*", "•", "☐", "[ ]"); "[x]", "✓", "✔", "☑", "x " before, "~~…~~"
+//      around and "(used)" / "(verbraucht)" / "(benutzt)" / "(verwendet)" or "✓" after mark a code used;
+//   5. a candidate: 1–8 groups of letters / digits joined by one blank or "-", 6–32 of them without the joins, with a
+//      digit — or all one case with few vowels and no word of the stop list; an ISO date or a number after a line
+//      "Tel / Telefon / Phone / Support / Hotline / Fax" is none;
+//   6. its shape: the group lengths with their joins ("4+4", "5-5", "10") and its characters (digit, hex,
+//      lower-alnum, upper-alnum, mixed); the most frequent layout with 3 or more codes wins — its codes are sure,
+//      the others not ("sieht anders aus"); no such layout: exactly one candidate of 20 or more characters is a
+//      single recovery code (sure), else all candidates are unsure; when every sure code has a distinct list number
+//      the codes are ordered by it (a PDF in two columns, read row by row, comes back as 1–10);
+//   7. the service from a head line or the file name; the account from an e-mail address, "Konto: / Account: /
+//      User: …", "name@host" or a lone word in the head.
+// Nothing in here is sent anywhere.
+
+const BK_STOP = new Set(['backup', 'backups', 'codes', 'code', 'recovery', 'verification', 'account', 'konto', 'user', 'benutzer',
+  'nutzer', 'username', 'einmal', 'verwenden', 'verwendet', 'your', 'ihre', 'deine', 'these', 'diese', 'keep', 'safe', 'page',
+  'seite', 'from', 'with', 'mit', 'und', 'and', 'the', 'der', 'die', 'das', 'for', 'fuer', 'only', 'nur', 'once', 'sicher',
+  'wiederherstellung', 'wiederherstellungscodes', 'printed', 'gedruckt', 'erstellt', 'created', 'generated', 'download']);
+const BK_PREFIX_RE = /^(?:(\d{1,2})[.):](?=\s|$)|[-*•·▪◦‣](?=\s|[A-Za-z0-9])|\[([ xX✓✔]?)\]|([☐☑✓✔])|([xX])(?=\s+[A-Za-z0-9]))\s*/;
+const BK_USED_AFTER_RE = /\((?:used|verbraucht|benutzt|verwendet)\)$/i;
+const BK_CANDIDATE_RE = /^[A-Za-z0-9]{2,32}(?:[ -][A-Za-z0-9]{2,12}){0,7}$/;
+const BK_ODD_RE = /^[A-Za-z0-9?]{2,32}(?:[ -][A-Za-z0-9?]{2,12}){0,7}$/;
+const BK_PHONE_CTX_RE = /\b(?:tel|telefon|phone|support|hotline|fax|mobil|mobile)\b/i;
+const BK_HEAD_RE = /(?:backup|recovery)[- ]?codes?|wiederherstellungs-?codes?/i;
+const BK_KNOWN = { '4+4 digit': 10, '5-5 hex': 16, '4-4 lower-alnum': 10, '10 upper-alnum': 10, '5-5-5-5-5 upper-alnum': 1 };
+const BK_CLASS_RANK = { digit: 0, hex: 1, 'lower-alnum': 2, 'upper-alnum': 2, mixed: 3 };
+
+/** A file's bytes → text: UTF-8 (BOM or valid), UTF-16 LE / BE with BOM, else Windows-1252. */
+function decodeText(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  if (b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) return new TextDecoder('utf-8').decode(b.subarray(3));
+  if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder('utf-16le').decode(b.subarray(2));
+  if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder('utf-16be').decode(b.subarray(2));
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(b); } catch { return new TextDecoder('windows-1252').decode(b); }
+}
+
+/** Step 2: the text every client reads codes from. */
+function backupText(text) {
+  return sv(text).replace(/^\uFEFF/, '').normalize('NFKC').replace(/[\u00a0\u2007\u202f]/g, ' ').replace(/\t/g, '   ')
+    .replace(/[\u2010-\u2015\u2212]/g, '-').replace(/\r\n?/g, '\n');
+}
+
+/** The class of a code's characters. */
+function bkClass(a) {
+  if (/^[0-9]+$/.test(a)) return 'digit';
+  if (/^[0-9a-f]+$/.test(a)) return 'hex';
+  if (/^[0-9a-z]+$/.test(a)) return 'lower-alnum';
+  if (/^[0-9A-Z]+$/.test(a)) return 'upper-alnum';
+  return 'mixed';
+}
+const bkFits = (cls, dom) => cls === dom || cls === 'digit' || (cls === 'hex' && dom === 'lower-alnum') || dom === 'mixed';
+/** "4+4", "5-5", "10" — the group lengths with their joins. */
+function bkLayout(code) {
+  let out = '';
+  let n = 0;
+  for (const ch of code) {
+    if (ch === ' ' || ch === '-') { out += n + (ch === ' ' ? '+' : '-'); n = 0; } else n++;
+  }
+  return out + n;
+}
+
+/** One column of a line → { c, used, n } (a candidate) or null. */
+function bkSegment(seg, ctx) {
+  let s = seg.trim();
+  let used = false;
+  let n = null;
+  for (let g = 0; g < 3 && s; g++) {
+    const m = BK_PREFIX_RE.exec(s);
+    if (!m || !m[0]) break;
+    if (m[1]) n = Number(m[1]);
+    if ((m[2] && m[2] !== ' ') || (m[3] && m[3] !== '☐') || m[4]) used = true;
+    s = s.slice(m[0].length);
+  }
+  // (no regex that backtracks over a run of blanks: trimmed by hand)
+  const unstrike = () => { if (s.length > 4 && s.slice(0, 2) === '~~' && s.slice(-2) === '~~') { used = true; s = s.slice(2, -2).trim(); } };
+  unstrike();
+  const tail = s.charAt(s.length - 1);
+  if (tail === '✓' || tail === '✔' || tail === '☑') { used = true; s = s.slice(0, -1).trim(); }
+  if (BK_USED_AFTER_RE.test(s)) { used = true; s = s.replace(BK_USED_AFTER_RE, '').trim(); }
+  unstrike();
+  s = s.trim();
+  // a code with one or two "?" (a copying or reading mistake) is shown as one that looks different, never chosen
+  if (!BK_CANDIDATE_RE.test(s)) {
+    const odd = BK_ODD_RE.test(s) && (s.match(/\?/g) || []).length <= 2 && /[0-9]/.test(s) && s.replace(/[ -]/g, '').length >= 6;
+    return odd ? { c: cleanBackupCode(s), used, n, odd: true } : null;
+  }
+  const a = s.replace(/[ -]/g, '');
+  if (a.length < 6 || a.length > 32) return null;
+  if (!/[0-9]/.test(a)) {
+    if (a !== a.toLowerCase() && a !== a.toUpperCase()) return null;
+    const vowels = (a.match(/[aeiouyAEIOUY]/g) || []).length;
+    if (vowels / a.length > 0.25) return null;
+    if (s.split(/[ -]/).some((w) => BK_STOP.has(w.toLowerCase()))) return null;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  if (/^0\d[\d ]{6,}$/.test(s) && ctx && BK_PHONE_CTX_RE.test(ctx)) return null;
+  return { c: cleanBackupCode(s), used, n };
+}
+
+/** A line → its columns (step 3). */
+function bkColumns(line) {
+  const out = [];
+  for (const part of line.split(/ {3,}|[,;]/)) {
+    // a list number inside the part ("1. 1047 2291 6. 6219 0458") starts a new column
+    let cur = [];
+    const all = part.split(' ').filter(Boolean);
+    all.forEach((w, i) => {
+      if (cur.length && /^\d{1,2}[.)]$/.test(w) && i + 1 < all.length) { out.push(cur.join(' ')); cur = []; }
+      cur.push(w);
+    });
+    if (cur.length) out.push(cur.join(' '));
+  }
+  return out;
+}
+
+/** Step 6 over candidates [{ c, used, n, line }] (file order) → { list, shape, single }. */
+function bkAnalyze(cands) {
+  const seen = new Map();
+  const list = [];
+  for (const x of cands) {
+    const k = x.c.replace(/[ -]/g, '').toUpperCase();
+    const had = seen.get(k);
+    if (had) { if (x.used) had.used = true; continue; }
+    const layout = bkLayout(x.c);
+    const o = { c: x.c, used: x.used, n: x.n, line: x.line, layout, glen: layout.replace(/[+-]/g, '.'), cls: bkClass(x.c.replace(/[ -]/g, '')), len: k.length, sure: false, odd: !!x.odd };
+    seen.set(k, o);
+    list.push(o);
+  }
+  const byLayout = new Map();
+  // the group lengths decide ("1047 2291" and "7741-9023" are alike); the join most of them use names the shape
+  for (const x of list) if (!x.odd) byLayout.set(x.glen, (byLayout.get(x.glen) || 0) + 1);
+  let best = null;
+  byLayout.forEach((n, l) => { if (!best || n > byLayout.get(best)) best = l; });
+  let shape = null;
+  let single = false;
+  if (best && byLayout.get(best) >= 3) {
+    const cls = {};
+    for (const x of list) if (x.glen === best && !x.odd) cls[x.cls] = (cls[x.cls] || 0) + 1;
+    const dom = Object.keys(cls).sort((a, b) => cls[b] - cls[a] || BK_CLASS_RANK[b] - BK_CLASS_RANK[a])[0];
+    const fit = list.filter((x) => x.glen === best && !x.odd && bkFits(x.cls, dom));
+    if (fit.length >= 3) {
+      const joins = new Map();
+      for (const x of fit) { x.sure = true; joins.set(x.layout, (joins.get(x.layout) || 0) + 1); }
+      let layout = fit[0].layout;
+      joins.forEach((n, l) => { if (n > joins.get(layout)) layout = l; });
+      shape = { key: `${layout} ${dom}`, layout, cls: dom, count: fit.length };
+    }
+  }
+  if (!shape) {
+    const long = list.filter((x) => x.len >= 20 && !x.odd);
+    if (long.length === 1) {
+      long[0].sure = true;
+      single = true;
+      shape = { key: `${long[0].layout} ${long[0].cls}`, layout: long[0].layout, cls: long[0].cls, count: 1 };
+    }
+  }
+  const sure = list.filter((x) => x.sure);
+  const nums = sure.map((x) => x.n);
+  if (sure.length >= 2 && nums.every((v) => v != null) && new Set(nums).size === nums.length) {
+    const at = new Map(list.map((x, i) => [x, i]));
+    list.sort((a, b) => {
+      const na = a.sure ? a.n : Infinity;
+      const nb = b.sure ? b.n : Infinity;
+      return na - nb || at.get(a) - at.get(b);
+    });
+  }
+  return { list, shape, single };
+}
+
+/** s without the given characters at both ends (no regex that backtracks over a run of them). */
+function trimChars(s, chars) {
+  let a = 0;
+  let b = s.length;
+  while (a < b && chars.includes(s.charAt(a))) a++;
+  while (b > a && chars.includes(s.charAt(b - 1))) b--;
+  return s.slice(a, b);
+}
+
+const titleCase = (s) => (s === s.toLowerCase() || s === s.toUpperCase()
+  ? s.toLowerCase().replace(/(^|[\s-])(\p{L})/gu, (_, a, b) => a + b.toUpperCase()) : s);
+const BK_GENERIC_NAME = /^(?:download|downloads|file|datei|dokument|document|scan|export|unbenannt|untitled|text|neu|new|codes?|backup|recovery|keys?|liste|list|notes?|notizen?)$/i;
+
+/** The service a file name suggests ("beispiel-cloud-backup-codes.txt" → "Beispiel-Cloud"), else ''. */
+function backupServiceFromFile(name) {
+  let s = sv(name).split(/[\\/]/).pop().replace(/\.[A-Za-z0-9]{1,5}$/, '');
+  s = s.replace(/\(\d+\)/g, ' ')
+    .replace(/\d{4}-\d{2}-\d{2}(?:[ T_-]?\d{2}[-.:]?\d{2}(?:[-.:]?\d{2})?)?/g, ' ')
+    .replace(/\d{1,2}\.\d{1,2}\.\d{2,4}/g, ' ')
+    .replace(/(?:^|[-_ .])(?:backup|recovery|wiederherstellungs?|verification|2fa)(?:[-_ ]?(?:codes?|keys?|schl(?:ü|ue)ssel))?(?=$|[-_ .])/gi, ' ')
+    .replace(/(?:^|[-_ .])(?:codes?)(?=$|[-_ .])/gi, ' ')
+    .replace(/(?:^|[-_ .])\d+(?=$|[-_ .])/g, ' ')
+    .replace(/[\s_.]+/g, ' ').replace(/ ?- ?/g, '-');
+  s = trimChars(s, ' -');
+  if (!s || s.length < 2 || s.length > 40 || BK_GENERIC_NAME.test(s) || !/\p{L}/u.test(s)) return '';
+  return titleCase(s);
+}
+
+/** What a head line names: { service } or { account } or null. */
+function bkHeadName(x) {
+  const v = x.split(/[.!?,;:(]/)[0].replace(/[„“”"'‚‘’«»]/g, '').trim();
+  const acc = /^(?:account|konto|user|benutzer|nutzer)(?: *: *| +)([^\s:]+)/i.exec(v);
+  if (acc) return { account: acc[1] };
+  if (v.includes('@')) return { account: v.split('@')[0].split(/\s+/).pop() };
+  const words = v.split(/\s+/).filter(Boolean);
+  if (!words.length || words.length > 4 || v.length > 40 || words.every((w) => BK_STOP.has(w.toLowerCase()))) return null;
+  return { service: titleCase(v) };
+}
+
+/** Step 7 over the normalised lines, the index of the first code line and the file name → { service, from, account }. */
+function bkNames(lines, first, fileName) {
+  const head = lines.slice(0, first < 0 ? Math.min(lines.length, 12) : first).map((l) => l.trim()).filter(Boolean).slice(0, 12);
+  let service = '';
+  let from = null;
+  let account = '';
+  for (const l of head) {
+    if (l.length > 200) continue;
+    const line = trimChars(l, '-*•#= ');
+    const m = /(?:backup|recovery|wiederherstellungs|verification)[- ]?codes?\s+(?:for|für|fuer|von)\s+(.+)$/i.exec(line)
+      || /^(.+?)\s*[-:]?\s+(?:backup|recovery|verification)[- ]?codes?\s*:?$/i.exec(line)
+      || /^(.+?)\s*[-:]?\s+wiederherstellungs-?codes?\s*:?$/i.exec(line);
+    if (!m) continue;
+    const r = bkHeadName(m[1]);
+    if (r && r.service && !service) { service = r.service; from = 'head'; }
+    if (r && r.account && !account) account = r.account;
+  }
+  const text = lines.join('\n');
+  const mail = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,8}/.exec(text);
+  if (mail && !account) account = mail[0];
+  const named = /\b(?:account|konto|user|benutzer(?:name)?|username|nutzer)\b(?: *: *| +)([^\s,;:]{1,64})/i.exec(head.join('\n'));
+  const namedValue = named ? trimChars(named[1], '.!?') : '';
+  if (!account && namedValue && !BK_STOP.has(namedValue.toLowerCase())) account = namedValue;
+  const local = /(?:^|\s)([A-Za-z0-9._-]{1,64})@[A-Za-z0-9-]{1,63}\b(?!\.)/.exec(text);
+  if (!account && local) account = local[1];
+  if (!account) {
+    head.some((l) => {
+      if (!/^[a-z0-9][a-z0-9._+-]{2,63}$/.test(l) || !/[a-z]/.test(l) || BK_STOP.has(l)) return false;
+      if (service && fold(l) === fold(service)) return false;
+      account = l;
+      return true;
+    });
+  }
+  if (!service) {
+    service = backupServiceFromFile(fileName);
+    if (service) from = 'file';
+  }
+  return { service, from, account };
+}
+
+function bkEmpty(error) {
+  return { codes: [], shape: null, expected: null, service: '', serviceFrom: null, account: '', single: false, lines: [], ignored: 0, error: error || null };
+}
+
+/** A text (a file's, a paste, a PDF's lines) → the codes in it, see above. */
+function parseBackupCodes(text, o = {}) {
+  const x = o || {};
+  if (typeof text !== 'string') return bkEmpty(null);
+  if (text.length > MAX_BACKUP_TEXT) return bkEmpty('too_large');
+  const lines = backupText(text).split('\n').slice(0, 4000);
+  const cands = [];
+  const perLine = lines.map(() => []);
+  let prev = '';
+  lines.forEach((line, i) => {
+    const ctx = `${prev}\n${line}`;
+    for (const seg of bkColumns(line)) {
+      const c = bkSegment(seg, ctx);
+      if (!c) continue;
+      c.line = i;
+      cands.push(c);
+      perLine[i].push(c);
+    }
+    if (line.trim()) prev = line;
+  });
+  const r = bkAnalyze(cands);
+  const byCode = new Map(r.list.map((c) => [c.c.replace(/[ -]/g, '').toUpperCase(), c]));
+  let firstSure = -1;
+  for (const c of r.list) if (c.sure && (firstSure < 0 || c.line < firstSure)) firstSure = c.line;
+  const firstAny = cands.length ? cands[0].line : -1;
+  const names = bkNames(lines, firstSure >= 0 ? firstSure : firstAny, x.fileName);
+  let ignored = 0;
+  const shown = lines.map((line, i) => {
+    if (!line.trim()) return { t: line, k: 'empty' };
+    const cs = perLine[i].map((c) => byCode.get(c.c.replace(/[ -]/g, '').toUpperCase()));
+    if (cs.some((c) => c && c.sure)) return { t: line, k: 'code' };
+    if (cs.length) return { t: line, k: 'unsure' };
+    ignored++;
+    return { t: line, k: 'ignored' };
+  });
+  const codes = r.list.slice(0, MAX_BACKUP_CODES).map((c) => {
+    const out = { c: c.c, used: c.used, sure: c.sure };
+    if (c.n != null) out.n = c.n;
+    return out;
+  });
+  return {
+    codes, shape: r.shape, expected: r.shape && Object.prototype.hasOwnProperty.call(BK_KNOWN, r.shape.key) ? BK_KNOWN[r.shape.key] : null,
+    service: names.service, serviceFrom: names.from, account: names.account, single: r.single, lines: shown, ignored,
+    error: r.list.length > MAX_BACKUP_CODES ? 'too_many' : null,
+  };
+}
+
+/** Is a text (an import that is no password manager's export) a file of backup codes? 3 sure codes, or one recovery code. */
+function isBackupCodeText(text) {
+  const r = parseBackupCodes(text);
+  return r.single || r.codes.filter((c) => c.sure).length >= 3;
+}
+
+/**
+ * The text items of a PDF → lines of text for parseBackupCodes. Items: [{ str, x, y, w, h, page }] in PDF user space
+ * (x to the right, y up), page from 1 (utils/vault-pdf.js textItems gives them). Items of one page whose baselines
+ * are within 0.4 of their height form a line, ordered by x; a gap of 1.5 heights or more between two of them becomes
+ * three blanks (a new column for the parser), a smaller one of 0.15 heights a blank. Pages are separated by an empty
+ * line. Every client builds the same lines (backup-code-vectors.json "pdfText").
+ */
+function pdfText(items) {
+  const list = (Array.isArray(items) ? items : []).filter((it) => isObj(it) && typeof it.str === 'string' && it.str.trim() !== '' && Number.isFinite(it.x) && Number.isFinite(it.y))
+    .map((it, i) => {
+      const hh = Number.isFinite(it.h) && it.h > 0 ? it.h : 10;
+      return { s: it.str, x: it.x, y: it.y, w: Number.isFinite(it.w) && it.w > 0 ? it.w : it.str.length * hh * 0.5, h: hh, p: Number.isSafeInteger(it.page) ? it.page : 1, i };
+    });
+  list.sort((a, b) => a.p - b.p || b.y - a.y || a.x - b.x || a.i - b.i);
+  const pages = [];
+  let lines = [];
+  let page = null;
+  for (const it of list) {
+    if (it.p !== page) { page = it.p; lines = []; pages.push(lines); }
+    const last = lines[lines.length - 1];
+    if (last && Math.abs(last.y - it.y) <= 0.4 * Math.max(last.h, it.h)) { last.items.push(it); last.h = Math.max(last.h, it.h); } else lines.push({ y: it.y, h: it.h, items: [it] });
+  }
+  return pages.map((ls) => ls.map((l) => {
+    const row = l.items.slice().sort((a, b) => a.x - b.x || a.i - b.i);
+    let out = '';
+    let end = null;
+    for (const it of row) {
+      if (end !== null) {
+        const gap = it.x - end;
+        const unit = Math.max(it.h, 1);
+        if (gap >= 1.5 * unit) out = `${out.trimEnd()}   `;
+        else if (gap >= 0.15 * unit && !/ $/.test(out) && !/^ /.test(it.s)) out += ' ';
+      }
+      out += it.s;
+      end = Math.max(end === null ? -Infinity : end, it.x + it.w);
+    }
+    return out.trimEnd();
+  }).join('\n')).join('\n\n');
+}
+
+/** A block of codes under a heading ("Backup-Codes:", "Recovery codes") in a note → { codes, lines, heading } or null (≥ 3 sure codes). */
+function noteBackupCodes(notes) {
+  if (typeof notes !== 'string' || !notes) return null;
+  const lines = notes.split(/\r?\n/).slice(0, 2000);
+  for (let i = 0; i < lines.length; i++) {
+    if (!BK_HEAD_RE.test(lines[i]) || lines[i].length > 200) continue;
+    let cands = [];
+    const used = [i];
+    const colon = lines[i].indexOf(':');
+    if (colon >= 0) {
+      for (const seg of bkColumns(backupText(lines[i].slice(colon + 1)))) { const c = bkSegment(seg, ''); if (c) { c.line = i; cands.push(c); } }
+    }
+    let started = cands.length > 0;
+    for (let j = i + 1; j < lines.length; j++) {
+      const line = backupText(lines[j]);
+      if (!line.trim()) { if (started) break; used.push(j); continue; }
+      const found = [];
+      for (const seg of bkColumns(line)) { const c = bkSegment(seg, ''); if (c) { c.line = j; found.push(c); } }
+      if (!found.length) break;
+      started = true;
+      cands = cands.concat(found);
+      used.push(j);
+    }
+    const r = bkAnalyze(cands);
+    const sure = r.list.filter((c) => c.sure);
+    if (sure.length >= 3 && !r.single) {
+      // trailing blank lines are not the block's
+      while (used.length && !lines[used[used.length - 1]].trim()) used.pop();
+      return { codes: sure.slice(0, MAX_BACKUP_CODES).map((c) => ({ c: c.c, used: c.used })), lines: used, heading: i };
+    }
+  }
+  return null;
+}
+
+/**
+ * Codes an entry keeps elsewhere („In der Notiz stehen 10 Backup-Codes – übernehmen?“): a block in its note, else a
+ * custom field named like "Backup Codes" / "Recovery Codes" / "Wiederherstellungscodes" → { from: 'note' | 'custom',
+ * codes, lines (note) | index, name (custom) } or null. Not when the entry already holds every one of them.
+ */
+function backupOffer(d) {
+  if (!backupPlace(d) || !backupEditable(d)) return null;
+  const have = new Set((isBackupShape(d.backup) ? d.backup.codes : []).map((x) => backupKey(x.c)));
+  const fresh = (codes) => codes.some((c) => !have.has(backupKey(c.c)));
+  const n = noteBackupCodes(d.notes);
+  if (n && fresh(n.codes)) return { from: 'note', codes: n.codes, lines: n.lines };
+  const custom = Array.isArray(d.custom) ? d.custom : [];
+  for (let i = 0; i < custom.length; i++) {
+    const c = custom[i];
+    if (!isObj(c) || !BK_HEAD_RE.test(sv(c.name))) continue;
+    const r = parseBackupCodes(sv(c.value));
+    const codes = r.codes.filter((x) => x.sure).map((x) => ({ c: x.c, used: x.used }));
+    if ((codes.length >= 3 || r.single) && fresh(codes)) return { from: 'custom', codes, index: i, name: sv(c.name) };
+  }
+  return null;
+}
+
+/** The codes of an offer into the entry's `backup` (replacing a set it had); o.remove: the note lines / the field go. */
+function backupTakeOver(d, offer, o = {}) {
+  const x = o || {};
+  if (!d || !offer) return null;
+  const out = clone(d);
+  if (x.remove !== false) {
+    if (offer.from === 'note') { const rest = noteWithout(out.notes, offer.lines); if (rest) out.notes = rest; else delete out.notes; } else if (offer.from === 'custom' && Array.isArray(out.custom)) out.custom.splice(offer.index, 1);
+  }
+  return backupApply(out, offer.codes, { today: x.today, source: x.source || 'note' });
+}
+
+/** How many entries of an import hold backup codes in a note or a custom field. */
+function importBackupCount(entries) { return (Array.isArray(entries) ? entries : []).filter((e) => !!backupOffer(e)).length; }
+
+/** The entries an import saves with „Backup-Codes übernehmen“ (on: the codes move into `backup`). */
+function importWithBackup(entries, o = {}) {
+  const x = o || {};
+  return (Array.isArray(entries) ? entries : []).map((e) => {
+    if (x.take === false) return e;
+    const offer = backupOffer(e);
+    return offer ? backupTakeOver(e, offer, { remove: true, today: x.today, source: 'import' }) : e;
+  });
+}
+
+/**
+ * „Speichern in“: the writable login / 2FA entries that fit what the file names → { best: id | null, ranked: [{ id,
+ * score, why }] }. Title equal to the service (folded: case, umlauts and joins ignored) +3, contains it +2; a web
+ * address's host contains it +2; an app package +1; the user name equal to the account +3 (its part before "@" +2).
+ * Only summaries not in the trash, of o.writable vaults (when given). best: the one top score of 3 or more — not by
+ * the user name alone when a service is known.
+ */
+function backupTarget(summaries, q, o = {}) {
+  const x = o || {};
+  const writable = Array.isArray(x.writable) ? new Set(x.writable) : null;
+  const compact = (s) => fold(s).replace(/[^\p{L}\p{N}]/gu, '');
+  const svc = compact(q && q.service);
+  const acc = fold(q && q.account).trim();
+  const local = (s) => s.split('@')[0];
+  const ranked = [];
+  for (const e of Array.isArray(summaries) ? summaries : []) {
+    if (!e || e.trashed || !BACKUP_TYPES.includes(e.type)) continue;
+    if (writable && !writable.has(e.vaultId)) continue;
+    let score = 0;
+    const why = [];
+    const t = compact(e.title);
+    if (svc && t) {
+      if (t === svc) { score += 3; why.push('title'); } else if (t.includes(svc) || (t.length >= 4 && svc.includes(t))) { score += 2; why.push('title'); }
+    }
+    if (svc.length >= 3 && (e.urls || []).some((u) => { const hst = urlHost(u); return !!hst && compact(hst).includes(svc); })) { score += 2; why.push('url'); }
+    if (svc.length >= 3 && (e.apps || []).some((a) => compact(a).includes(svc))) { score += 1; why.push('app'); }
+    const user = fold(e.username).trim();
+    if (acc && user) {
+      if (user === acc) { score += 3; why.push('user'); } else if (local(user) && local(user) === local(acc)) { score += 2; why.push('user'); }
+    }
+    if (score > 0) ranked.push({ id: e.id, score, why, title: sv(e.title) });
+  }
+  ranked.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title, 'de', { sensitivity: 'base' }));
+  // the user name alone (people use the same one everywhere) never picks an entry for a service that names itself
+  const top = ranked[0];
+  const named = top && (!svc || top.why.some((w) => w !== 'user'));
+  const best = top && named && top.score >= 3 && !(ranked[1] && ranked[1].score === top.score) ? top.id : null;
+  return { best, ranked: ranked.slice(0, x.limit || 5).map((r) => ({ id: r.id, score: r.score, why: r.why })) };
+}
+
+/** The line `backup: 1047 2291 ✓, 3385 6102` of Vault's own CSV ('' without codes). */
+function backupCsvLine(d) {
+  if (!d || !isBackupShape(d.backup)) return '';
+  const b = normalizeBackup(d.backup);
+  return b ? `backup: ${b.codes.map((x) => x.c + (isUsed(x) ? ' ✓' : '')).join(', ')}` : '';
+}
+
+/** The value of that line → codes [{ c, used: day }] (a "✓" → used today: the day is not in the file). */
+function backupFromCsv(value, today) {
+  const day = today || localDay();
+  return sv(value).split(',').map((s) => {
+    const t = s.trim();
+    const used = t.charAt(t.length - 1) === '✓';
+    return { c: used ? t.slice(0, -1).trim() : t, used: used ? day : undefined };
+  }).filter((x) => x.c);
 }
 
 // ── Push ─────────────────────────────────────────────────────────
@@ -1733,5 +2474,10 @@ module.exports = {
   MAX_TAGS, MAX_TAG_CHARS, cleanTag, tagKey, compareTags, normalizeTags, tagsEditable, entryTags, tagIndex, topTags,
   canonicalTag, tagSuggestions, addTag, tagMatch, retagEntry, retagPlan, splitTags, keepassGroup, importTags, importWithTags,
   pushContext,
+  MAX_BACKUP_CODES, MAX_BACKUP_CHARS, MAX_BACKUP_TEXT, BACKUP_TYPES, BACKUP_SOURCES, BACKUP_LOW, cleanBackupCode, backupKey,
+  normalizeBackup, backupEditable, backupPlace, backupInfo, backupState, backupLowSummaries, backupSetUsed, backupApply,
+  backupNewEntry, backupMerge, decodeText, backupText, parseBackupCodes, isBackupCodeText, backupServiceFromFile, pdfText,
+  noteBackupCodes, backupOffer, backupTakeOver, importBackupCount, importWithBackup, backupTarget, backupCsvLine,
+  backupFromCsv, fold, sameEntry,
   SHARE_TARGETS, SHARE_DURATIONS, SHARE_SECURITY, wifiOf, wifiText, wifiSame, parseShare, parseShares,
 };

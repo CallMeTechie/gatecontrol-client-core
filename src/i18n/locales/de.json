@@ -2639,6 +2639,8 @@
   "vault": {
     "personalName": "Persönlich",
     "conflictSuffix": "(Konflikt)",
+    "backupFileFilter": "Backup-Codes (Text, PDF)",
+    "backupFileAll": "Alle Dateien",
     "qrFileTitle": "QR-Code mit 2FA-Schlüssel wählen",
     "qrFileFilter": "Bilder"
   },

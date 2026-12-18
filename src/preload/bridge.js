@@ -3,7 +3,7 @@
 /** The choices of the Vault import preview (tags from folders / groups, one more tag, KeePass's recycle bin). */
 function importOpts(opts) {
   const o = opts && typeof opts === 'object' ? opts : {};
-  return { keepTags: o.keepTags !== false, extraTag: typeof o.extraTag === 'string' ? o.extraTag : '', takeRecycled: o.takeRecycled === true };
+  return { keepTags: o.keepTags !== false, extraTag: typeof o.extraTag === 'string' ? o.extraTag : '', takeRecycled: o.takeRecycled === true, takeBackup: o.takeBackup !== false };
 }
 
 /**
@@ -581,6 +581,25 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       noteSecrets:      (id) => ipcRenderer.invoke('vault:note-secrets', { id }),
       // opts: { mode: 'new'|'replace', picks: [{ index, title?, service? }], remove? }
       convertNote:      (id, opts) => ipcRenderer.invoke('vault:convert-note', { id, ...(opts && typeof opts === 'object' ? { mode: opts.mode, picks: opts.picks, remove: opts.remove } : {}) }),
+      // backup codes (plugin 1.8.0): a paste → { found, target }; files picked / dropped → { files, rejected } (read in main)
+      backupParse:      (text, fileName) => ipcRenderer.invoke('vault:backup:parse', { text: typeof text === 'string' ? text : '', fileName: typeof fileName === 'string' ? fileName : undefined }),
+      backupPick:       () => ipcRenderer.invoke('vault:backup:pick'),
+      // dropped File objects: the path comes from Electron's webUtils only — never from a property of the object
+      backupDropped:    (fileList) => {
+        const paths = [];
+        for (const f of Array.from(fileList || [])) {
+          let p = '';
+          try { p = webUtils && typeof webUtils.getPathForFile === 'function' ? webUtils.getPathForFile(f) : ''; } catch { p = ''; }
+          if (typeof p === 'string' && p) paths.push(p);
+        }
+        return ipcRenderer.invoke('vault:backup:files', { paths });
+      },
+      backupTrash:      (token) => ipcRenderer.invoke('vault:backup:trash', { token }),
+      // { id } | { vaultId, title }, codes [{ c, used? }], source
+      backupSave:       (arg) => ipcRenderer.invoke('vault:backup:save', arg && typeof arg === 'object' ? { id: arg.id, vaultId: arg.vaultId, title: arg.title, codes: arg.codes, source: arg.source } : {}),
+      backupMark:       (id, code, used) => ipcRenderer.invoke('vault:backup:mark', { id, code, used: used === true }),
+      backupOffer:      (id) => ipcRenderer.invoke('vault:backup:offer', { id }),
+      backupTakeOver:   (id, opts) => ipcRenderer.invoke('vault:backup:takeover', { id, remove: !(opts && opts.remove === false) }),
       touch:            () => ipcRenderer.invoke('vault:touch'),
       clearNotices:     () => ipcRenderer.invoke('vault:notices:clear'),
       onState:          (cb) => subscribe('vault:state', cb),

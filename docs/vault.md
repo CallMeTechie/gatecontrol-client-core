@@ -9,14 +9,15 @@ Everything is end-to-end encrypted: the server only ever sees ciphertext.
 | Module | Purpose |
 |---|---|
 | `vaultCrypto` (`src/utils/vault-crypto.js`) | The crypto format (libsodium): Argon2id master key, user key, X25519 key pair, sealed vault keys, entries bound by AD; fixed test vectors shared with Android |
-| `VaultService` (`src/services/vault.js`) | Availability via `GET /api/v1/client/plugins`, account (setup, unlock, recovery, new password, delete), sync with an offline outbox, entries, vaults / members / roles, key changes, emergency access, import, tags (index, rename / remove across vaults), auto-lock, "remember unlock", clipboard, pushes |
+| `VaultService` (`src/services/vault.js`) | Availability via `GET /api/v1/client/plugins`, account (setup, unlock, recovery, new password, delete), sync with an offline outbox, entries, vaults / members / roles, key changes, emergency access, import, tags (index, rename / remove across vaults), backup codes (paste, files, PDF, ticks, conflicts of ticks merged), auto-lock, "remember unlock", clipboard, pushes |
 | `registerBaseHandlers(…, { vault })` | IPC `vault:*` (`src/ipc/vault-handlers.js` lists arguments and answers) and the events `vault:state`, `vault:push` |
 | `createBridgeApi()` → `window.gatecontrol.vault` | Renderer API |
-| `vaultUtil` (`src/utils/vault.js`) | Pure helpers: server JSON, merge of the offline copy, entry JSON v1, TOTP (RFC 6238), password generator / strength, matching by web address, import (Bitwarden JSON; CSV of Chrome / Edge, Bitwarden, 1Password, KeePass, Firefox, Vault's own export), CSV export, API keys (formats, expiry, notes with keys), tags (cleaning, index, suggestions, filter, renaming), push context |
+| `vaultUtil` (`src/utils/vault.js`) | Pure helpers: server JSON, merge of the offline copy, entry JSON v1, TOTP (RFC 6238), password generator / strength, matching by web address, import (Bitwarden JSON; CSV of Chrome / Edge, Bitwarden, 1Password, KeePass, Firefox, Vault's own export), CSV export, API keys (formats, expiry, notes with keys), tags (cleaning, index, suggestions, filter, renaming), backup codes (normalising, reading text and PDF lines, target, merge, CSV line), push context |
 | `wifiScan` (`src/services/wifi-scan.js`) | Wi-Fi networks nearby for Wi-Fi entries (Windows Native Wifi API via koffi), see below |
 | `totpQr` (`src/services/totp-qr.js`), `totpQrUtil` (`src/utils/totp-qr.js`) | 2FA keys from QR codes (screen, clipboard, image file) for the entry editor, see below |
 | `windowsHello` (`src/services/windows-hello.js`), `src/utils/vault-hello.js` | "Mit Windows Hello entsperren": a Windows Hello key (WinRT KeyCredentialManager via koffi) and the user key wrapped under its signature, see below |
-| i18n `vault.*` | The personal vault's default name, the suffix of conflict copies, the file dialog of "QR-Code scannen" |
+| `vaultPdf` (`src/utils/vault-pdf.js`) | The text items of a PDF with backup codes (a port of the plugin's `ui/pdftext.js`), see "Backup codes" |
+| i18n `vault.*` | The personal vault's default name, the suffix of conflict copies, the file dialogs of "QR-Code scannen" and of the backup code import |
 
 No new runtime dependency (libsodium-wrappers-sumo is already there for `vaultCrypto`, jsQR — pinned to 1.4.0 — for the QR codes); `qrcode-generator` 1.4.4 (MIT) draws the QR codes of the tests (dev only).
 
@@ -40,7 +41,7 @@ No new runtime dependency (libsodium-wrappers-sumo is already there for `vaultCr
 ## Wiring an app
 
 ```js
-const { app, clipboard, safeStorage, powerMonitor } = require('electron');
+const { app, clipboard, safeStorage, powerMonitor, dialog, shell } = require('electron');
 const path = require('path');
 const { VaultService, windowsHello } = require('@gatecontrol/client-core');
 
@@ -52,6 +53,8 @@ const vault = new VaultService({
   notificationCenter: notifications.notificationCenter, // pushes → sync + vault:push, toast click → page
   pushClient: notifications.pushClient,                // reconnect → ask again, sync
   powerMonitor,                                        // lock on lock-screen / suspend
+  dialog, getMainWindow: () => mainWindow,             // „Datei wählen …“ of the backup code import
+  trashItem: (p) => shell.trashItem(p),                // „Originaldatei löschen?“ → recycle bin
   hello: windowsHello.createWindowsHello({ log }),     // "Mit Windows Hello entsperren" (Windows; elsewhere unavailable)
   helloName: 'GateControl Pro Vault',                  // the Hello key's name: one per app and login
   log,
@@ -188,6 +191,90 @@ through `normalizeEntry(json, { keepUnknown: true })`, the list marks them
 Saving one is refused (`read_only`; a new entry of an unknown type: `invalid`;
 `encryptItem` writes only `ITEM_TYPES`), trash / restore / a key change keep it
 unchanged. This holds for every type a later version brings.
+
+## Backup codes (plugin 1.8.0)
+
+The one-time codes a service hands out when 2FA is set up live on the **login or
+2FA entry** they belong to, as the top-level key `backup` (not in `fields`):
+
+```jsonc
+"backup": {
+  "codes": [ { "c": "1047 2291", "used": "2026-12-02" }, { "c": "3385 6102" } ],
+  "added": "2026-12-18",   // ISO day, optional
+  "source": "file"         // file | pdf | paste | manual | note | import, optional
+}
+```
+
+**No key without codes** (never `{ codes: [] }`), so an entry without codes stays
+byte for byte as before. The server is not changed: the codes, their number and
+the service stay inside the encrypted blob. The rules are the plugin's (README
+"Backup-Codes", portal `ui/logic.js`, Android `VaultBackupCodes.kt`);
+`test/fixtures/backup-code-vectors.json` is a copy of the plugin's file,
+**unchanged**, and `test/vault-backup.test.js` checks every section of it (and
+fails when the plugin adds one this file does not check).
+
+| Rule | |
+|---|---|
+| One code (`cleanBackupCode`) | NFC; U+0000–U+001F, U+007F and `,` → a blank; runs of `\s` → one blank; trimmed; 1–64 code points (longer: dropped, never cut); kept as written (to compare with the printout) |
+| Same code (`backupKey`) | without blanks and `-`, `toUpperCase()` equal — the first stays, used when either is (the earlier day) |
+| Per entry (`normalizeBackup`) | at most 50 codes in file order; `used` an ISO day or missing (another value of a later version is kept and counts as used); other keys of the object and of each code are kept |
+| A later shape | `backup` that is not `{ codes: [{ c: string }] }` is kept exactly as it is (`backupEditable` false): never ticked, never replaced |
+| Types | login and 2FA show the section (`backupPlace`); other types keep the key unshown |
+| Warning (`backupState`) | 2 or more codes: none left `empty` (red), 2 or fewer `low` (yellow, filter „Wenige Backup-Codes“, `backupLowSummaries`); a single recovery code never warns |
+
+Older versions (core ≤ 1.9) keep `backup` when they save (unknown keys stay). The
+summaries carry `backupLeft` / `backupTotal` (never a code) and `apps`.
+
+- **Reading codes** (`parseBackupCodes(text, { fileName })`): ≤ 64 KB of text,
+  NFKC, columns (3 blanks, tab, `,` / `;`, a list number inside the line), list
+  marks and ticks (`[x]`, `✓`, `~~…~~`, `(verbraucht)` …), candidates of 6–32
+  letters / digits in up to 8 groups, the most frequent shape with ≥ 3 codes is
+  `sure` (the others „sieht anders aus“), one long code a recovery code
+  (`single`), the service from a head line or the file name, the account from an
+  e-mail address, `Konto:` / `Account:` or `name@host`. `decodeText` reads a
+  file's bytes (UTF-8, UTF-16 with BOM, else Windows-1252).
+- **PDF** (`src/utils/vault-pdf.js`): a port of the portal's own reader
+  (`ui/pdftext.js`, no library) — the same text items, hence the same lines
+  (`pdfText`) and codes as the portal and the vectors (`pdfText`, `pdfFiles`).
+  It runs in the main process on the bytes in memory (≤ 5 MB, ≤ 50 pages),
+  inflates with `DecompressionStream`, writes no file and uses no worker. An
+  encrypted PDF answers `encrypted`, a scan without a text layer `no_text` (no
+  OCR). unpdf (pdf.js), which Drive uses for its search text, is not used here:
+  on the three PDFs of the vectors it gives the same lines, but other items (67
+  instead of 24 for the browser print — pdf.js splits runs differently), so a
+  PDF the vectors do not cover could come out in other lines or columns than in
+  the portal; the port gives the very items the vectors hold, in memory, without
+  a worker or a file path.
+- **VaultService**: `backupParse({ text } | { bytes, fileName })` → `{ kind,
+  fileName, found, target }` (`target`: `backupTarget` over the writable login /
+  2FA entries — title, host, app, user name; a pick only for one top score ≥ 3);
+  `backupPick()` (the file dialog; needs `opts.dialog`) and `backupFiles(paths)`
+  (dropped files — the preload takes the paths from Electron `webUtils` only):
+  .txt, .text, .csv, .md, .pdf or no extension, at most 10, each with a `token`
+  when `opts.trashItem` is given; `backupTrash(token)` („Originaldatei
+  löschen?“) puts that file into the recycle bin (`shell.trashItem`, never
+  deleted for good) only while size and time are still those that were read;
+  the lock forgets the tokens. `backupSave({ id } | { vaultId, title }, codes,
+  source)` replaces an entry's set (the old one stays in its history) or makes
+  „Neuer Eintrag“ (a login without a password); `backupMark(id, code, used)`
+  ticks one (today) or opens it again — read role and emergency view:
+  `read_only`; `backupOffer(id)` / `backupTakeOver(id, { remove })` move a block
+  of codes in the note or a custom field „Backup Codes“ into the section.
+- **Copying** one code: `copy({ id, field: 'backup:<index>' })` — the clipboard
+  is cleared after 30 s like a password; ticking is the page's own question
+  („Als verbraucht“), never automatic.
+- **Conflicts**: a save that conflicts only in used marks (two people ticked
+  codes of a shared entry at the same time) is merged (`backupMerge`: used wins,
+  the earlier day; with the base version three-way, the side that changed a mark
+  wins) and sent again on top of the server's revision — no copy „(Konflikt)“.
+  Every other conflict stays as before.
+- **Import**: a file that is no export but backup codes answers
+  `import_backup_codes` (the page opens the backup code import with it);
+  Bitwarden / KeePass / 1Password entries with codes in a note or a custom field
+  are counted (`backup` of the preview) and taken over with `takeBackup` (default
+  on, „Backup-Codes übernehmen“). Vault's own CSV: no new column — the line
+  `backup: 1047 2291 ✓, 3385 6102` in `fields` (a `✓` is used, its day is not in
+  the file: today on re-import).
 
 ## Wi-Fi networks nearby (Wi-Fi entries)
 
