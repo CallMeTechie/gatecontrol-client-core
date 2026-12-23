@@ -225,7 +225,9 @@ describe('vault-keys: pairs, lone public keys, duplicates', () => {
   it('a fingerprint already in the vault or twice in the list: „Duplikat“ (not imported); skipped files stay listed', async () => {
     const have = keys.vaultFingerprints([
       { type: 'apikey', custom: [{ name: 'Fingerprint', value: ex('upload.jks').fingerprint.toLowerCase() }] },
-      { type: 'apikey', custom: [{ name: 'Fingerprint', value: ex('id_rsa').fingerprint }] },
+      { type: 'apikey', custom: [{ name: 'Fingerabdruck', value: ex('id_rsa').fingerprint }] },
+      // only API keys count
+      { type: 'note', custom: [{ name: 'Fingerprint', value: ex('legacy.pfx').fingerprint }] },
     ]);
     const files = [file('upload.jks'), file('id_rsa'), file('rfc4716.pub', 'zweimal.pub'), file('legacy.pfx'), file('modern.pfx'), file('jceks.jks'), file('notizen.txt')];
     const s = new Map(files.map((f) => [f.id, { password: 'test123' }]));
@@ -265,7 +267,9 @@ describe('vault-keys: the entry (same JSON as the Android app)', () => {
     assert.equal(vault.envText(jks), `KEYSTORE_BASE64=${V.files['upload.jks']}`);
     const pem = vault.normalizeEntry(keys.buildEntry(await one(file('cert.pem'))));
     assert.equal(vault.entryValue(pem, 'fileBase64'), V.files['cert.pem']);
-    assert.equal(vault.envText(pem), `KEYSTORE_BASE64=${V.files['cert.pem']}`);
+    assert.equal(pem.fields.envName, undefined, 'a PEM: no KEYSTORE_BASE64 suggestion');
+    assert.equal(vault.envText(pem), '');
+    assert.equal(vault.envText({ ...pem, fields: { ...pem.fields, envName: 'CERT_B64' } }), `CERT_B64=${V.files['cert.pem']}`);
     assert.equal(vault.entryValue({ type: 'apikey', fields: { preset: 'ssh', secret: 'x' }, custom: [] }, 'fileBase64'), '');
   });
 });

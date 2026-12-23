@@ -134,7 +134,7 @@ file:
 
 | File | Entry |
 |---|---|
-| `.jks` / `.keystore` (JKS), `.p12` / `.pfx` (also a PKCS#12 named `.jks`), a `.pem` with a certificate | preset `keystore`: `secret` = the file as one line of Base64 (a `.pem`: its text), `keyId` = alias (none: the CN), `created` / `expires` = the certificate's validity (ISO day, UTC), `remind` `"30"`, `envName` `KEYSTORE_BASE64`, `fileName`, `fileSha256`; custom „Keystore-Passwort“ (secret), „Key-Passwort“ (secret, only when it differs), „Fingerprint“ (SHA-256 `AA:BB:…`) |
+| `.jks` / `.keystore` (JKS), `.p12` / `.pfx` (also a PKCS#12 named `.jks`), a `.pem` with a certificate | preset `keystore`: `secret` = the file as one line of Base64 (a `.pem`: its text), `keyId` = alias (none: the CN), `created` / `expires` = the certificate's validity (ISO day, UTC), `remind` `"30"`, `envName` `KEYSTORE_BASE64` (not for a `.pem`), `fileName`, `fileSha256`; custom „Keystore-Passwort“ (secret), „Key-Passwort“ (secret, only when it differs), „Fingerprint“ (SHA-256 `AA:BB:…`) |
 | `.key` (OpenSSH, PEM PKCS#1 / SEC1 / PKCS#8), `.ppk` (PuTTY v2 / v3), `.pub` (OpenSSH, RFC 4716, PEM), a `.pem` with only a key | preset `ssh`: `secret` = the private key as in the file (encrypted stays encrypted, a `.ppk` stays a `.ppk`), `keyId` = the public key as one OpenSSH line, `fileName`, `fileSha256`; custom „Fingerprint“ (`SHA256:…`), „Passphrase“ (secret, only when there is one) |
 
 The custom field names are fixed German words on every platform. A private key
@@ -145,7 +145,8 @@ by its integrity hash, the key entry by Sun's key protector (decrypted only to
 check its digest; the keystore password is tried first), PKCS#12 with
 node-forge (MAC), OpenSSH with bcrypt-pbkdf, PEM / PKCS#8 with Node's crypto,
 PuTTY by its MAC (v3: Argon2id / Argon2i from libsodium; Argon2d and JCEKS are
-not supported). A fingerprint already in the vault is a duplicate and left out.
+not supported). A fingerprint already in an API key of the vault (custom „Fingerprint“ or
+„Fingerabdruck“) is a duplicate and left out.
 The detail shows the file (name, size, format, holder — read with the stored
 password) and warns when `fileSha256` no longer matches; „… speichern“ writes
 the original bytes through the Save dialog (a private key with LF line ends),
