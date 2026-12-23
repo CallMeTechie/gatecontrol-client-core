@@ -15,7 +15,7 @@
  *     .pub's), custom „Fingerprint“ (SHA256:…) and „Passphrase“ (secret, only when there is one).
  *   preset 'keystore' (.jks / .keystore / .p12 / .pfx, a .pem with a certificate):
  *     secret = the whole file as one line of Base64 (a .pem: its text), keyId = the alias (none: the certificate's
- *     CN), created / expires = the certificate's validity (ISO day, UTC), remind '30', envName 'KEYSTORE_BASE64',
+ *     CN), created / expires = the certificate's validity (ISO day, UTC), remind '30', envName 'KEYSTORE_BASE64' (none for a .pem),
  *     fields fileName / fileSha256, custom „Keystore-Passwort“ (secret), „Key-Passwort“ (secret, only when it differs),
  *     „Fingerprint“ (SHA-256 of the certificate, AA:BB:…).
  *
@@ -725,13 +725,16 @@ function fpKey(v) {
   return s;
 }
 
-/** The fingerprints of entries already in the vault (custom „Fingerprint“ of API keys) → Set of fpKey(). */
+// custom field names a fingerprint is found under for duplicates („Fingerabdruck“: entries made by hand, as on Android)
+const FINGERPRINT_NAMES = [FIELD_NAMES.fingerprint, 'Fingerabdruck'];
+
+/** The fingerprints of API keys already in the vault (custom „Fingerprint“ or „Fingerabdruck“) → Set of fpKey(). */
 function vaultFingerprints(entries) {
   const set = new Set();
   for (const d of Array.isArray(entries) ? entries : []) {
-    if (!d || !Array.isArray(d.custom)) continue;
+    if (!d || d.type !== 'apikey' || !Array.isArray(d.custom)) continue;
     for (const c of d.custom) {
-      if (c && c.name === FIELD_NAMES.fingerprint && fpKey(c.value)) set.add(fpKey(c.value));
+      if (c && FINGERPRINT_NAMES.includes(c.name) && fpKey(c.value)) set.add(fpKey(c.value));
     }
   }
   return set;
@@ -954,7 +957,8 @@ function buildEntry(row) {
         secret: f.format === 'pem' ? f.text : f.bytes.toString('base64'),
         keyId: row.alias || c.cn || '',
         created: c.validFrom || '', expires: c.validTo || '', remind: c.validTo ? KEYSTORE_REMIND : '',
-        envName: KEYSTORE_ENV, fileName: f.name, fileSha256: f.sha256,
+        // a PEM keeps its text in the secret: no KEYSTORE_BASE64 suggestion (the same as the Android app)
+        envName: f.format === 'pem' ? '' : KEYSTORE_ENV, fileName: f.name, fileSha256: f.sha256,
       }),
       custom,
     };
