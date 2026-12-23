@@ -91,7 +91,8 @@ write the same. Fields, all strings, all optional:
 | `envName` | the variable it is used under ("GH_TOKEN") |
 | `expires`, `remind` | ISO day; days before it to remind (`"0"` off, missing = 14) |
 | `created`, `rotated` | ISO days ("Zuletzt rotiert") |
-| `preset` | `generic` \| `github-token` \| `github-actions` \| `aws` \| `oauth` \| `ssh` — only labels and suggestions |
+| `preset` | `generic` \| `github-token` \| `github-actions` \| `aws` \| `oauth` \| `ssh` \| `keystore` — only labels and suggestions |
+| `fileName`, `fileSha256` | signing keys from files: the original file name and the SHA-256 (hex) of its bytes |
 
 Deliberately no `password` / `username`: an API key is never offered for a
 login form (`matchEntries` leaves it out). `entryValue(d, 'password')` of an API
@@ -120,6 +121,38 @@ pair adds `AWS_ACCESS_KEY_ID`). Copies are cleared after 30 s like every copy.
   in `password`, its key id in `username`, the rest as `name: value` lines in
   `fields`), and the import reads that file back with every type and field
   (also cards, Wi-Fi and identities).
+
+### Signing keys from files
+
+„Signing-Keys“ on the import page (and files dropped on the list) bring Java
+keystores, PKCS#12, private and public keys into the vault — no new type: API
+keys with the preset `ssh` or `keystore`, so the portal and older apps show
+them as API keys (unknown presets fall back to „Allgemein“). Read and checked
+in main only (`utils/vault-keys.js`, `VaultService.keysAdd … keyExport`), the
+page gets rows without any secret. Recognised by content, at most 20 KB a
+file:
+
+| File | Entry |
+|---|---|
+| `.jks` / `.keystore` (JKS), `.p12` / `.pfx` (also a PKCS#12 named `.jks`), a `.pem` with a certificate | preset `keystore`: `secret` = the file as one line of Base64 (a `.pem`: its text), `keyId` = alias (none: the CN), `created` / `expires` = the certificate's validity (ISO day, UTC), `remind` `"30"`, `envName` `KEYSTORE_BASE64`, `fileName`, `fileSha256`; custom „Keystore-Passwort“ (secret), „Key-Passwort“ (secret, only when it differs), „Fingerprint“ (SHA-256 `AA:BB:…`) |
+| `.key` (OpenSSH, PEM PKCS#1 / SEC1 / PKCS#8), `.ppk` (PuTTY v2 / v3), `.pub` (OpenSSH, RFC 4716, PEM), a `.pem` with only a key | preset `ssh`: `secret` = the private key as in the file (encrypted stays encrypted, a `.ppk` stays a `.ppk`), `keyId` = the public key as one OpenSSH line, `fileName`, `fileSha256`; custom „Fingerprint“ (`SHA256:…`), „Passphrase“ (secret, only when there is one) |
+
+The custom field names are fixed German words on every platform. A private key
+and its `.pub` become one entry — paired by the public key (an OpenSSH or PuTTY
+key carries it unencrypted), else by the file name; a `.pub` alone is an entry
+with only the public key. Passwords are checked before anything is saved: JKS
+by its integrity hash, the key entry by Sun's key protector (decrypted only to
+check its digest; the keystore password is tried first), PKCS#12 with
+node-forge (MAC), OpenSSH with bcrypt-pbkdf, PEM / PKCS#8 with Node's crypto,
+PuTTY by its MAC (v3: Argon2id / Argon2i from libsodium; Argon2d and JCEKS are
+not supported). A fingerprint already in the vault is a duplicate and left out.
+The detail shows the file (name, size, format, holder — read with the stored
+password) and warns when `fileSha256` no longer matches; „… speichern“ writes
+the original bytes through the Save dialog (a private key with LF line ends),
+`entryValue(d, 'fileBase64')` is „Als Base64 kopieren“ and `envText` of a
+keystore is always `KEYSTORE_BASE64=<Base64 of the file>`. The test vectors
+(`test/fixtures/signing-key-vectors.json`) were made with keytool, openssl,
+ssh-keygen and puttygen; their expected values come from those tools.
 
 ## Tags (plugin 1.7.0)
 

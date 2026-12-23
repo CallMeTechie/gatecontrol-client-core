@@ -371,7 +371,8 @@ const strings = (a) => (Array.isArray(a) ? a.filter((x) => typeof x === 'string'
  * Field keys per type: login `username`, `password`, `totp` · totp `totp` · card `holder`, `number`,
  * `expiry` (MM/YY), `cvc`, `pin` · wifi `ssid`, `password`, `security` · identity `name`, `email`, `phone`,
  * `address`, `birthday` · apikey `service`, `secret`, `keyId`, `environment`, `scopes`, `envName`, `expires`,
- * `remind`, `created`, `rotated`, `preset` (see APIKEY_FIELDS) · note: only `notes`. Keys this version does not
+ * `remind`, `created`, `rotated`, `preset` (see APIKEY_FIELDS; a signing key from a file also `fileName`, `fileSha256`,
+ * utils/vault-keys.js) · note: only `notes`. Keys this version does not
  * know are kept unchanged.
  * `match` („Passt zu“): 'exact' is written, 'domain' (the default) is left out, any other value is kept
  * as it is (and matched like 'domain').
@@ -497,6 +498,8 @@ function entryValue(d, name, nowMs = Date.now()) {
   if (typeof name !== 'string') return '';
   if (name === 'username') return entryUsername(d);
   if (name === 'env') return envText(d);
+  // a keystore's file as Base64 („Als Base64 kopieren“; a PEM's text encoded)
+  if (name === 'fileBase64') return keystoreBase64(d);
   if (name === 'password' && d.type === 'apikey') return field(d, 'secret');
   if (name === 'totp') {
     const p = parseTotp(field(d, 'totp'));
@@ -734,13 +737,14 @@ function retagPlan(entries, o = {}) {
 //   envName      the variable name it is used under ("GH_TOKEN")
 //   expires      ISO day "2027-03-05"; remind: days before it ("0" = no reminder, missing = 14)
 //   created, rotated  ISO days
-//   preset       generic | github-token | github-actions | aws | oauth | ssh — only labels and suggestions
+//   preset       generic | github-token | github-actions | aws | oauth | ssh | keystore — only labels and suggestions
+//                (keystore: a signing key file as Base64, utils/vault-keys.js; fileName / fileSha256 kept as fields)
 // Deliberately no `password` / `username`: an API key is never offered for a login form. Reminders are worked out
 // on the device after the unlock; the server never learns a date.
 
 const APIKEY_FIELDS = ['service', 'secret', 'keyId', 'environment', 'scopes', 'envName', 'expires', 'remind', 'created', 'rotated', 'preset'];
 const APIKEY_ENVIRONMENTS = ['production', 'staging', 'test', 'development'];
-const APIKEY_PRESETS = ['generic', 'github-token', 'github-actions', 'aws', 'oauth', 'ssh'];
+const APIKEY_PRESETS = ['generic', 'github-token', 'github-actions', 'aws', 'oauth', 'ssh', 'keystore'];
 const REMIND_CHOICES = [0, 7, 14, 30];
 const REMIND_DEFAULT = 14;
 
@@ -833,6 +837,17 @@ function apikeySummary(d) {
   };
 }
 
+/**
+ * A keystore entry's file as one line of Base64 (preset 'keystore', utils/vault-keys.js): the secret is that already;
+ * a PEM keeps its text in the secret and is encoded here. '' for any other entry.
+ */
+function keystoreBase64(d) {
+  if (!d || d.type !== 'apikey' || field(d, 'preset') !== 'keystore') return '';
+  const s = field(d, 'secret');
+  if (!s) return '';
+  return /^\s*-----BEGIN /.test(s) ? Buffer.from(s, 'utf8').toString('base64') : s.replace(/\s+/g, '');
+}
+
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 /** A value for a shell / .env line: as it is when plain, else in single quotes (POSIX). */
 const shellValue = (v) => (/^[A-Za-z0-9_\-.,:/+=@%]*$/.test(v) ? v : `'${v.replace(/'/g, "'\\''")}'`);
@@ -843,7 +858,8 @@ const shellValue = (v) => (/^[A-Za-z0-9_\-.,:/+=@%]*$/.test(v) ? v : `'${v.repla
  */
 function envText(d) {
   if (!d || d.type !== 'apikey') return '';
-  const secret = field(d, 'secret');
+  // a keystore: always its file as Base64 (a PEM's text too), as CI expects in KEYSTORE_BASE64
+  const secret = field(d, 'preset') === 'keystore' ? keystoreBase64(d) : field(d, 'secret');
   const name = field(d, 'envName').trim();
   const lines = [];
   if (field(d, 'preset') === 'aws') {
@@ -2465,7 +2481,7 @@ module.exports = {
   emptyState, mergePage, queueSave, stateToJson, stateFromJson, ownerKey,
   normalizeEntry, isKnownType, entryUsername, entrySubtitle, entrySummary, entryValue,
   APIKEY_FIELDS, APIKEY_ENVIRONMENTS, APIKEY_PRESETS, REMIND_CHOICES, REMIND_DEFAULT, TYPE_FIELDS,
-  isoDay, localDay, addDays, remindDays, expiryInfo, keyIdHint, envText, detectSecret, maskSecret, noteSecrets, noteWithout,
+  isoDay, localDay, addDays, remindDays, expiryInfo, keyIdHint, envText, keystoreBase64, detectSecret, maskSecret, noteSecrets, noteWithout,
   base32Decode, parseTotp, totpLabel, totpCode, prettyCode,
   generatorOptions, generatePassword, passwordBits, passwordStrength, wordCount, goodMasterPassword,
   MATCH_EXACT, MATCH_DOMAIN, entryMatch,

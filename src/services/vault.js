@@ -56,7 +56,8 @@
  * `hello_invalid` (the Hello key is gone or changed: turned off), `hello_blocked` (too many tries); wifiScan(): `no_adapter`,
  * `service_off`, `radio_off`, `location_denied`, `failed`; totpQr(): `none_found`, `hotp`, `invalid_code`,
  * `no_image`, `unsupported`, `cancelled`, `failed`; backup codes (plugin 1.8.0): `too_large`, `encrypted`, `no_text`,
- * `unreadable`, `format`, `missing`, `changed`, `cancelled`, `not_found`, `read_only`.
+ * `unreadable`, `format`, `missing`, `changed`, `cancelled`, `not_found`, `read_only`; signing keys from files
+ * (keysAdd … keyExport): `no_import`, `cancelled`, `empty`, `failed`, `not_found`, `read_only`.
  *
  * Events: 'state' (status()), 'push' (context of a Vault push message).
  */
@@ -71,6 +72,7 @@ const vc = require('../utils/vault-crypto');
 const vault = require('../utils/vault');
 const vh = require('../utils/vault-hello');
 const vpdf = require('../utils/vault-pdf');
+const vkeys = require('../utils/vault-keys');
 const { t } = require('../i18n');
 
 const { MessengerError } = MessengerApi;
@@ -126,7 +128,8 @@ class VaultService extends EventEmitter {
    * @param {object} [opts.log]
    * @param {Function} [opts.wifiScan] - Wi-Fi scan for Wi-Fi entries (default: services/wifi-scan.js scanWifi; tests)
    * @param {Function} [opts.totpQr] - QR code reader for 2FA keys (default: services/totp-qr.js scanTotpQr; tests)
-   * @param {object} [opts.dialog] - Electron dialog: „Datei wählen …“ of the backup code import (showOpenDialog)
+   * @param {object} [opts.dialog] - Electron dialog: „Datei wählen …“ of the backup code and signing key imports
+   *   (showOpenDialog), „… speichern“ of a signing key (showSaveDialog)
    * @param {Function} [opts.getMainWindow] - the window the dialog belongs to
    * @param {(p: string) => Promise<void>} [opts.trashItem] - „Originaldatei löschen?“ of the backup code import: into
    *   the recycle bin (Electron shell.trashItem); without it the offer is not made
@@ -158,7 +161,7 @@ class VaultService extends EventEmitter {
     this._wifiScan = typeof wifiScan === 'function' ? wifiScan : null;
     this._totpQr = typeof totpQr === 'function' ? totpQr : null;
     this._qrRun = null;
-    this.dialog = dialog && typeof dialog.showOpenDialog === 'function' ? dialog : null;
+    this.dialog = dialog && (typeof dialog.showOpenDialog === 'function' || typeof dialog.showSaveDialog === 'function') ? dialog : null;
     this.getMainWindow = typeof getMainWindow === 'function' ? getMainWindow : () => null;
     this.trashItem = typeof trashItem === 'function' ? trashItem : null;
     this._backupFiles = new Map(); // token → { path, size, mtimeMs } of a file read for the backup code import
@@ -191,6 +194,7 @@ class VaultService extends EventEmitter {
     this._pendingSetup = null;    // createAccount() result until confirmSetup()
     this._emergency = new Map();  // emergency id → opened view (decrypted, while unlocked)
     this._importDraft = null;
+    this._keysDraft = null;       // signing keys being checked: { files: [read file], secrets: Map rowId → typed passwords }
     this._people = new Map();     // id → { id, name, publicKey } (last GET people)
     this._lastLock = null;
 
@@ -644,6 +648,7 @@ class VaultService extends EventEmitter {
     this._decrypted.clear();
     this._emergency.clear();
     this._importDraft = null;
+    this._keysDraft = null;
     this._backupFiles.clear();
     this._recovering = false;
     // a setup not yet confirmed holds keys too: it starts over after a lock
@@ -795,7 +800,9 @@ class VaultService extends EventEmitter {
   async entry(id, { emergencyId = null } = {}) {
     await this._ensureLoaded();
     const e = this._find(id, emergencyId);
-    return { ...vault.entrySummary(e), data: JSON.parse(JSON.stringify(e.data)) };
+    // a signing key (preset keystore / ssh): its file's name, size, format, checksum and holder — worked out here
+    const keyFile = vkeys.keyFileInfo(e.data);
+    return { ...vault.entrySummary(e), data: JSON.parse(JSON.stringify(e.data)), ...(keyFile ? { keyFile } : {}) };
   }
 
   /** { vaults: [view] } */
@@ -2387,7 +2394,7 @@ class VaultService extends EventEmitter {
   /** „Datei wählen …“ of the backup code import (text files and PDFs) → backupFiles(), or `cancelled`. */
   async backupPick() {
     this._needKeys();
-    if (!this.dialog) throw fail('unsupported');
+    if (!this.dialog || typeof this.dialog.showOpenDialog !== 'function') throw fail('unsupported');
     const win = this.getMainWindow();
     const opts = {
       properties: ['openFile', 'multiSelections'],
@@ -2496,6 +2503,168 @@ class VaultService extends EventEmitter {
   }
 
   /** { strength, bits, good (fit as master password), words } */
+  // ── Signing keys from files (.jks, .keystore, .p12, .pfx, .key, .pub, .pem, .ppk) ──
+
+  /**
+   * Files of the signing key import (picked in the dialog or dropped on the page), added to the check list: each read
+   * into memory (at most 20 KB — a bigger one is listed as „Zu groß“ without being read; never a link or a folder),
+   * recognised by its content → keysRows(). A file already in the list (same path) is not read again.
+   */
+  async keysAdd(paths) {
+    await this._ensureLoaded();
+    this._needKeys();
+    const draft = this._keysDraft || { files: [], secrets: new Map() };
+    const all = Array.isArray(paths) ? paths : [];
+    for (const p of all.slice(0, vkeys.MAX_KEY_FILES)) {
+      if (typeof p !== 'string' || !path.isAbsolute(p) || p.length > 4096) continue;
+      if (draft.files.some((f) => f.path === p)) continue;
+      if (draft.files.length >= vkeys.MAX_KEY_FILES * 2) break;
+      draft.files.push({ id: vc.newId(), path: p, ...(await this._keyFile(p)) });
+    }
+    this._needKeys();
+    this._keysDraft = draft;
+    return this.keysRows();
+  }
+
+  /** One file of the signing key import → readKeyFile() (a missing file, a folder: a row „beschädigt“). */
+  async _keyFile(p) {
+    const name = path.basename(p).slice(0, 260);
+    let fh;
+    try { fh = await fs.promises.open(p, 'r'); } catch { return { name, size: 0, kind: 'skip', code: 'missing' }; }
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) return { name, size: 0, kind: 'skip', code: 'missing' };
+      if (st.size > vkeys.MAX_KEY_FILE) return vkeys.readKeyFile({ name, size: st.size });
+      const buf = Buffer.alloc(st.size);
+      const { bytesRead } = await fh.read(buf, 0, st.size, 0);
+      return vkeys.readKeyFile({ name, bytes: buf.subarray(0, bytesRead) });
+    } catch {
+      return { name, size: 0, kind: 'skip', code: 'missing' };
+    } finally {
+      await fh.close().catch(() => {});
+    }
+  }
+
+  /** „Dateien wählen …“ of the signing key import (several; „Schlüssel“ and „Alle Dateien“) → keysAdd(), or `cancelled`. */
+  async keysPick() {
+    this._needKeys();
+    if (!this.dialog || typeof this.dialog.showOpenDialog !== 'function') throw fail('unsupported');
+    const win = this.getMainWindow();
+    const opts = {
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: t('vault.keysFileFilter'), extensions: ['jks', 'keystore', 'p12', 'pfx', 'key', 'pub', 'pem', 'ppk'] },
+        { name: t('vault.backupFileAll'), extensions: ['*'] },
+      ],
+    };
+    const r = win ? await this.dialog.showOpenDialog(win, opts) : await this.dialog.showOpenDialog(opts);
+    if (!r || r.canceled || !Array.isArray(r.filePaths) || !r.filePaths.length) throw fail('cancelled');
+    return this.keysAdd(r.filePaths);
+  }
+
+  /** The rows of the check list (no secret) → { rows, counts: { files, entries, skipped, waiting } }. */
+  async keysRows() {
+    await this._ensureLoaded();
+    this._needKeys();
+    const rows = await this._keyRows();
+    const views = rows.map(vkeys.rowView);
+    return {
+      rows: views,
+      counts: {
+        files: this._keysDraft ? this._keysDraft.files.length : 0,
+        entries: views.filter((r) => vkeys.READY_STATES.includes(r.state) || vkeys.WAIT_STATES.includes(r.state)).length,
+        skipped: views.filter((r) => r.state === 'skipped' || r.state === 'duplicate').length,
+        waiting: views.filter((r) => vkeys.WAIT_STATES.includes(r.state)).length,
+      },
+    };
+  }
+
+  async _keyRows() {
+    const draft = this._keysDraft;
+    if (!draft) return [];
+    // fingerprints already in the vault (outside the trash): such a key is listed „Duplikat – wird übersprungen“
+    const have = vkeys.vaultFingerprints(this._entries.filter((e) => !e.trashed).map((e) => e.data));
+    return vkeys.keyRows(draft.files, draft.secrets, have);
+  }
+
+  /**
+   * What was typed at a row of the check list: { row, password?, keyPassword?, passphrase?, alias? } (null / missing:
+   * unchanged, '' clears it) → keysRows(). Checked here; kept only in memory until keysSave() / keysClear() / lock.
+   */
+  async keysCheck({ row, password, keyPassword, passphrase, alias } = {}) {
+    await this._ensureLoaded();
+    this._needKeys();
+    const draft = this._keysDraft;
+    if (!draft) throw fail('no_import');
+    if (!draft.files.some((f) => f.id === row)) throw fail('not_found');
+    const s = { ...(draft.secrets.get(row) || {}) };
+    const put = (k, v) => {
+      if (v === undefined || v === null) return;
+      if (v === '') delete s[k];
+      else s[k] = v;
+    };
+    put('password', password);
+    put('keyPassword', keyPassword);
+    put('passphrase', passphrase);
+    put('alias', alias);
+    draft.secrets.set(row, s);
+    return this.keysRows();
+  }
+
+  /** „Abbrechen“ / leaving the page: the files and passwords of the check list are forgotten. */
+  keysClear() {
+    this._keysDraft = null;
+    return {};
+  }
+
+  /**
+   * The ready rows of the check list into `vaultId` (rows in `skip`: „Nicht importieren“) → { saved, skipped }. Rows
+   * still waiting for a password are not saved; a duplicate (fingerprint already in the vault) is left out.
+   */
+  async keysSave(vaultId, { skip = [] } = {}) {
+    await this._ensureLoaded();
+    this._needKeys();
+    if (!this._keysDraft) throw fail('no_import');
+    const v = this._vault(vaultId);
+    if (!v) throw fail('not_found');
+    if (!vault.canWrite(v)) throw fail('read_only');
+    const leave = new Set(Array.isArray(skip) ? skip : []);
+    const rows = await this._keyRows();
+    const list = rows.filter((r) => !leave.has(r.id)).map(vkeys.buildEntry).filter(Boolean);
+    const saved = list.length ? await this.saveMany(vaultId, list) : 0;
+    this._keysDraft = null;
+    return { saved, skipped: rows.length - saved };
+  }
+
+  /**
+   * „.jks speichern …“ / „Privaten Schlüssel speichern …“ / „.pub speichern …“ of a signing key entry: what: 'file' |
+   * 'private' | 'public' → the Save dialog with the original name, then the file (a private one readable only by this
+   * Windows user where the file system has modes) → { path }, or `cancelled`. Codes: `empty` (the entry has none).
+   */
+  async keyExport(id, what, { emergencyId = null } = {}) {
+    await this._ensureLoaded();
+    if (!this.dialog || typeof this.dialog.showSaveDialog !== 'function') throw fail('unsupported');
+    const e = this._find(id, emergencyId);
+    const out = vkeys.keyFileExport(e.data, what);
+    if (!out || !out.bytes || !out.bytes.length) throw fail('empty');
+    const win = this.getMainWindow();
+    const ext = out.ext ? out.ext.slice(1) : '';
+    const opts = {
+      defaultPath: out.name,
+      filters: [...(ext ? [{ name: `.${ext}`, extensions: [ext] }] : []), { name: t('vault.backupFileAll'), extensions: ['*'] }],
+    };
+    const r = win ? await this.dialog.showSaveDialog(win, opts) : await this.dialog.showSaveDialog(opts);
+    if (!r || r.canceled || !r.filePath) throw fail('cancelled');
+    try {
+      await fs.promises.writeFile(r.filePath, out.bytes, out.secret ? { mode: 0o600 } : {});
+    } catch {
+      throw fail('failed');
+    } finally {
+      if (out.secret) out.bytes.fill(0);
+    }
+    return { path: r.filePath };
+  }
+
   strength(password) {
     return {
       strength: vault.passwordStrength(password),

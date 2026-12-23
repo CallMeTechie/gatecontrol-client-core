@@ -595,6 +595,25 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
         return ipcRenderer.invoke('vault:backup:files', { paths });
       },
       backupTrash:      (token) => ipcRenderer.invoke('vault:backup:trash', { token }),
+      // signing keys from files (.jks, .p12, .key, .pub, .pem, .ppk): read and checked in main → { rows, counts }
+      keysPick:         () => ipcRenderer.invoke('vault:keys:pick'),
+      // dropped File objects: the path comes from Electron's webUtils only — never from a property of the object
+      keysDropped:      (fileList) => {
+        const paths = [];
+        for (const f of Array.from(fileList || [])) {
+          let p = '';
+          try { p = webUtils && typeof webUtils.getPathForFile === 'function' ? webUtils.getPathForFile(f) : ''; } catch { p = ''; }
+          if (typeof p === 'string' && p) paths.push(p);
+        }
+        return ipcRenderer.invoke('vault:keys:files', { paths });
+      },
+      keysRows:         () => ipcRenderer.invoke('vault:keys:rows'),
+      // { row, password?, keyPassword?, passphrase?, alias? }
+      keysCheck:        (arg) => ipcRenderer.invoke('vault:keys:check', arg && typeof arg === 'object' ? { row: arg.row, password: arg.password, keyPassword: arg.keyPassword, passphrase: arg.passphrase, alias: arg.alias } : {}),
+      keysSave:         (vaultId, skip) => ipcRenderer.invoke('vault:keys:save', { vaultId, skip: Array.isArray(skip) ? skip : [] }),
+      keysClear:        () => ipcRenderer.invoke('vault:keys:clear'),
+      // what: 'file' | 'private' | 'public' (Save dialog in main)
+      keyExport:        (id, what, opts) => ipcRenderer.invoke('vault:keys:export', { id, what, emergencyId: opts && opts.emergencyId }),
       // { id } | { vaultId, title }, codes [{ c, used? }], source
       backupSave:       (arg) => ipcRenderer.invoke('vault:backup:save', arg && typeof arg === 'object' ? { id: arg.id, vaultId: arg.vaultId, title: arg.title, codes: arg.codes, source: arg.source } : {}),
       backupMark:       (id, code, used) => ipcRenderer.invoke('vault:backup:mark', { id, code, used: used === true }),

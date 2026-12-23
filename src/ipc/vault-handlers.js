@@ -98,6 +98,17 @@
  *   vault:backup:mark      ({ id, code, used }) → { ok, left, total }   (tick / untick; read role: read_only)
  *   vault:backup:offer     ({ id }) → { ok, offer: { from: 'note'|'custom', codes, lines | index, name? } | null }
  *   vault:backup:takeover  ({ id, remove? }) → { ok, id, total }   (codes of the note / custom field into the section)
+ *   vault:keys:pick        () → { ok, rows, counts }   (file dialog, several files: signing keys .jks, .keystore, .p12,
+ *                          .pfx, .key, .pub, .pem, .ppk — read in main, utils/vault-keys.js; code cancelled)
+ *   vault:keys:files       ({ paths }) → the same, for dropped files (paths from Electron webUtils in the preload)
+ *   vault:keys:rows        () → { ok, rows: [{ id, kind, title, files, format, algo, state, code, errors, needs, aliases,
+ *                          alias, info: { fingerprint, validFrom, validTo, subject }, pairedBy }], counts: { files,
+ *                          entries, skipped, waiting } }   (the check list — never a secret)
+ *   vault:keys:check       ({ row, password?, keyPassword?, passphrase?, alias? }) → the same   (checked in main)
+ *   vault:keys:save        ({ vaultId, skip?: [rowId] }) → { ok, saved, skipped }
+ *   vault:keys:clear       () → { ok }
+ *   vault:keys:export      ({ id, what: 'file'|'private'|'public', emergencyId? }) → { ok, path }   (Save dialog with the
+ *                          original name; codes cancelled, empty, failed)
  *   vault:touch            () → { ok }
  *   vault:notices:clear    () → { ok }
  *
@@ -120,6 +131,8 @@ const MAX_TAG_TEXT = 200;             // a typed tag (cleaned to ≤ 40 characte
 const QR_SOURCES = ['screen', 'clipboard', 'file'];
 const MAX_BACKUP_PATHS = 60;          // dropped files of the backup code import (10 read, the rest „too many“)
 const MAX_BACKUP_INPUT = 100;         // codes of a save (normalised to ≤ 50)
+const MAX_KEY_PATHS = 60;             // dropped files of the signing key import (20 read)
+const KEY_EXPORTS = ['file', 'private', 'public'];
 
 function fail(err) {
   return { ok: false, code: (err && err.code) || 'failed', error: (err && err.message) || 'failed', status: (err && err.status) || null };
@@ -326,6 +339,20 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
     ? s.backupMark(a.id, a.code, a.used) : invalid())));
   handle('vault:backup:offer', wrap(async (a) => (vault.isId(a.id) ? s.backupOffer(a.id) : invalid()), passive));
   handle('vault:backup:takeover', wrap(async (a) => (vault.isId(a.id) ? s.backupTakeOver(a.id, { remove: a.remove !== false }) : invalid())));
+  // signing keys from files: read and checked in main, the page gets rows without secrets
+  const optSecret = (v) => v === undefined || v === null || (typeof v === 'string' && v.length <= MAX_SECRET);
+  handle('vault:keys:pick', wrap(() => s.keysPick()));
+  handle('vault:keys:files', wrap(async (a) => (Array.isArray(a.paths) && a.paths.length <= MAX_KEY_PATHS && a.paths.every((p) => typeof p === 'string' && p.length <= 4096)
+    ? s.keysAdd(a.paths) : invalid())));
+  handle('vault:keys:rows', wrap(() => s.keysRows(), passive));
+  handle('vault:keys:check', wrap(async (a) => (vault.isId(a.row) && optSecret(a.password) && optSecret(a.keyPassword) && optSecret(a.passphrase)
+    && (a.alias === undefined || a.alias === null || (typeof a.alias === 'string' && a.alias.length <= 512))
+    ? s.keysCheck({ row: a.row, password: a.password, keyPassword: a.keyPassword, passphrase: a.passphrase, alias: a.alias }) : invalid())));
+  handle('vault:keys:save', wrap(async (a) => (vault.isId(a.vaultId) && (a.skip === undefined || (Array.isArray(a.skip) && a.skip.length <= 200 && a.skip.every(vault.isId)))
+    ? s.keysSave(a.vaultId, { skip: a.skip || [] }) : invalid())));
+  handle('vault:keys:clear', wrap(async () => s.keysClear(), passive));
+  handle('vault:keys:export', wrap(async (a) => (vault.isId(a.id) && KEY_EXPORTS.includes(a.what) && optEmergency(a.emergencyId)
+    ? s.keyExport(a.id, a.what, { emergencyId: a.emergencyId || null }) : invalid())));
   handle('vault:touch', wrap(async () => {}));
   handle('vault:notices:clear', wrap(async () => { s.clearNotices(); }));
 
