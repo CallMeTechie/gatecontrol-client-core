@@ -123,7 +123,7 @@ describe('createBridgeApi', () => {
       'vault:backup:save', 'vault:backup:takeover', 'vault:backup:trash', 'vault:changePassword', 'vault:check', 'vault:completeRecovery', 'vault:convert-note', 'vault:copy', 'vault:createVault',
       'vault:deleteAccount', 'vault:deleteVault', 'vault:detect', 'vault:emergency', 'vault:emergencyAdd', 'vault:emergencyOpen',
       'vault:emergencyRemove', 'vault:emergencyStep', 'vault:entries', 'vault:entry', 'vault:generate', 'vault:hello:check',
-      'vault:hello:set', 'vault:history', 'vault:import:parse', 'vault:import:preview', 'vault:import:save', 'vault:lock', 'vault:match', 'vault:note-secrets', 'vault:notices:clear', 'vault:people', 'vault:purge',
+      'vault:hello:set', 'vault:history', 'vault:import:parse', 'vault:import:preview', 'vault:import:save', 'vault:keys:check', 'vault:keys:clear', 'vault:keys:export', 'vault:keys:files', 'vault:keys:pick', 'vault:keys:rows', 'vault:keys:save', 'vault:lock', 'vault:match', 'vault:note-secrets', 'vault:notices:clear', 'vault:people', 'vault:purge',
       'vault:recover', 'vault:removeMember', 'vault:renameVault', 'vault:restore', 'vault:retag', 'vault:save', 'vault:setRole',
       'vault:settings:get', 'vault:settings:set', 'vault:setup', 'vault:setup:cancel', 'vault:setup:confirm', 'vault:status',
       'vault:strength', 'vault:sync', 'vault:tags', 'vault:totp', 'vault:totp-qr', 'vault:touch', 'vault:trash', 'vault:unlock', 'vault:unlockHello',
@@ -165,6 +165,18 @@ describe('createBridgeApi', () => {
     assert.deepEqual(ipc.calls.invoke.at(-1), ['vault:backup:files', { paths: ['C:\\Users\\test\\beispiel-cloud-backup-codes.txt'] }]);
     createBridgeApi(ipc, i18n).vault.backupDropped([{ name: 'x', path: 'C:\\Windows\\win.ini' }]);
     assert.deepEqual(ipc.calls.invoke.at(-1), ['vault:backup:files', { paths: [] }]);
+  });
+
+  it('vault.keysDropped: the paths of dropped signing key files come from webUtils only', async () => {
+    const ipc = fakeIpcRenderer();
+    const real = { name: 'upload-keystore.jks' };
+    const webUtils = { getPathForFile: (f) => { if (f !== real) throw new TypeError('not a File'); return 'C:\\Users\\test\\upload-keystore.jks'; } };
+    createBridgeApi(ipc, i18n, { webUtils }).vault.keysDropped([real, { name: 'x', path: 'C:\\Windows\\win.ini' }]);
+    assert.deepEqual(ipc.calls.invoke.at(-1), ['vault:keys:files', { paths: ['C:\\Users\\test\\upload-keystore.jks'] }]);
+    createBridgeApi(ipc, i18n).vault.keysDropped([{ name: 'x', path: 'C:\\Windows\\win.ini' }]);
+    assert.deepEqual(ipc.calls.invoke.at(-1), ['vault:keys:files', { paths: [] }]);
+    createBridgeApi(ipc, i18n).vault.keysCheck({ row: 'r', password: 'p', extra: 'x' });
+    assert.deepEqual(ipc.calls.invoke.at(-1), ['vault:keys:check', { row: 'r', password: 'p', keyPassword: undefined, passphrase: undefined, alias: undefined }]);
   });
 
   it('subscriptions pass the payload and unsubscribe the same handler', () => {

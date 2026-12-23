@@ -2641,6 +2641,7 @@
     "conflictSuffix": "(Konflikt)",
     "backupFileFilter": "Backup-Codes (Text, PDF)",
     "backupFileAll": "Alle Dateien",
+    "keysFileFilter": "Schlüssel (*.jks;*.keystore;*.p12;*.pfx;*.key;*.pub;*.pem;*.ppk)",
     "qrFileTitle": "QR-Code mit 2FA-Schlüssel wählen",
     "qrFileFilter": "Bilder"
   },
