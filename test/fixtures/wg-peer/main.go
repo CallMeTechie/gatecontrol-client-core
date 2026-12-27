@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"strings"
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
@@ -25,6 +24,16 @@ import (
 
 type setup struct {
 	PrivateKey, ClientPublicKey, PresharedKey, Address, ClientAddress string
+}
+
+// A free UDP port: the device does not report the one it gets for listen_port=0 on every system.
+func freePort() (int, error) {
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	if err != nil {
+		return 0, err
+	}
+	defer c.Close()
+	return c.LocalAddr().(*net.UDPAddr).Port, nil
 }
 
 func main() {
@@ -37,9 +46,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	port, err := freePort()
+	if err != nil {
+		log.Fatal(err)
+	}
 	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "peer: "))
-	if err := dev.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=0\npublic_key=%s\npreshared_key=%s\nallowed_ip=%s/32\n",
-		s.PrivateKey, s.ClientPublicKey, s.PresharedKey, s.ClientAddress)); err != nil {
+	if err := dev.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=%d\npublic_key=%s\npreshared_key=%s\nallowed_ip=%s/32\n",
+		s.PrivateKey, port, s.ClientPublicKey, s.PresharedKey, s.ClientAddress)); err != nil {
 		log.Fatal(err)
 	}
 	if err := dev.Up(); err != nil {
@@ -50,7 +63,7 @@ func main() {
 		log.Fatal(err)
 	}
 	go func() {
-		log.Fatal(http.Serve(web, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = http.Serve(web, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -58,17 +71,9 @@ func main() {
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
 			_, _ = w.Write(body)
-		})))
+		}))
 	}()
-	state, err := dev.IpcGet()
-	if err != nil {
-		log.Fatal(err)
-	}
-	for _, line := range strings.Split(state, "\n") {
-		if port, ok := strings.CutPrefix(line, "listen_port="); ok {
-			fmt.Printf("{\"port\":%s}\n", port)
-		}
-	}
+	fmt.Printf("{\"port\":%d}\n", port)
 	_, _ = io.Copy(io.Discard, os.Stdin)
 	dev.Close()
 }
