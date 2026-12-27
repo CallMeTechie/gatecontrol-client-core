@@ -56,3 +56,17 @@ jobs:
       - run: node --test --test-concurrency=1 test/media.win.test.js test/media-lan.test.js test/media-share.test.js test/media-folders.test.js
         env:
           GC_MEDIA_SPIKE: '1'
+      # The bundled wireguard.dll: a real tunnel, and the change of the driver from WireGuardNT 1.0 (the DLL of the
+      # versions before; from the official download, checked by its hash).
+      - name: WireGuardNT 1.0 for the update test
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/wg10/bin"
+          curl -sSf --retry 3 -o "$RUNNER_TEMP/wg10.zip" https://download.wireguard.com/wireguard-nt/wireguard-nt-1.0.zip
+          unzip -p "$RUNNER_TEMP/wg10.zip" wireguard-nt/bin/amd64/wireguard.dll > "$RUNNER_TEMP/wg10/bin/wireguard.dll"
+          echo "40add3d0b47bee347fcad0f59a0a68ca3d98fb4f7aa90cc4e8ff76086219eca7 *$RUNNER_TEMP/wg10/bin/wireguard.dll" | sha256sum -c -
+      - run: node --test --test-concurrency=1 test/wireguard-tunnel.win.test.js
+        timeout-minutes: 10
+        env:
+          GC_WG_TUNNEL: '1'
+          GC_WG_OLD_RESOURCES: ${{ runner.temp }}\wg10
