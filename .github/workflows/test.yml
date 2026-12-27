@@ -56,3 +56,21 @@ jobs:
       - run: node --test --test-concurrency=1 test/media.win.test.js test/media-lan.test.js test/media-share.test.js test/media-folders.test.js
         env:
           GC_MEDIA_SPIKE: '1'
+      # The bundled wireguard.dll: a real tunnel, and the change of the driver from WireGuardNT 1.0 (the DLL of the
+      # versions before; from the official download, checked by its hash).
+      - name: WireGuardNT 1.0 for the update test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:RUNNER_TEMP\wg10"
+          New-Item -ItemType Directory -Force "$dir\bin" | Out-Null
+          Invoke-WebRequest https://download.wireguard.com/wireguard-nt/wireguard-nt-1.0.zip -OutFile "$dir.zip" -MaximumRetryCount 3 -RetryIntervalSec 5
+          Expand-Archive "$dir.zip" "$dir\zip"
+          Copy-Item "$dir\zip\wireguard-nt\bin\amd64\wireguard.dll" "$dir\bin\wireguard.dll"
+          $hash = (Get-FileHash "$dir\bin\wireguard.dll" -Algorithm SHA256).Hash
+          if ($hash -ne '40add3d0b47bee347fcad0f59a0a68ca3d98fb4f7aa90cc4e8ff76086219eca7') { throw "wireguard.dll 1.0: unexpected SHA-256 $hash" }
+      - run: node --test --test-concurrency=1 test/wireguard-tunnel.win.test.js
+        timeout-minutes: 10
+        env:
+          GC_WG_TUNNEL: '1'
+          GC_WG_OLD_RESOURCES: ${{ runner.temp }}\wg10
