@@ -100,8 +100,10 @@ describe('Medien on Windows: the spike — LAN binding while the tunnel carries 
 
   it('the bundled wireguard.dll is signed by WireGuard LLC and its own driver runs', async () => {
     const dll = path.join(__dirname, '..', 'resources', 'bin', 'wireguard.dll');
+    // the job's shell is PowerShell 7: with its PSModulePath, Windows PowerShell does not load Get-AuthenticodeSignature
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath'));
     const { stdout } = await run('powershell', ['-NoProfile', '-Command',
-      `$s = Get-AuthenticodeSignature '${dll}'; $v = (Get-Item '${dll}').VersionInfo; "$($s.Status)|$($v.FileMajorPart).$($v.FileMinorPart)|$($s.SignerCertificate.Subject)"`]);
+      `$s = Get-AuthenticodeSignature '${dll}'; $v = (Get-Item '${dll}').VersionInfo; "$($s.Status)|$($v.FileMajorPart).$($v.FileMinorPart)|$($s.SignerCertificate.Subject)"`], { env });
     const [status, version, signer] = stdout.trim().split('|');
     // DWORD: major in the high word, minor in the low word; 0 = no driver loaded
     const v = wg.lib.func('uint32_t __stdcall WireGuardGetRunningDriverVersion()')();
