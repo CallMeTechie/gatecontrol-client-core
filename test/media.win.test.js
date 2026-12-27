@@ -98,6 +98,20 @@ describe('Medien on Windows: the spike — LAN binding while the tunnel carries 
     if (adapter && wg) { try { wg._setAdapterState(adapter, 0); } catch { /* down */ } try { wg._closeAdapter(adapter); } catch { /* gone */ } }
   });
 
+  it('the bundled wireguard.dll is signed by WireGuard LLC and its own driver runs', async () => {
+    const dll = path.join(__dirname, '..', 'resources', 'bin', 'wireguard.dll');
+    const { stdout } = await run('powershell', ['-NoProfile', '-Command',
+      `$s = Get-AuthenticodeSignature '${dll}'; $v = (Get-Item '${dll}').VersionInfo; "$($s.Status)|$($v.FileMajorPart).$($v.FileMinorPart)|$($s.SignerCertificate.Subject)"`]);
+    const [status, version, signer] = stdout.trim().split('|');
+    // DWORD: major in the high word, minor in the low word; 0 = no driver loaded
+    const v = wg.lib.func('uint32_t __stdcall WireGuardGetRunningDriverVersion()')();
+    const running = `${v >>> 16}.${v & 0xffff}`;
+    console.log(`wireguard.dll ${version}, signature ${status} (${signer}); running driver ${running}`);
+    assert.equal(status, 'Valid');
+    assert.match(signer, /O=WireGuard LLC/);
+    assert.equal(running, version, 'the driver of the bundled DLL is loaded');
+  });
+
   it('unbound the way is the tunnel; bound to the LAN address the LAN adapter (diagnosis)', () => {
     // diagnose() takes home addresses only: for the public target GetBestRoute2 is asked directly
     const api = MediaLanRoute.loadIphlp();
