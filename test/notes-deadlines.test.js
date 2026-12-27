@@ -96,7 +96,7 @@ function center() {
 
 const note = (seq, p) => ({
   seq, id: seq + 1000, event_id: 'reminder', topic: p.topic, priority: 'normal', title: p.title, body: p.body, created_at: '2026-11-27T07:00:00Z',
-  expires_at: '2026-12-27T07:00:00Z', collapse_key: p.collapseKey, silent: false, data: p.data, received_at: '2026-11-27T07:00:01Z', via: 'direct',
+  expires_at: '2099-12-27T07:00:00Z', collapse_key: p.collapseKey, silent: false, data: p.data, received_at: '2026-11-27T07:00:01Z', via: 'direct',
 });
 
 describe('utils: plugin 1.7.0 / Drive 1.30.0', () => {
