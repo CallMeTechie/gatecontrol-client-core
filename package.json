@@ -17,7 +17,7 @@
     "jsqr": "1.4.0",
     "koffi": "^3.5.1",
     "libsodium-wrappers-sumo": "0.9.0",
-    "node-forge": "1.5.0",
+    "node-forge": "1.7.0",
     "unpdf": "2.2.3"
   },
   "devDependencies": {

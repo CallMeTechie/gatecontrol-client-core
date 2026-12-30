@@ -127,6 +127,41 @@ describe('vault-keys: keystores', () => {
     assert.deepEqual(d.custom.map((c) => c.name), ['Key-Passwort', 'Fingerprint']);
   });
 
+  it('a PKCS#12 whose certificate has another ASN.1 type than an OCTET STRING is refused', () => {
+    // the file as it should be, then only the type of this value changed
+    const forge = require('node-forge');
+    const pair = forge.pki.rsa.generateKeyPair(1024);
+    const cert = forge.pki.createCertificate();
+    cert.publicKey = pair.publicKey;
+    cert.setSubject([{ name: 'commonName', value: 'Beispiel' }]);
+    cert.setIssuer([{ name: 'commonName', value: 'Beispiel' }]);
+    cert.sign(pair.privateKey, forge.md.sha256.create());
+    const der = Buffer.from(forge.asn1.toDer(forge.pki.certificateToAsn1(cert)).getBytes(), 'binary');
+    const { asn1 } = forge;
+    const build = (type) => {
+      const bin = (b) => asn1.toDer(b).getBytes();
+      const p12 = forge.pkcs12.toPkcs12Asn1(null, [cert], null, { useMac: false });
+      // PFX → authSafe → content (an OCTET STRING of SafeContents) → … → the value of the certificate bag
+      const inside = (node) => {
+        if (node.type === asn1.Type.OCTETSTRING && typeof node.value === 'string') {
+          if (Buffer.from(node.value, 'binary').equals(der)) { node.type = type; return true; }
+          let sub;
+          try { sub = asn1.fromDer(node.value); } catch { return false; }
+          if (!inside(sub)) return false;
+          node.value = bin(sub);
+          return true;
+        }
+        return Array.isArray(node.value) && node.value.some((n) => inside(n));
+      };
+      assert.equal(inside(p12), true);
+      return keys.p12Asn1(Buffer.from(bin(p12), 'binary'));
+    };
+    const good = keys.p12Open(build(asn1.Type.OCTETSTRING), '');
+    assert.equal(good.ok, true);
+    assert.deepEqual(good.aliases[0].certDer, der);
+    assert.deepEqual(keys.p12Open(build(asn1.Type.BMPSTRING), ''), { ok: false, code: 'damaged' });
+  });
+
   it('a PKCS#12 without alias: keyId is the CN', async () => {
     const d = keys.buildEntry(await one(file('modern.pfx'), { password: 'test123' }));
     assert.equal(d.fields.keyId, 'Beispiel TLS');
