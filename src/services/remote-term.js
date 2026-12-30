@@ -51,6 +51,12 @@ const SESSION_ID_RE = /^\$\d{1,6}$/;
 const WINDOW_ID_RE = /^@\d{1,6}$/;
 const MAX_KILL_DETACHED = 50;
 
+/**
+ * `exit` reasons after which GateControl has dropped the ticket: an administrator ended the session, the access was withdrawn,
+ * the device blocked or removed, the person signed out. Connecting again would only be refused.
+ */
+const ENDED_FOR_GOOD = new Set(['ended_by_plugin', 'access_revoked', 'device_blocked', 'signed_out']);
+
 /** Final: no automatic reconnect (contract §3 plus shell_refused, design question 9). */
 const FINAL = new Set(['host_key_rejected', 'host_key_unpinned', 'auth_failed', 'key_unreadable', 'credential_required',
   'credential_unreadable', 'credential_missing', 'recording_unavailable', 'recording_required', 'plugin_unavailable', 'shell_refused',
@@ -528,11 +534,11 @@ class RemoteTerm extends EventEmitter {
     return this.status(id);
   }
 
-  /** „Jetzt versuchen“ / „Neu verbinden“: the same ref now (not after an administrator ended it or a lock). */
+  /** „Jetzt versuchen“ / „Neu verbinden“: the same ref now (not after an administrator ended it, the access is gone or a lock). */
   reconnect(id) {
     const s = this._need(id);
     const again = s.state === 'reconnecting' || s.state === 'offline'
-      || (s.state === 'exited' && s.reason !== 'ended_by_plugin')
+      || (s.state === 'exited' && !ENDED_FOR_GOOD.has(s.reason))
       || (s.state === 'failed' && (s.code === 'host_key_rejected' || s.verdict === 'limit'));
     if (!again) return this.status(id);
     this._clearTimers(s);
