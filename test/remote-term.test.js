@@ -217,6 +217,23 @@ describe('RemoteTerm against the test server', () => {
     await assert.rejects(term.open({ deviceId: 2, recording: 'always' }), (e) => e.code === 'recording_required');
   });
 
+  it('ended for good (access withdrawn, device blocked, signed out): no reconnect; the shell closed: one', async () => {
+    const { srv, term } = await setup();
+    for (const [reason, again] of [['ended_by_plugin', false], ['access_revoked', false], ['device_blocked', false], ['signed_out', false], ['closed', true]]) {
+      const st = await term.open({ deviceId: 2 });
+      await until('ready', () => term.status(st.id).state === 'ready');
+      srv.sockets.at(-1).send({ t: 'exit', code: null, reason });
+      await until('exited', () => term.status(st.id).state === 'exited');
+      assert.equal(term.status(st.id).reason, reason);
+      const before = srv.tokens;
+      term.reconnect(st.id);
+      if (again) await until('ready again', () => term.status(st.id).state === 'ready');
+      assert.equal(term.status(st.id).state, again ? 'ready' : 'exited', reason);
+      assert.equal(srv.tokens - before, again ? 1 : 0, reason);
+      term.close(st.id);
+    }
+  });
+
   it('five failed attempts → offline; reconnect starts again', async () => {
     const { srv, term } = await setup();
     const st = await term.open({ deviceId: 2 });
