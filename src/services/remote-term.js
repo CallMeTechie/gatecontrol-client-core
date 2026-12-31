@@ -17,6 +17,7 @@
  *   tmuxKill(deviceId, { session, window? })  → { killed: 'session' | 'window', …the new list }  (Fernzugriff 1.8)
  *   tmuxKillDetached(deviceId, [sessionIds])  → { killed: [ids], skipped: [{ id, reason }], …the new list }
  *   open({ deviceId, deviceName, tmux, recording, record, cols, rows }) → status of the new session (its local id)
+ *   filesTicket(id)                   → the ticket for the files beside it (services/remote-files.js), main process only
  *   input(id, data) · resize(id, cols, rows) · trust(id, yes) · reconnect(id) · close(id) · closeAll() · list()
  * Events: 'status' (status of one session, also { closed: true } when it is gone), 'data' { id, data: Uint8Array }.
  *
@@ -29,6 +30,7 @@
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const MessengerApi = require('./messenger-api');
+const { filesOf } = require('./remote-files');
 
 const { MessengerError: RemoteTermError } = MessengerApi;
 
@@ -96,6 +98,8 @@ function deviceOf(d) {
     tmux: engine === 'term' && typeof d.tmux === 'string' && TMUX_RE.test(d.tmux) ? d.tmux : null,
     recording: ['off', 'optional', 'always'].includes(d.recording) ? d.recording : 'off',
     maintenance: d.maintenance === true, wake: d.wake === true, credentialUnreadable: d.credentialUnreadable === true,
+    // files over the app: only when GateControl, the plugin, the switch and the right say so (contract „Dateien“ §2)
+    files: engine === 'term' ? filesOf(d.files) : null,
     tags: Array.isArray(d.tags) ? d.tags.map((t) => clean(t, 40)).filter(Boolean).slice(0, 20) : [],
   };
 }
@@ -179,8 +183,8 @@ function suggestName(taken, base = 'tmux') {
 }
 
 /** The body of POST devices/<id>/connect; record only when the policy is not off, always true for always. */
-function connectBody({ tmux, recording, record }) {
-  const b = { via: 'app', protocol: 'ssh' };
+function connectBody({ tmux, recording, record, files }) {
+  const b = { via: 'app', protocol: 'ssh', ...(files === true ? { files: true } : {}) };
   if (tmux && typeof tmux === 'object') {
     const attach = tmux.attach != null;
     const name = String(attach ? tmux.attach : tmux.create);
@@ -246,6 +250,8 @@ class RemoteTerm extends EventEmitter {
     this.sessions = new Map();
     /** deviceId → the tmux sessions of the last list (id → { id, name, created, attached, windows }). */
     this._tmuxSeen = new Map();
+    /** Devices of the last list that offer files: only for them a terminal asks for files beside it. */
+    this._withFiles = new Set();
   }
 
   _api(method, p, body, params) {
@@ -260,6 +266,7 @@ class RemoteTerm extends EventEmitter {
     const r = await this._api('GET', 'devices');
     const seen = new Set();
     const devices = (Array.isArray(r.devices) ? r.devices : []).map(deviceOf).filter((d) => d && !seen.has(d.id) && seen.add(d.id)).slice(0, 500);
+    this._withFiles = new Set(devices.filter((d) => d.files).map((d) => d.id));
     const sshRight = r.rights && typeof r.rights.ssh === 'boolean' ? r.rights.ssh : devices.length > 0;
     return { devices, sshRight };
   }
@@ -324,8 +331,14 @@ class RemoteTerm extends EventEmitter {
     if (!s) return null;
     return { id, deviceId: s.deviceId, deviceName: s.deviceName, tmux: s.tmux, state: s.state, attempt: s.attempt, at: s.at || null,
       hostKey: s.hostKey ? { alg: s.hostKey.alg, sha256: s.hostKey.sha256, groups: groups(s.hostKey.sha256), until: s.hostKeyUntil } : null,
-      recording: s.recording, tmuxMissing: s.tmuxMissing, view: s.view, cols: s.cols, rows: s.rows,
+      recording: s.recording, tmuxMissing: s.tmuxMissing, view: s.view, files: s.files ? { ...s.files } : null, cols: s.cols, rows: s.rows,
       code: s.code || null, verdict: s.verdict || null, reason: s.reason || null, exitCode: s.exitCode == null ? null : s.exitCode };
+  }
+
+  /** What RemoteFiles.attach() needs for the files beside this terminal, or null. Main process only: it holds the ref. */
+  filesTicket(id) {
+    const s = this.sessions.get(id);
+    return s && s.files ? { ref: s.ref, deviceId: s.deviceId, deviceName: s.deviceName, files: { ...s.files } } : null;
   }
 
   list() { return [...this.sessions.keys()].map((id) => this.status(id)); }
@@ -337,7 +350,7 @@ class RemoteTerm extends EventEmitter {
     if (!posId(deviceId)) throw new RemoteTermError('invalid device', { code: 'invalid' });
     if (typeof this.WebSocketImpl !== 'function') throw new RemoteTermError('no WebSocket', { code: 'unsupported' });
     if (this.sessions.size >= MAX_SESSIONS) throw new RemoteTermError('too many', { code: 'limit' });
-    const r = await this._api('POST', `devices/${deviceId}/connect`, connectBody({ tmux, recording, record }));
+    const r = await this._api('POST', `devices/${deviceId}/connect`, connectBody({ tmux, recording, record, files: this._withFiles.has(deviceId) }));
     const t = r && r.session;
     if (!t || t.engine !== 'term' || !REF_RE.test(String(t.ref))) throw new RemoteTermError('not a terminal ticket', { code: 'invalid_answer' });
     const tm = t.tmux && typeof t.tmux === 'object' ? (t.tmux.attach || t.tmux.create) : null;
@@ -346,7 +359,7 @@ class RemoteTerm extends EventEmitter {
       id, ref: t.ref, deviceId, deviceName: clean(t.device && t.device.name) || clean(deviceName) || '',
       tmux: typeof tm === 'string' && TMUX_RE.test(tm) ? tm : null, state: 'connecting', attempt: 0, at: null,
       cols: clamp(cols, 10, 500, 80), rows: clamp(rows, 5, 200, 24), recording: t.recording === true, tmuxMissing: false, view: false,
-      ws: null, open: false, stopped: false, timers: new Set(), ping: null, lastPong: 0, hostKey: null, hostKeyUntil: null,
+      files: filesOf(t.files), ws: null, open: false, stopped: false, timers: new Set(), ping: null, lastPong: 0, hostKey: null, hostKeyUntil: null,
     };
     this.sessions.set(id, s);
     this._emit(s);

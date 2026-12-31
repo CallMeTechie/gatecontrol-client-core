@@ -39,6 +39,13 @@ describe('revealItem / explorerShell', () => {
     assert.deepEqual(shown, []);
   });
 
+  it('Windows: a comma in the path would end it for explorer.exe: one argument in quotes', () => {
+    const spawn = fakeSpawn();
+    revealItem({}, 'C:\\Users\\Max Muster\\Downloads\\a,b.txt', { platform: 'win32', spawn });
+    assert.deepEqual(spawn.calls[0].args, ['/select,"C:\\Users\\Max Muster\\Downloads\\a,b.txt"']);
+    assert.equal(spawn.calls[0].opts.windowsVerbatimArguments, true);
+  });
+
   it('explorer.exe cannot be started: showItemInFolder; other systems and relative paths: showItemInFolder', async () => {
     const shown = [];
     const shell = { showItemInFolder: (p) => shown.push(p) };

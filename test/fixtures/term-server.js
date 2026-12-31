@@ -10,13 +10,16 @@
 //   srv.onHello = (sock, hello) => …  (default: ready with tmux and recording false), srv.received (frames),
 //   srv.fail(path, status, code, times), srv.close(),
 //   srv.tmuxKill (false: an older GateControl, kill: false), srv.tmuxSessions (the device's sessions, changed by the
-//   kills), srv.kills ({ path, body } of each kill request)
+//   kills), srv.kills ({ path, body } of each kill request),
+//   srv.withFiles({ mode, sudo }) → the files of device 2 (files-server.js; without it: an older GateControl, no files)
 
 const http = require('node:http');
 const crypto = require('node:crypto');
+const { filesDevice, BASE: FILES } = require('./files-server');
 
 const PLUGIN = '/api/v1/client/plugins/gatecontrol-remote/api/';
 const REF = 'R'.repeat(43);
+const FILES_REF = 'F'.repeat(43);
 
 /** The sessions of device 2 (Fernzugriff 1.8: with ids and windows; created as tmux sends it, a number or text). */
 function tmuxSessions() {
@@ -45,6 +48,7 @@ async function termServer() {
   const state = {
     connects: [], tokens: 0, sockets: [], received: [], failures: new Map(), protocols: [], urls: [],
     tmuxKill: false, tmuxSessions: tmuxSessions(), kills: [],
+    files: null, fileTickets: [], confirm: false,
     onHello: (sock) => sock.send({ t: 'ready', hostKey: { alg: 'ssh-ed25519', sha256: 'x'.repeat(43) }, hostKeyNew: false, tmux: { available: true, session: 'tmux' }, recording: false, mode: 'control' }),
   };
   const json = (res, status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
@@ -57,6 +61,7 @@ async function termServer() {
   };
 
   const server = http.createServer((req, res) => {
+    if (state.files && req.url.startsWith(FILES + '/')) { state.files.handle(req, res, (ref) => ref === REF || /^F{40}\d{3}$/.test(String(ref))); return; }
     let raw = '';
     req.on('data', (c) => { raw += c; });
     req.on('end', () => {
@@ -66,7 +71,7 @@ async function termServer() {
       if (p === PLUGIN + 'devices' && req.method === 'GET') {
         return json(res, 200, { devices: [
           { id: 1, name: 'Büro-PC', protocol: 'rdp', online: true },
-          { id: 2, name: 'pi-werkstatt', protocol: 'ssh', online: true, engine: 'term', tmux: 'tmux', recording: 'optional', tags: ['Werkstatt'] },
+          { id: 2, name: 'pi-werkstatt', protocol: 'ssh', online: true, engine: 'term', tmux: 'tmux', recording: 'optional', tags: ['Werkstatt'], ...(state.files ? { files: { mode: state.files.mode, sudo: state.files.sudo } } : {}) },
           { id: 3, name: 'nas-keller', protocol: 'ssh', online: true, engine: 'guac' },
         ], rights: { ssh: true } });
       }
@@ -115,7 +120,14 @@ async function termServer() {
       if (p === PLUGIN + 'devices/2/connect' && req.method === 'POST') {
         state.connects.push(body);
         const tm = body.tmux || { create: 'tmux' };
-        return json(res, 200, { session: { ref: REF, expiresAt: new Date(Date.now() + 120000).toISOString(), engine: 'term', recording: body.record === true, tmux: tm, device: { id: 2, name: 'pi-werkstatt' } } });
+        return json(res, 200, { session: { ref: REF, expiresAt: new Date(Date.now() + 120000).toISOString(), engine: 'term', recording: body.record === true, tmux: tm, device: { id: 2, name: 'pi-werkstatt' },
+          ...(state.files && body.files === true ? { files: { mode: state.files.mode, sudo: state.files.sudo } } : {}) } });
+      }
+      if (p === PLUGIN + 'devices/2/files' && req.method === 'POST' && state.files) {
+        state.fileTickets.push(body);
+        if (state.confirm && body.confirm !== true) return json(res, 409, { ok: false, code: 'confirm_required', error: 'Bitte bestätigen.' });
+        return json(res, 200, { ok: true, session: { ref: FILES_REF.slice(0, 40) + String(state.fileTickets.length).padStart(3, '0'), expiresAt: new Date(Date.now() + 120000).toISOString(), protocol: 'ssh', mode: state.files.mode,
+          engine: 'files', recording: false, tmux: { create: 'gatecontrol' }, files: { mode: state.files.mode, sudo: state.files.sudo }, device: { id: 2, name: 'pi-werkstatt' } } });
       }
       if (p === '/api/v1/client/remote/term-token' && req.method === 'POST') {
         if (body.ref !== REF) return json(res, 404, { ok: false, error: 'not_found' });
@@ -177,10 +189,13 @@ async function termServer() {
   return Object.assign(state, {
     url: `http://127.0.0.1:${server.address().port}`,
     REF,
+    withFiles(o) { state.files = filesDevice(o); this.files = state.files; return state.files; },
     fail(p, status, code, times = 1) { state.failures.set(p, { status, code, times }); },
     close() {
       for (const s of state.sockets) s.drop();
-      return new Promise((r) => server.close(() => r()));
+      const gone = new Promise((r) => server.close(() => r()));
+      server.closeAllConnections();
+      return gone;
     },
   });
 }

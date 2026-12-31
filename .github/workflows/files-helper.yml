@@ -1,0 +1,112 @@
+name: Files helper (gc-files-helper)
+
+# gc-files-helper.exe (files-helper/, Rust): liest gewählte Dateien und speichert in „Downloads“ mit den Rechten der
+# angemeldeten Person statt mit denen der App (Administrator).
+#   - Linux: Format, Clippy, Tests von `run`.
+#   - Windows: dasselbe, dazu der Start als eine normale Person: ein zweites Konto ohne Administratorrechte, dessen
+#     Prozess für den Explorer steht (der Runner selbst hat keine Benutzerkontensteuerung).
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: files-helper-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  linux:
+    name: files-helper (Linux, Tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: files-helper
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  windows:
+    name: files-helper (Windows, Start als normale Person)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Clippy
+        shell: bash
+        working-directory: files-helper
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Tests (run)
+        shell: bash
+        working-directory: files-helper
+        run: cargo test --locked --bins --test run
+      - name: Build with the hooks of the tests
+        shell: bash
+        run: bash scripts/build-files-helper.sh "$RUNNER_TEMP/helper" --features test-hooks
+      - name: A person without administrator rights
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $safe = 'C:\Program Files\gc-files-test'
+          New-Item -ItemType Directory -Force $safe | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\helper\gc-files-helper.exe" "$safe\gc-files-helper.exe"
+          $name = 'gcperson'
+          $pw = [guid]::NewGuid().ToString('N') + 'aA1!'
+          $secure = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name $name -Password $secure | Out-Null
+          Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $name
+          $cred = [pscredential]::new($name, $secure)
+          $p = Start-Process -FilePath "$env:SystemRoot\System32\ping.exe" -ArgumentList '-n 1200 127.0.0.1' -Credential $cred -WorkingDirectory "$env:SystemRoot\System32" -LoadUserProfile -WindowStyle Hidden -PassThru
+          Start-Sleep 3
+          if ($p.HasExited) { throw 'the process of the person ended' }
+          $sid = (Get-LocalUser $name).SID.Value
+          $home2 = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+          "GC_TEST_PERSON_PID=$($p.Id)" >> $env:GITHUB_ENV
+          # and somebody else with them. A task with the highest rights: started with a password only, the process would get
+          # the normal half of a split token
+          New-LocalUser -Name 'gcadmin' -Password $secure | Out-Null
+          Add-LocalGroupMember -SID 'S-1-5-32-544' -Member 'gcadmin'
+          $act = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\ping.exe" -Argument '-n 1201 127.0.0.1'
+          Register-ScheduledTask -TaskName gcadmin -Action $act -User 'gcadmin' -Password $pw -RunLevel Highest | Out-Null
+          Start-ScheduledTask -TaskName gcadmin
+          for ($i = 0; $i -lt 20 -and -not $a; $i++) { Start-Sleep 1; $a = Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object CommandLine -like '*-n 1201 *' }
+          if (-not $a) { throw 'the process of the administrator did not start' }
+          "GC_TEST_ADMIN_PID=$($a.ProcessId)" >> $env:GITHUB_ENV
+          "GC_TEST_PERSON_HOME=$home2" >> $env:GITHUB_ENV
+          "GC_TEST_SAFE=$safe\gc-files-helper.exe" >> $env:GITHUB_ENV
+      - name: Launcher
+        shell: bash
+        working-directory: files-helper
+        run: |
+          set -o pipefail
+          cargo test --locked --features test-hooks --test launch_windows -- --nocapture --test-threads=1 2>&1 | tee launch.log
+          test "$(grep -c 'FILES-RESULT: ok' launch.log)" -eq 7
+      # die echte Gegenstelle (src/services/user-files.js) mit der echten exe und dem Explorer des Runners
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: With UserFiles
+        shell: bash
+        run: |
+          bash scripts/build-files-helper.sh "$RUNNER_TEMP/real"
+          GC_FILES_HELPER="$(cygpath -w "$RUNNER_TEMP/real/gc-files-helper.exe")" node --test test/user-files.win.test.js
