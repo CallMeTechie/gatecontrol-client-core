@@ -16,6 +16,10 @@ const RdpAllow = require('./services/rdp-allow');
 const RemoteHost = require('./services/remote-host');
 const RemoteHostApi = require('./services/remote-host-api');
 const RemoteTerm = require('./services/remote-term');
+// … and the files of these sessions, with the side of this PC (names, chosen files, „Downloads“)
+const RemoteFiles = require('./services/remote-files');
+const remoteFilesLocal = require('./utils/remote-files');
+const integrity = require('./utils/integrity');
 const RdpSessionFirewall = require('./services/rdp-session-firewall');
 // Fernzugriff stage 7: "Bildschirm teilen" (capture, sender of gc-screen.v1, SendInput)
 const ScreenCapture = require('./services/screen-capture');
@@ -141,6 +145,9 @@ module.exports = {
   RemoteHost,
   RemoteHostApi,
   RemoteTerm,
+  RemoteFiles,
+  remoteFilesLocal,
+  integrity,
   RdpSessionFirewall,
   ScreenCapture,
   ScreenShare,
