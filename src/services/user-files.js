@@ -13,8 +13,9 @@
  *                   an empty folder: { name: null, folders }. link: the person chose a link, where it leads.
  *                   skipped: { links, denied, other, more }: named, not followed, not read
  *   begin()         a new file in „Downloads“ of the person → { claim(bytes), write(chunk), finish(name) → { id, name,
- *                   changed, marked }, drop() }; under a provisional name until finish, never written over. claim: how much
- *                   will come; there must be room for all files that are being saved together
+ *                   changed, marked }, drop() }; under a provisional name until finish, never written over. drop also takes
+ *                   a file that was finished a moment ago, unless it is no longer the very same: then → its name. claim:
+ *                   how much will come; there must be room for all files that are being saved together
  *   show(id)        shows a file saved with begin() in its folder; nothing is opened or started
  *   stop()
  *
@@ -266,6 +267,7 @@ class UserFiles {
     const n = m.n;
     const max = isNumber(m.nameMax) ? Math.min(NAME_MAX, Math.max(20, m.nameMax)) : NAME_MAX;
     let over = false;
+    let last = null; // the name it may have got
     space.free = m.room - (space.sent - before); // what others wrote since the question is not in the answer
     const me = { claimed: 0, written: 0 };
     space.outs.add(me);
@@ -286,6 +288,7 @@ class UserFiles {
         const w = windowsName(raw);
         for (let i = 1; i < 1000; i++) {
           const name = fitName(w.name, max, i === 1 ? '' : ` (${i})`);
+          last = name;
           const r = (await this._ask({ op: 'finish', n, name }, { run })).m;
           if (over) throw fault('invalid'); // dropped in the meantime
           if (r.taken === true) continue;
@@ -295,7 +298,12 @@ class UserFiles {
         }
         throw fault('local_denied');
       },
-      drop: async () => { space.outs.delete(me); if (!over && !run.dead) { over = true; await this._ask({ op: 'drop', n }, { run }).catch(() => {}); } },
+      drop: async () => {
+        space.outs.delete(me);
+        if (over || run.dead) return null;
+        over = true;
+        try { return (await this._ask({ op: 'drop', n }, { run })).m.kept === true ? last : null; } catch { return null; }
+      },
     };
   }
 

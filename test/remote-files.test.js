@@ -283,6 +283,18 @@ describe('RemoteFiles against the test server', () => {
     }
   });
 
+  it('stopped when it was finished already and somebody changed it: it stays, and that is said', async () => {
+    const { f, rf, id } = await setup({}, 'kept');
+    f.put('/home/demo/a', 'abc');
+    const halt = new AbortController();
+    const { begin } = rf.userFiles;
+    rf.userFiles.begin = async () => { const o = await begin.call(rf.userFiles); const { finish } = o; o.finish = (n) => { setImmediate(() => halt.abort()); finish(n).catch(() => {}); return new Promise(() => {}); }; return o; };
+    let kept;
+    const said = new Promise((ok) => { kept = ok; });
+    await assert.rejects(rf.save(id, { dir: enc('/home/demo'), id: enc('a'), name: 'a:b.txt' }, () => {}, halt.signal, kept), code('stopped'));
+    assert.equal(await said, 'a_b.txt');
+  });
+
   it('an upload stopped while the helper is busy: at once', async () => {
     const { rf, id, chosen } = await setup();
     const item = await chosen('x', 'abc');

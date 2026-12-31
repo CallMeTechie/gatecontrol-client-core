@@ -114,6 +114,22 @@ mod imp {
         Ok(())
     }
 
+    /// Löschen, wenn `same` es für die geöffnete Datei sagt → gelöscht? Gelöscht wird genau diese, nicht was gerade so heißt.
+    /// Solange sie offen ist, schreibt niemand hinein; hat sie jemand zum Schreiben offen, geht das Öffnen nicht.
+    pub fn remove_if(p: &Path, same: impl Fn(&File) -> bool) -> io::Result<bool> {
+        let f = std::fs::OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(p)?;
+        if !same(&f) {
+            return Ok(false);
+        }
+        let d = FILE_DISPOSITION_INFO { DeleteFile: true };
+        unsafe { SetFileInformationByHandle(HANDLE(f.as_raw_handle()), FileDispositionInfo, &d as *const _ as _, std::mem::size_of_val(&d) as u32) }?;
+        Ok(true)
+    }
+
     /// Den Ordner mit der ausgewählten Datei zeigen. Nichts wird geöffnet oder gestartet.
     pub fn show(p: &Path) -> bool {
         let w = wide(p);
@@ -173,6 +189,12 @@ mod imp {
     pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
         std::fs::hard_link(from, to)?;
         std::fs::remove_file(from)
+    }
+    pub fn remove_if(p: &Path, same: impl Fn(&File) -> bool) -> io::Result<bool> {
+        if !same(&open(p, true)?) {
+            return Ok(false);
+        }
+        std::fs::remove_file(p).map(|()| true)
     }
     pub fn show(_p: &Path) -> bool {
         true

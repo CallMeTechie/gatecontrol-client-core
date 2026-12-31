@@ -373,9 +373,10 @@ class RemoteFiles {
 
   /**
    * One file (dir, id) or what is ready under a number (download: a ZIP) into „Downloads“, under a provisional name until
-   * all of it is there. A file that breaks off begins anew, twice; for a ZIP the person decides.
+   * all of it is there. A file that breaks off begins anew, twice; for a ZIP the person decides. onKept(name): it was
+   * finished in the moment of the stop and changed since, so it stays; also after the refusal.
    */
-  async save(id, { dir, id: entry, download = null, name, root = false }, onProgress = () => {}, signal = null) {
+  async save(id, { dir, id: entry, download = null, name, root = false }, onProgress = () => {}, signal = null, onKept = () => {}) {
     const a = this._area(id);
     try {
       for (let n = 0; ; n++) {
@@ -391,7 +392,7 @@ class RemoteFiles {
           return r;
         } catch (e) {
           // stopped: not waited for; it is behind what the helper does now, also behind a finish
-          const gone = out && out.drop();
+          const gone = out && out.drop().then((kept) => { if (kept) onKept(kept); });
           if (!a.halt.signal.aborted && !(signal && signal.aborted)) await gone;
           if (download || n >= 2 || !['short', 'offline', 'timeout', 'closed', 'busy'].includes(e.code)) throw e;
           onProgress(0, null);

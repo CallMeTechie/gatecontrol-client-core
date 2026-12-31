@@ -136,6 +136,78 @@ fn a_slow_folder_shows_that_it_goes_on() {
     c.end();
 }
 
+/// Abgebrochen, als die Datei schon fertig war: Gelöscht wird nur, was noch genau sie ist.
+#[cfg(unix)]
+#[test]
+fn a_late_drop_takes_only_the_very_file() {
+    let d = temp("spaet").join("Downloads");
+    let mut c = client(&d);
+    let f = d.join("bericht.txt");
+    for (case, kept, left) in [
+        ("nichts geändert", false, None),
+        ("ersetzt", true, Some("PERSON")),
+        ("gleich groß ersetzt", true, Some("geladeN")),
+        ("bearbeitet", true, Some("geladen+")),
+        ("umbenannt und neu", true, Some("PERSON")),
+        ("gelöscht", false, None),
+    ] {
+        let s = c.save("bericht.txt", b"geladen");
+        match case {
+            "ersetzt" | "gleich groß ersetzt" => {
+                fs::write(d.join("neu"), left.unwrap()).unwrap();
+                fs::rename(d.join("neu"), &f).unwrap();
+            }
+            "bearbeitet" => {
+                use std::io::Write;
+                fs::OpenOptions::new().append(true).open(&f).unwrap().write_all(b"+").unwrap();
+            }
+            "umbenannt und neu" => {
+                fs::rename(&f, d.join("meins.txt")).unwrap();
+                fs::write(&f, "PERSON").unwrap();
+            }
+            "gelöscht" => fs::remove_file(&f).unwrap(),
+            _ => {}
+        }
+        assert_eq!(c.ask(json!({ "op": "drop", "n": s["n"] }))["kept"], kept, "{case}");
+        assert_eq!(fs::read_to_string(&f).ok().as_deref(), left, "{case}");
+        let _ = fs::remove_file(&f);
+    }
+    assert_eq!(fs::read_to_string(d.join("meins.txt")).unwrap(), "geladen");
+    c.end();
+}
+
+/// Der Abbruch wartet schon hinter dem Fertigstellen: Die Datei bekommt ihren Namen nie.
+#[cfg(unix)]
+#[test]
+fn dropped_before_it_is_finished() {
+    let d = temp("wartet").join("Downloads");
+    let slow = temp("ordner");
+    for i in 0..20 {
+        fs::write(slow.join(i.to_string()), "").unwrap();
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_gc-files-helper"));
+    let mut c = Client::start(exe, &["run"], &[("GC_TEST_DOWNLOADS", &d), ("GC_TEST_SLOW", Path::new("20"))]);
+    assert_eq!(c.event()["event"], "ready");
+    let n = c.ask(json!({ "op": "begin" }))["n"].clone();
+    for (r, o) in [json!({ "op": "choose", "paths": [slow] }), json!({ "op": "finish", "n": n, "name": "a.txt" }), json!({ "op": "drop", "n": n })]
+        .into_iter()
+        .enumerate()
+    {
+        let mut o = o;
+        o["r"] = json!(100 + r);
+        c.raw(b'J', o.to_string().as_bytes());
+    }
+    let mut seen = vec![];
+    while seen.last().is_none_or(|x: &serde_json::Value| x["r"] != 102) {
+        seen.push(c.event());
+        assert!(!d.join("a.txt").exists());
+    }
+    assert_eq!(seen[seen.len() - 2]["error"], "invalid");
+    assert_eq!(seen.last().unwrap()["kept"], false);
+    assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+    c.end();
+}
+
 #[cfg(unix)]
 #[test]
 fn save_and_drop() {

@@ -112,7 +112,7 @@ function work(m, data) {
       saved.set(m.n, to);
       return { marked: FAKE !== 'unmarked' };
     }
-    case 'drop': if (o || saved.has(m.n)) fs.rmSync(o || saved.get(m.n), { force: true }); outs.delete(m.n); saved.delete(m.n); return {};
+    case 'drop': if (FAKE === 'kept') return { kept: true }; if (o || saved.has(m.n)) fs.rmSync(o || saved.get(m.n), { force: true }); outs.delete(m.n); saved.delete(m.n); return { kept: false };
     case 'show': fs.writeFileSync(path.join(DOWNLOADS, '..', 'shown.txt'), saved.get(m.n)); return { shown: true };
     default: return no('invalid');
   }

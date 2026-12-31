@@ -46,3 +46,37 @@ it('choose, read, save, show with the real helper', { skip: exe ? false : 'GC_FI
     for (const x of [name, name.replace('.bin', ' (2).bin')]) fs.rmSync(path.join(dl, x), { force: true });
   }
 });
+
+it('a late drop takes only the very file, with the real helper', { skip: exe ? false : 'GC_FILES_HELPER is not set' }, async () => {
+  const u = new UserFiles({ exe });
+  const dl = path.join(os.homedir(), 'Downloads');
+  const own = path.join(dl, `gc-late-${crypto.randomBytes(6).toString('hex')}`);
+  const [f, aside, fresh] = ['.txt', '-meins.txt', '-neu.txt'].map((x) => own + x);
+  const save = async () => { const o = await u.begin(); await o.write(Buffer.from('geladen')); return (await o.finish(path.basename(f))).id; };
+  const drop = async (id) => (await u._ask({ op: 'drop', n: id.n }, { run: id.run })).m.kept;
+  const cases = {
+    'nothing changed': [() => {}, false, null],
+    replaced: [() => { fs.writeFileSync(fresh, 'PERSON'); fs.renameSync(fresh, f); }, true, 'PERSON'],
+    edited: [() => fs.appendFileSync(f, '+'), true, 'geladen+'],
+    'edited, same size': [() => fs.writeFileSync(f, 'GELADEN'), true, 'GELADEN'],
+    'renamed and made anew': [() => { fs.renameSync(f, aside); fs.writeFileSync(f, 'PERSON'); }, true, 'PERSON'],
+  };
+  try {
+    for (const [name, [change, kept, left]] of Object.entries(cases)) {
+      const id = await save();
+      change();
+      assert.equal(await drop(id), kept, name);
+      assert.equal(fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null, left, name);
+      fs.rmSync(f, { force: true });
+    }
+    assert.equal(fs.readFileSync(aside, 'utf8'), 'geladen');
+    // somebody is writing to it: it stays
+    const id = await save();
+    const h = fs.openSync(f, 'r+');
+    try { assert.equal(await drop(id), true, 'open for writing'); } finally { fs.closeSync(h); }
+    assert.equal(fs.readFileSync(f, 'utf8'), 'geladen');
+  } finally {
+    u.stop();
+    for (const x of [f, aside, fresh]) fs.rmSync(x, { force: true });
+  }
+});

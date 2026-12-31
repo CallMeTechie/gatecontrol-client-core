@@ -69,6 +69,14 @@ struct Out {
     tmp: PathBuf,
     file: Option<File>,
     marked: bool,
+    /// Kennung und Größe, wie sie der eigene Handle beim Schließen sah
+    own: Option<(FileId, u64)>,
+}
+
+/// Fertig gespeichert. `was`: genau diese Datei in genau diesem Zustand; None: das ließ sich nicht feststellen.
+struct Saved {
+    path: PathBuf,
+    was: Option<Chosen>,
 }
 
 #[derive(Default)]
@@ -76,7 +84,7 @@ pub struct Files {
     chosen: HashMap<u32, Chosen>,
     open: HashMap<u32, File>,
     outs: HashMap<u32, Out>,
-    saved: HashMap<u32, PathBuf>,
+    saved: HashMap<u32, Saved>,
     next: u32,
     /// Auftrag, der gerade Ordner durchgeht, und das letzte Lebenszeichen dazu
     beat: Option<(u64, Instant)>,
@@ -300,7 +308,7 @@ impl Files {
                     let marked = sys::mark(&tmp);
                     let n = self.number();
                     let max = sys::PATH_MAX.saturating_sub(sys::path_len(&dir) + 1).clamp(20, 255);
-                    self.outs.insert(n, Out { dir, tmp, file: Some(f), marked });
+                    self.outs.insert(n, Out { dir, tmp, file: Some(f), marked, own: None });
                     return Ok((n, room, max));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -323,6 +331,7 @@ impl Files {
         let o = self.outs.get_mut(&n).ok_or("invalid")?;
         if let Some(f) = o.file.take() {
             let _ = f.sync_all();
+            o.own = sys::id(&f).ok().zip(f.metadata().ok().map(|m| m.len()));
         }
         let to = o.dir.join(name);
         // ein Virenscanner kann die neue Datei einen Augenblick festhalten
@@ -333,8 +342,9 @@ impl Files {
             match sys::rename_new(&o.tmp, &to) {
                 Ok(()) => {
                     let marked = o.marked;
+                    let was = o.own.and_then(|own| Self::stamp(&to, own));
                     self.outs.remove(&n);
-                    self.saved.insert(n, to);
+                    self.saved.insert(n, Saved { path: to, was });
                     return Ok(Some(marked));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
@@ -346,25 +356,45 @@ impl Files {
     }
 
     /// Abgebrochen: nichts bleibt.
-    /// Doch nicht: die Datei verschwindet, auch wenn sie eben noch fertig geworden ist.
-    pub fn drop_out(&mut self, n: u32) {
+    /// Der Stand der eben fertigen Datei. Erst nach dem Schließen steht ihre Zeit fest; gemerkt wird nur die, die es wirklich ist.
+    fn stamp(path: &Path, own: (FileId, u64)) -> Option<Chosen> {
+        let f = sys::open(path, true).ok()?;
+        let m = f.metadata().ok()?;
+        let id = sys::id(&f).ok()?;
+        let changed = Some(m.modified().ok()?);
+        (m.is_file() && (id, m.len()) == own).then(|| Chosen { path: path.to_path_buf(), id, size: m.len(), changed })
+    }
+
+    /// Doch nicht. → bleibt sie liegen? Eine unfertige verschwindet. Eine, die eben noch fertig geworden ist, nur, wenn sie
+    /// noch genau die ist: Die Person kann sie längst ersetzt oder bearbeitet haben. Im Zweifel bleibt sie.
+    pub fn drop_out(&mut self, n: u32) -> bool {
         // der offene Handle geht mit dem Eintrag zu
-        let p = self.outs.remove(&n).map(|o| o.tmp).or_else(|| self.saved.remove(&n));
-        if let Some(p) = p {
+        if let Some(tmp) = self.outs.remove(&n).map(|o| o.tmp) {
             for i in 0..6 {
-                match std::fs::remove_file(&p) {
+                match std::fs::remove_file(&tmp) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(50 << i)),
-                    _ => break,
+                    _ => return false,
                 }
             }
+            return false; // beim nächsten Mal räumt sweep() auf
         }
+        let Some(s) = self.saved.remove(&n) else { return false };
+        let Some(was) = s.was else { return true };
+        for i in 0..4 {
+            match sys::remove_if(&s.path, |f| Self::same(&was, f)) {
+                Ok(gone) => return !gone,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+                // ein Virenscanner hält sie vielleicht einen Augenblick
+                Err(_) => std::thread::sleep(Duration::from_millis(50 << i)),
+            }
+        }
+        true
     }
 
     pub fn show(&self, n: u32) -> Res<bool> {
-        self.saved.get(&n).map(|p| sys::show(p)).ok_or("invalid")
+        self.saved.get(&n).map(|s| sys::show(&s.path)).ok_or("invalid")
     }
 
-    /// Der Client ist weg: Angefangenes entfernen.
     pub fn end(&mut self) {
         for n in self.outs.keys().copied().collect::<Vec<_>>() {
             self.drop_out(n);

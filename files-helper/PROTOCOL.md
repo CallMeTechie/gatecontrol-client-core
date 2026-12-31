@@ -37,7 +37,7 @@ beendet die Verbindung. Ein Auftrag trägt eine Nummer `r`, die Antwort dieselbe
 | `begin` | | `{n, room, nameMax}`: neue Datei in „Downloads“, vorläufiger Name, schon als „aus dem Internet“ gekennzeichnet |
 | `write` | `n`, dahinter ein Rahmen `D` ohne `r` | `{}` |
 | `finish` | `n, name` | `{marked}` oder `{taken:true}`. Überschrieben wird nie |
-| `drop` | `n` | `{}`: verworfen, auch wenn sie in diesem Lauf schon fertig gespeichert ist |
+| `drop` | `n` | `{kept}`: verworfen. Wartet hinter `finish` schon ein `drop`, bekommt die Datei ihren Namen gar nicht erst (`finish`: `invalid`). Ist sie schon fertig, verschwindet sie nur, wenn sie noch genau die gespeicherte ist (Kennung, Größe, Änderungszeit); sonst bleibt sie, `kept: true` |
 | `show` | `n` (fertig gespeichert) | `{shown}` |
 
 Fehler: `{r, error}` mit `invalid`, `local_denied`, `local_changed`, `local_space`, `too_many`, `busy`.

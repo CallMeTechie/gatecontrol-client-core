@@ -2,7 +2,9 @@
 
 use crate::files::{Files, Item};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::sync::mpsc;
 
 pub const DATA_MAX: usize = 1024 * 1024;
 const FRAME_MAX: usize = 4 * 1024 * 1024;
@@ -91,10 +93,7 @@ fn one(f: &mut Files, r: u64, v: &Value, body: Option<&[u8]>) -> io::Result<()> 
             Some(marked) => json!({ "marked": marked }),
             None => json!({ "taken": true }),
         }),
-        "drop" => {
-            f.drop_out(num(v, "n")?);
-            Ok(json!({}))
-        }
+        "drop" => Ok(json!({ "kept": f.drop_out(num(v, "n")?) })),
         "show" => f.show(num(v, "n")?).map(|ok| json!({ "shown": ok })),
         _ => Err("invalid"),
     })();
@@ -106,27 +105,51 @@ fn one(f: &mut Files, r: u64, v: &Value, body: Option<&[u8]>) -> io::Result<()> 
     }
 }
 
+type Order = (u64, Value, Option<Vec<u8>>);
+
+/// Ein Auftrag. `write` kommt als JSON, seine Daten im Rahmen direkt danach. None: Ende oder nicht nach der Abmachung.
+fn order(i: &mut impl Read) -> Option<Order> {
+    let (b'J', b) = next(i)? else { return None };
+    let v = serde_json::from_slice::<Value>(&b).ok()?;
+    let r = v["r"].as_u64()?;
+    let body = if v["op"] == "write" {
+        match next(i) {
+            Some((b'D', d)) if d.len() <= DATA_MAX => Some(d),
+            _ => return None,
+        }
+    } else {
+        None
+    };
+    Some((r, v, body))
+}
+
 pub fn run() -> i32 {
     let mut f = Files::default();
-    let mut i = io::stdin().lock();
     if say(&json!({ "event": "ready", "protocol": 1, "pid": std::process::id() })).is_err() {
         return 1;
     }
-    // `write` kommt als JSON, seine Daten im Rahmen direkt danach
-    while let Some((kind, b)) = next(&mut i) {
-        if kind != b'J' {
-            break;
-        }
-        let Ok(v) = serde_json::from_slice::<Value>(&b) else { break };
-        let Some(r) = v["r"].as_u64() else { break };
-        let body = if v["op"] == "write" {
-            match next(&mut i) {
-                Some((b'D', d)) if d.len() <= DATA_MAX => Some(d),
-                _ => break,
+    // gelesen wird nebenher: So ist zu sehen, was hinter einem Auftrag schon wartet
+    let (to, from) = mpsc::sync_channel::<Order>(64);
+    std::thread::spawn(move || {
+        let mut i = io::stdin().lock();
+        while let Some(o) = order(&mut i) {
+            if to.send(o).is_err() {
+                break;
             }
-        } else {
-            None
-        };
+        }
+    });
+    let mut waiting = VecDeque::new();
+    while let Some((r, v, body)) = waiting.pop_front().or_else(|| from.recv().ok()) {
+        if v["op"] == "finish" {
+            waiting.extend(from.try_iter());
+            // schon abgebrochen: Sie bekommt ihren Namen gar nicht erst
+            if waiting.iter().any(|(_, w, _)| w["op"] == "drop" && w["n"] == v["n"]) {
+                if say(&json!({ "r": r, "error": "invalid" })).is_err() {
+                    break;
+                }
+                continue;
+            }
+        }
         if one(&mut f, r, &v, body.as_deref()).is_err() {
             break;
         }
