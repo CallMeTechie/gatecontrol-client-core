@@ -62,6 +62,26 @@ describe('UserFiles', () => {
     await assert.rejects(e.u.choose(files(e.d, 1)), code('local_helper'));
   });
 
+  it('a slow folder: signs of life before the first part, also for what waits behind it; not without end', async () => {
+    const t = setup('alive', { askMs: 400 });
+    const f = path.join(t.d, 'f');
+    fs.writeFileSync(f, 'x');
+    await t.u._start();
+    const choice = t.u.choose([f]);
+    const out = t.u.begin(); // a download at the same time: its answer comes after the folder
+    assert.equal((await choice).items.length, 1);
+    await (await out).drop();
+    // a helper that says so for ever
+    const e = setup('alive', { askMs: 400 });
+    fs.writeFileSync(path.join(e.d, 'f'), 'x');
+    await e.u._start();
+    const { now } = Date;
+    const long = e.u.choose([path.join(e.d, 'f')]);
+    await new Promise((ok) => { setImmediate(ok); });
+    Date.now = () => now() + 31 * 60 * 1000;
+    try { await assert.rejects(long, code('local_helper')); } finally { Date.now = now; }
+  });
+
   it('room for all that is being saved together', async () => {
     const { u } = setup('full'); // 1000 bytes
     const a = await u.begin();

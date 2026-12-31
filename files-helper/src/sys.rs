@@ -80,6 +80,10 @@ mod imp {
         std::fs::OpenOptions::new().read(true).custom_flags(flags).open(p)
     }
 
+    /// Zeiten nur für Tests; unter Windows gibt es sie nicht
+    pub fn test_ms(_name: &str) -> Option<std::time::Duration> {
+        None
+    }
     pub fn room(dir: &Path) -> Option<u64> {
         let w = wide(dir);
         let mut free = 0u64;
@@ -153,6 +157,9 @@ mod imp {
             return Err(io::Error::other("link"));
         }
         File::open(p)
+    }
+    pub fn test_ms(name: &str) -> Option<std::time::Duration> {
+        std::env::var(name).ok()?.parse().ok().map(std::time::Duration::from_millis)
     }
     pub fn room(_dir: &Path) -> Option<u64> {
         Some(1 << 40)

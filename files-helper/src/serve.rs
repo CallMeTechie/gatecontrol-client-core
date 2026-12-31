@@ -64,7 +64,7 @@ fn one(f: &mut Files, r: u64, v: &Value, body: Option<&[u8]>) -> io::Result<()> 
         "choose" => {
             let paths: Option<Vec<String>> = v["paths"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
             let paths = paths.filter(|p| !p.is_empty() && p.len() <= 1000 && Some(p.len()) == v["paths"].as_array().map(Vec::len)).ok_or("invalid")?;
-            let (items, s) = f.choose(&paths)?;
+            let (items, s) = f.choose(r, &paths)?;
             for some in items.chunks(BATCH) {
                 say(&json!({ "r": r, "more": true, "items": some.iter().map(item).collect::<Vec<_>>() })).map_err(|_| "gone")?;
             }

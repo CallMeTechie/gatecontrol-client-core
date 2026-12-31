@@ -31,6 +31,7 @@ const FRAME_MAX = 4 * 1024 * 1024 + 16;
 const READ_MAX = 1024 * 1024;
 const START_MS = 30000;
 const ASK_MS = 120000; // a network drive may take its time
+const ALIVE_MS = 30 * 60 * 1000; // so long signs of life count while it goes through folders
 const ITEMS_MAX = 20000;
 const CHOICE_MAX = 32 * 1024 * 1024; // bytes one choice may take here (names, folders, links)
 const LINK_MAX = 2000;
@@ -138,13 +139,21 @@ class UserFiles {
     if (m.error !== undefined) { a.fail(fault(CODES.has(m.error) ? m.error : 'local_denied')); return true; }
     if (m.more === true) {
       if (!a.more || !a.more(m)) return false;
-      a.moved(); // a part of the answer: the time begins anew
+      this._moved(run);
+      return true;
+    }
+    if (m.alive === true) {
+      if (!a.more) return false;
+      if (Date.now() - a.since < ALIVE_MS) this._moved(run);
       return true;
     }
     if (a.bytes !== null) return false;
     a.done(m);
     return true;
   }
+
+  /** It goes on: the time begins anew, also for what waits behind it (one after the other). */
+  _moved(run) { for (const a of run.asks.values()) a.moved(); }
 
   _hello(run, m) {
     if (m.event === 'error') {
@@ -173,7 +182,7 @@ class UserFiles {
       let timer = late();
       const moved = () => { clearTimeout(timer); timer = late(); };
       const over = (fn) => (v) => { clearTimeout(timer); run.asks.delete(r); fn(v); };
-      run.asks.set(r, { bytes, more, moved, done: over((v) => ok({ run, m: v })), fail: over(no) });
+      run.asks.set(r, { bytes, more, moved, since: Date.now(), done: over((v) => ok({ run, m: v })), fail: over(no) });
       frame(run.proc.stdin, 0x4a, Buffer.from(JSON.stringify({ ...body, r })));
       if (data) frame(run.proc.stdin, 0x44, data);
     });

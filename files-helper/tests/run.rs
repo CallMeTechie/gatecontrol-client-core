@@ -116,6 +116,26 @@ fn wrong_orders() {
     assert!(c.child.wait().unwrap().success());
 }
 
+/// Ein langsamer Ordner: Lebenszeichen schon beim Durchgehen, vor der ersten Datei.
+#[cfg(unix)]
+#[test]
+fn a_slow_folder_shows_that_it_goes_on() {
+    let d = temp("langsam");
+    for i in 0..20 {
+        fs::write(d.join(format!("{i:02}")), "x").unwrap();
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_gc-files-helper"));
+    let mut c = Client::start(exe, &["run"], &[("GC_TEST_DOWNLOADS", &d), ("GC_TEST_SLOW", Path::new("20")), ("GC_TEST_BEAT", Path::new("100"))]);
+    assert_eq!(c.event()["event"], "ready");
+    let (all, _) = c.all(json!({ "op": "choose", "paths": [d] }), None);
+    let first = all.iter().position(|x| x["items"].is_array()).unwrap();
+    assert!(first >= 3 && all[..first].iter().all(|x| x["alive"] == true), "{first}");
+    assert_eq!(all[first]["items"].as_array().unwrap().len(), 20);
+    // andere Aufträge kommen ohne aus
+    assert_eq!(c.all(json!({ "op": "forget", "n": 1 }), None).0.len(), 1);
+    c.end();
+}
+
 #[cfg(unix)]
 #[test]
 fn save_and_drop() {

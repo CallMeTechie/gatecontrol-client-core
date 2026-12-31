@@ -29,7 +29,7 @@ beendet die Verbindung. Ein Auftrag trägt eine Nummer `r`, die Antwort dieselbe
 
 | `op` | Auftrag | Antwort |
 |---|---|---|
-| `choose` | `paths` (vom Auswahlfenster) | mehrmals `{more:true, items:[{n, name, size, folders, link}]}`, dann `{skipped:{links, denied, other, more}}`; `n: null` ist ein leerer Ordner, `link` das Ziel einer gewählten Verknüpfung |
+| `choose` | `paths` (vom Auswahlfenster) | mehrmals `{more:true, items:[{n, name, size, folders, link}]}`, dann `{skipped:{links, denied, other, more}}`; beim Durchgehen der Ordner dazwischen `{alive:true}`, höchstens alle 5 Sekunden und nur, wenn es weitergeht; `n: null` ist ein leerer Ordner, `link` das Ziel einer gewählten Verknüpfung |
 | `open` | `n` | `{size}`; `local_changed`, wenn es nicht mehr die gewählte Datei ist |
 | `read` | `n, at, len` | Rahmen `D`: `r` (u64 LE), dann genau `len` Bytes |
 | `close` | `n` | `{same}`: noch dieselbe Datei mit demselben Stand |

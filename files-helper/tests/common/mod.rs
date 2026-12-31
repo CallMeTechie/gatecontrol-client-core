@@ -59,7 +59,7 @@ impl Client {
             }
             let x: Value = serde_json::from_slice(&b).unwrap();
             assert_eq!(x["r"], json!(self.r));
-            let more = x["more"] == true;
+            let more = x["more"] == true || x["alive"] == true;
             out.push(x);
             if !more {
                 return (out, vec![]);
@@ -72,7 +72,7 @@ impl Client {
     pub fn choose(&mut self, p: &[&Path]) -> (Vec<Value>, Value) {
         let mut a = self.all(json!({ "op": "choose", "paths": p }), None).0;
         let last = a.pop().unwrap();
-        (a.iter().flat_map(|x| x["items"].as_array().unwrap().clone()).collect(), last)
+        (a.iter().filter_map(|x| x["items"].as_array()).flatten().cloned().collect(), last)
     }
     pub fn save(&mut self, name: &str, data: &[u8]) -> Value {
         let b = self.ask(json!({ "op": "begin" }));

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const ITEMS_MAX: usize = 20_000;
 const DEPTH_MAX: usize = 60; // der Server nimmt 64
@@ -13,6 +13,7 @@ const LISTED_MAX: usize = 50;
 const OPEN_MAX: usize = 8;
 const PART_OLD: Duration = Duration::from_secs(24 * 60 * 60);
 const KEEP_FREE: u64 = 512 * 1024 * 1024;
+const BEAT: Duration = Duration::from_secs(5);
 
 pub type Res<T> = Result<T, &'static str>;
 
@@ -77,6 +78,8 @@ pub struct Files {
     outs: HashMap<u32, Out>,
     saved: HashMap<u32, PathBuf>,
     next: u32,
+    /// Auftrag, der gerade Ordner durchgeht, und das letzte Lebenszeichen dazu
+    beat: Option<(u64, Instant)>,
 }
 
 fn text(s: &std::ffi::OsStr) -> String {
@@ -92,21 +95,38 @@ impl Files {
     // ─── gewählte Dateien ───
 
     /// Was die Person gewählt hat, Ordner mit Inhalt. Darin wird keiner Verknüpfung gefolgt, sie wird genannt.
-    pub fn choose(&mut self, paths: &[String]) -> Res<(Vec<Item>, Skipped)> {
+    pub fn choose(&mut self, r: u64, paths: &[String]) -> Res<(Vec<Item>, Skipped)> {
+        self.beat = Some((r, Instant::now()));
         let before = self.next;
         let mut items = Vec::new();
         let mut skipped = Skipped::default();
         let mut seen = 0usize;
-        let r = self.choose_all(paths, &mut items, &mut skipped, &mut seen);
-        if let Err(e) = r {
+        let done = self.choose_all(paths, &mut items, &mut skipped, &mut seen);
+        self.beat = None;
+        if let Err(e) = done {
             self.chosen.retain(|n, _| *n <= before);
             return Err(e);
         }
         Ok((items, skipped))
     }
 
+    /// Nach jedem Eintrag: Auf einem langsamen Netzlaufwerk soll der Client sehen, dass es weitergeht. Hängt ein einzelner
+    /// Zugriff, kommt kein Zeichen, und seine Frist läuft ab.
+    fn alive(&mut self) {
+        if let Some(d) = sys::test_ms("GC_TEST_SLOW") {
+            std::thread::sleep(d);
+        }
+        let Some((r, last)) = &mut self.beat else { return };
+        if last.elapsed() >= sys::test_ms("GC_TEST_BEAT").unwrap_or(BEAT) {
+            *last = Instant::now();
+            let _ = crate::serve::say(&serde_json::json!({ "r": r, "alive": true }));
+            // ist er weg, merkt es die Antwort
+        }
+    }
+
     fn choose_all(&mut self, paths: &[String], items: &mut Vec<Item>, skipped: &mut Skipped, seen: &mut usize) -> Res<()> {
         for p in paths {
+            self.alive();
             let given = Path::new(p);
             if !given.is_absolute() {
                 return Err("invalid");
@@ -169,6 +189,7 @@ impl Files {
         let list = std::fs::read_dir(dir).and_then(|r| {
             let mut l = Vec::new();
             for e in r {
+                self.alive();
                 *seen += 1;
                 if *seen > ITEMS_MAX {
                     return Ok(None);
@@ -191,6 +212,7 @@ impl Files {
             return Ok(());
         }
         for n in list {
+            self.alive();
             let p = dir.join(&n);
             let name = text(&n);
             let Ok(m) = std::fs::symlink_metadata(&p) else {

@@ -63,6 +63,19 @@ function work(m, data) {
         setTimeout(() => say({ r: m.r, skipped: r.skipped }), 150 * (r.items.length + 1));
         return null;
       }
+      if (FAKE === 'alive') { // a slow drive: only at the end the items; what else is asked waits
+        busy = [];
+        const beat = setInterval(() => say({ r: m.r, alive: true }), 150);
+        setTimeout(() => {
+          clearInterval(beat);
+          say({ r: m.r, more: true, items: r.items });
+          say({ r: m.r, skipped: r.skipped });
+          const later = busy;
+          busy = null;
+          for (const f of later) f();
+        }, 1200);
+        return null;
+      }
       if (FAKE === 'empty-parts') { setInterval(() => say({ r: m.r, more: true, items: [] }), 50); return null; }
       if (r.items.length) say({ r: m.r, more: true, items: r.items });
       return { skipped: r.skipped };
@@ -110,6 +123,7 @@ say({ event: 'ready', protocol: 1, pid: FAKE === 'other-pid' ? 1 : process.pid }
 
 let buf = Buffer.alloc(0);
 let write = null;
+let busy = null;
 process.stdin.on('data', (d) => {
   buf = Buffer.concat([buf, d]);
   while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE(0)) {
@@ -122,9 +136,13 @@ process.stdin.on('data', (d) => {
       m = JSON.parse(body.toString('utf8'));
       if (m.op === 'write') { write = m; continue; }
     }
-    let a;
-    try { a = work(m, body); } catch (e) { a = { error: e.fake || 'local_denied' }; }
-    if (a) say({ ...a, r: FAKE === 'wrong-number' && m.op === 'begin' ? 99999 : m.r });
+    if (busy) { busy.push(() => answer(m, body)); continue; }
+    answer(m, body);
   }
 });
+function answer(m, body) {
+  let a;
+  try { a = work(m, body); } catch (e) { a = { error: e.fake || 'local_denied' }; }
+  if (a) say({ ...a, r: FAKE === 'wrong-number' && m.op === 'begin' ? 99999 : m.r });
+}
 process.stdin.on('end', () => { for (const o of outs.values()) fs.rmSync(o, { force: true }); process.exit(0); });
