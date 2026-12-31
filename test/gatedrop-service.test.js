@@ -37,6 +37,8 @@ class FakeNotification extends EventEmitter {
 }
 FakeNotification.shown = [];
 
+const { watchMarks, reallyMarked } = require('./fixtures/marks');
+
 const cleanup = [];
 afterEach(async () => {
   for (const fn of cleanup.splice(0).reverse()) { try { await fn(); } catch { /* ignore */ } }
@@ -296,6 +298,40 @@ describe('GateDropService', () => {
     assert.equal(center.handleNotification({ seq: 11, id: 92, kind: 'data', topic: 'plugin:x:y', title: '', data: { x: 1 } }), null);
     assert.deepEqual(seen, [{ topic: 'plugin:x:y', data: { x: 1 } }]);
     assert.equal(FakeNotification.shown.length, 1);
+  });
+
+  it('files from others: marked before the first byte; types that run something are only shown in their folder', async () => {
+    const seen = watchMarks(cleanup);
+    const srv = await gatedropServer();
+    cleanup.push(() => srv.close());
+    const calls = [];
+    const shell = { showItemInFolder: (p) => calls.push(['show', path.basename(p)]), openPath: async (p) => { calls.push(['open', path.basename(p)]); return ''; } };
+    const { svc, store } = await setup(srv, { shell });
+    const send = srv.addSend({ from: { name: 'Büro-PC' }, items: [
+      { name: 'Angebot.pdf', data: Buffer.from('%PDF') }, { name: 'Bild\u202egpj.exe', data: Buffer.from('MZ') }, { name: 'Seite.website', data: Buffer.from('x') },
+    ] });
+    const r = await svc.saveSend(send.id);
+    assert.equal(r.ok, true);
+    const [pdf, exe, site] = r.record.files.map((f) => f.path);
+    assert.deepEqual([pdf, exe, site].map((p) => path.basename(p)), ['Angebot.pdf', 'Bildgpj.exe', 'Seite.website']);
+    assert.equal(seen.length, 3);
+    assert.ok(seen.every((x) => x.size === 0 && x.file.endsWith('.gdpart')));
+    assert.ok([pdf, exe, site].every(reallyMarked));
+
+    srv.state.inbox.received = [{ id: send.id, from: { name: 'Büro-PC' }, items: send.items }];
+    const { items } = await svc.inbox({ kind: 'received', refresh: true });
+    assert.deepEqual(items[0].local.map((f) => f.unsafe === true), [false, true, true]);
+    assert.deepEqual(await svc.openItem(pdf), { ok: true });
+    for (const p of [exe, site]) assert.equal((await svc.openItem(p)).code, 'unsafe');
+    assert.deepEqual(svc.showItem(exe), { ok: true });
+    assert.deepEqual(calls, [['open', 'Angebot.pdf'], ['show', 'Bildgpj.exe']]);
+    // marked when it was saved: not again; saved by an older version of the app: before it opens
+    assert.equal(seen.length, 3);
+    const saved = store.get(svc.storeKey);
+    for (const f of saved.items[0].files) delete f.marked;
+    store.set(svc.storeKey, saved);
+    await svc.openItem(pdf);
+    assert.deepEqual(seen.slice(3).map((x) => x.file), [pdf]);
   });
 
   it('direct push between two PCs: local items, listener learns the ticket from GET transfers/<id>', async () => {

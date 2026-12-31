@@ -31,7 +31,8 @@ describe('revealItem / explorerShell', () => {
     assert.equal(ok, true);
     assert.equal(spawn.calls.length, 1);
     assert.equal(spawn.calls[0].cmd, 'explorer.exe');
-    assert.deepEqual(spawn.calls[0].args, ['/select,', 'C:\\Users\\Max Muster\\Downloads\\GateControl\\IMG 1.jpg']);
+    assert.deepEqual(spawn.calls[0].args, ['/select,"C:\\Users\\Max Muster\\Downloads\\GateControl\\IMG 1.jpg"']);
+    assert.equal(spawn.calls[0].opts.windowsVerbatimArguments, true);
     assert.equal(spawn.calls[0].opts.detached, true);
     assert.equal(spawn.calls[0].child.unrefed, true);
     assert.deepEqual(shown, []);
@@ -59,7 +60,7 @@ describe('revealItem / explorerShell', () => {
     const spawn = fakeSpawn();
     const s = explorerShell(electronShell, { platform: 'win32', spawn });
     s.showItemInFolder('C:\\a\\b.txt');
-    assert.deepEqual(spawn.calls[0].args, ['/select,', 'C:\\a\\b.txt']);
+    assert.deepEqual(spawn.calls[0].args, ['/select,"C:\\a\\b.txt"']);
     assert.deepEqual(shown, []);
     assert.equal(await s.openPath('C:\\a'), '');
     assert.deepEqual(opened, [[true, 'C:\\a']]);

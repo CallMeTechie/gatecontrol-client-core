@@ -2620,7 +2620,8 @@
       "folder_missing": "This folder does not exist (any more).",
       "folder_readonly": "GateControl may not write to this folder – please choose another one.",
       "failed": "That did not work ({{code}}).",
-      "gone": "The send has expired or was removed by the admin."
+      "gone": "The send has expired or was removed by the admin.",
+      "unsafe": "For safety, this file type is not opened directly. “Show” takes you to the file in its folder."
     },
     "runAs": "GateControl runs as the Windows user “{{user}}”, signed in is “{{session}}”. Received files still go to the folder of “{{session}}”: {{path}}. Windows notifications do not work this way – GateControl shows them itself.",
     "runAsUnknown": "GateControl runs as the Windows user “{{user}}”, signed in is “{{session}}”. The folders of “{{session}}” could not be found: received files go to the Downloads of “{{user}}” (path above) – or choose a folder with “Change …”. Windows notifications do not work this way – GateControl shows them itself.",

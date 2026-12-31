@@ -93,6 +93,7 @@ const { updateMenuItems, mandatoryNotice, updateToast } = require('./utils/updat
 const { createUpdateInstaller, installErrorText } = require('./utils/update-install');
 const clientPolicy = require('./utils/client-policy');
 const messengerUtil = require('./utils/messenger');
+const foreignFile = require('./utils/foreign-file');
 const schoolUtil = require('./utils/school');
 const familieUtil = require('./utils/familie');
 const dnsProtectUtil = require('./utils/dns-protect');
@@ -214,6 +215,8 @@ module.exports = {
   appSigninUtil,
   isSafeExternalUrl,
   openExternalSafely,
+  // files that come from others: types that are not opened, the mark „from the internet“, hidden characters in names
+  foreignFile,
   revealItem,
   explorerShell,
   runAs,

@@ -108,6 +108,7 @@ const drive = require('../utils/drive');
 const OV = require('../utils/drive-overview');
 const HC = require('../utils/home-cache');
 const { fetchLan } = require('./home-cache');
+const { markedStream } = require('../utils/foreign-file');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -667,7 +668,7 @@ class DriveApi {
    * The content `c` (content()) into the file `file` → { bytes, mime, via: 'lan' | 'server' }. With `c.lan` first from
    * the home gateway (pinned certificate, SHA-256 of the bytes, size); on any error there quietly from the server.
    * The file is (re)written from the start; on a failure of the server download the caller removes it.
-   * opts: onProgress, maxBytes, throttle (as download()).
+   * opts: onProgress, maxBytes, throttle (as download()), mark (the file is marked „from the internet“).
    */
   async downloadTo(c, file, opts = {}) {
     if (!c || !drive.isMediaId(c.mediaId)) throw new DriveError('invalid media id', { code: 'invalid' });
@@ -675,7 +676,7 @@ class DriveApi {
       try {
         const max = Number.isSafeInteger(opts.maxBytes) ? opts.maxBytes : drive.MAX_FILE_BYTES;
         const r = await this.fetchLan(c.lan, file, {
-          size: Number.isSafeInteger(c.size) && c.size > 0 ? c.size : null, maxBytes: max, onProgress: opts.onProgress, throttle: opts.throttle,
+          size: Number.isSafeInteger(c.size) && c.size > 0 ? c.size : null, maxBytes: max, onProgress: opts.onProgress, throttle: opts.throttle, mark: opts.mark === true,
         });
         this.log.info(`Drive: aus dem Heimnetz geladen (${HC.lanWhere(c.lan)}, ${r.bytes} Bytes)`);
         return { bytes: r.bytes, mime: c.mime || null, via: 'lan' };
@@ -683,7 +684,7 @@ class DriveApi {
         this.log.info(`Drive: Heimnetz-Zwischenspeicher nicht nutzbar (${(err && err.code) || 'error'}) – lade vom Server`);
       }
     }
-    const out = fs.createWriteStream(file);
+    const out = opts.mark === true ? await markedStream(file) : fs.createWriteStream(file);
     try {
       const r = await this.download(c.mediaId, out, opts);
       return { ...r, via: 'server' };

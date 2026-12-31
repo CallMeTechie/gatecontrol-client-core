@@ -15,6 +15,8 @@
 const http = require('http');
 const nodePath = require('path');
 const { Readable } = require('stream');
+const { mimeOf } = require('../utils/media-share');
+const { openForeign } = require('../utils/foreign-file');
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{24}$/;
 const MAX_TOKENS = 16;
@@ -172,9 +174,11 @@ class MediaExternal {
   /** Windows' app for the file type with an SMB file's UNC path → { ok } | { ok: false, code: 'unsupported' | 'failed' }. */
   async openWithDefault(uncPath) {
     if (!this.openPath || typeof uncPath !== 'string' || !uncPath.startsWith('\\\\')) return { ok: false, code: 'unsupported' };
+    // a share can hold anything: only films and music go to another app; „:“ names a stream of a file
+    if (uncPath.includes(':') || !/^(?:video|audio)\//.test(mimeOf(uncPath))) return { ok: false, code: 'unsupported' };
     try {
-      const err = await this.openPath(uncPath);
-      return err ? { ok: false, code: 'failed', error: String(err).slice(0, 200) } : { ok: true, app: 'default' };
+      const r = await openForeign({ openPath: this.openPath }, uncPath);
+      return r.ok ? { ok: true, app: 'default' } : { ok: false, code: 'failed', error: r.error.slice(0, 200) };
     } catch (e) {
       return { ok: false, code: 'failed', error: String(e && e.message).slice(0, 200) };
     }

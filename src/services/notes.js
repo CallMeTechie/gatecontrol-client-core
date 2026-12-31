@@ -69,7 +69,8 @@ const N = require('../utils/notes');
 const Shop = require('../utils/notes-shopping');
 const Ev = require('../utils/notes-events');
 const { guessMime } = require('../utils/gatedrop');
-const { unsafeToOpen, safeFileName } = require('../utils/messenger');
+const { safeFileName } = require('../utils/messenger');
+const { unsafeToOpen, visibleName, openForeign, markInternet, markedStream } = require('../utils/foreign-file');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 
@@ -1071,7 +1072,7 @@ class NotesService extends EventEmitter {
     n.body = n.cipher ? NV.decryptBuffer(keys, vid, Buffer.from(n.cipher, 'base64url')).toString('utf8') : '';
     n.cipher = null;
     for (const a of n.attachments) {
-      if (a.encrypted && a.nameCipher) { try { a.name = NV.decryptName(keys, vid, a.nameCipher); } catch { a.name = null; } }
+      if (a.encrypted && a.nameCipher) { try { a.name = visibleName(NV.decryptName(keys, vid, a.nameCipher)); } catch { a.name = null; } }
       if (a.encrypted && a.name) a.mime = guessMime(a.name);
     }
     return n;
@@ -1263,7 +1264,7 @@ class NotesService extends EventEmitter {
   async _attachmentFile(a, vid, keys, dest) {
     await fs.promises.mkdir(path.dirname(dest), { recursive: true });
     if (!vid) {
-      const out = fs.createWriteStream(dest);
+      const out = await markedStream(dest);
       try {
         await this.api.streamMedia(a.url, out);
       } catch (err) {
@@ -1277,7 +1278,7 @@ class NotesService extends EventEmitter {
     const out = fs.createWriteStream(tmp);
     try {
       await this.api.streamMedia(a.url, out);
-      await NV.decryptFile(keys, vid, tmp, dest);
+      await NV.decryptFile(keys, vid, tmp, dest, { opened: () => markInternet(dest) });
     } catch (err) {
       out.destroy();
       await fs.promises.rm(dest, { force: true }).catch(() => {});
@@ -1296,9 +1297,8 @@ class NotesService extends EventEmitter {
       if (unsafeToOpen(fname, a.mime)) return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
       const file = path.join(this.tempDir(), `a${N.posId(id)}-${crypto.randomBytes(4).toString('hex')}`, fname);
       await this._attachmentFile(a, vid, keys, file);
-      const err = await this.shell.openPath(file);
-      if (err) return { ok: false, code: 'open_failed', error: String(err) };
-      return { ok: true, path: file };
+      const r = await openForeign(this.shell, file, { mime: a.mime });
+      return r.ok ? { ok: true, path: file } : r;
     });
   }
 
