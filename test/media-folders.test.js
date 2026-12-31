@@ -262,7 +262,7 @@ describe('MediaService: a share\'s films, series and folders', () => {
       stream: media.stream,
       openPath: async (p) => { opened.push(p); return ''; },
       platform: 'win32',
-      env: { ProgramFiles: 'C:\\Program Files' },
+      programs: () => ['C:\\Program Files'],
       fs: { statSync: (p) => { if (vlcHere && p === 'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe') return { isFile: () => true }; throw new Error('ENOENT'); } },
       execFile: (_cmd, _args, _o, cb) => cb(new Error('no reg')),
       spawn: (cmd, args) => { spawned.push([cmd, args]); const c = new EventEmitter(); c.unref = () => {}; return c; },
@@ -428,14 +428,15 @@ describe('MediaService: a share\'s films, series and folders', () => {
 });
 
 describe('MediaExternal', () => {
-  it('where VLC is: the registry first, then the usual folders', () => {
+  it('where VLC is: the registry first, then the usual folders; only below „Program Files“', () => {
     assert.equal(MediaExternal.parseRegistry('\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\VideoLAN\\VLC\r\n    (Default)    REG_SZ    D:\\Apps\\VLC\\vlc.exe\r\n    Version    REG_SZ    3.0.21\r\n'), 'D:\\Apps\\VLC');
     assert.equal(MediaExternal.parseRegistry('    InstallDir    REG_SZ    E:\\VLC\r\n    (Default)    REG_SZ    D:\\Apps\\VLC\\vlc.exe'), 'E:\\VLC');
     assert.equal(MediaExternal.parseRegistry('nothing'), null);
-    const c = MediaExternal.vlcCandidates({ ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }, 'D:\\Apps\\VLC');
-    assert.equal(c[0], 'D:\\Apps\\VLC\\vlc.exe');
-    assert.ok(c.includes('C:\\Program Files (x86)\\VideoLAN\\VLC\\vlc.exe'));
-    assert.ok(c.includes('C:\\Users\\a\\AppData\\Local\\Microsoft\\WindowsApps\\vlc.exe'));
+    const c = MediaExternal.vlcCandidates(['C:\\Program Files', 'C:\\Program Files (x86)'], 'c:\\program files\\Apps\\VLC');
+    assert.deepEqual(c, ['c:\\program files\\Apps\\VLC\\vlc.exe', 'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe', 'C:\\Program Files (x86)\\VideoLAN\\VLC\\vlc.exe']);
+    for (const other of ['D:\\Apps\\VLC', 'C:\\Program Files\\..\\Users\\a', 'C:\\Program Files2\\VLC']) {
+      assert.deepEqual(MediaExternal.vlcCandidates(['C:\\Program Files'], other), ['C:\\Program Files\\VideoLAN\\VLC\\vlc.exe'], other);
+    }
   });
 
   it('not on Windows: no VLC; another app only with a UNC path', async () => {

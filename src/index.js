@@ -88,6 +88,7 @@ const { runAs } = require('./utils/session-user');
 const userFolders = require('./utils/user-folders');
 const windowGuard = require('./utils/window-guard');
 const autostartTask = require('./utils/autostart-task');
+const windowsPaths = require('./utils/windows-paths');
 const { reconnectDelay, shouldOpenPortal, connectSteps, waitForHandshake } = require('./utils/tunnel-logic');
 const { createPortalOpener, resolvePortalUrl, portalNext } = require('./utils/portal');
 const { loadUpdatePublicKey, updatePublicKeyPaths } = require('./utils/update-public-key');
@@ -232,6 +233,7 @@ module.exports = {
   windowGuard,
   installWindowGuard: windowGuard.installWindowGuard,
   autostartTask,
+  windowsPaths,
   reconnectDelay,
   shouldOpenPortal,
   connectSteps,

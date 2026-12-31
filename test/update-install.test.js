@@ -147,4 +147,10 @@ describe('installErrorText', () => {
     assert.equal(installErrorText({ ok: false, code: 'weird' }, t), 'Installer startet nicht');
     assert.equal(installErrorText(false, t), 'Installer startet nicht');
   });
+
+  it('no folder for the update: its own reason', async () => {
+    const install = createUpdateInstaller({ getUpdater: () => ({ problem: 'no_folder', isUpdateReady: () => false, ensureUpdate: async () => false }), isConnected: () => true, disconnect: async () => {}, reconnect: async () => {}, liftFirewall: async () => {}, quit() {} });
+    assert.equal((await install()).code, 'no_folder');
+    assert.equal(installErrorText({ ok: false, code: 'no_folder' }, (x) => x), 'update.installError.no_folder');
+  });
 });

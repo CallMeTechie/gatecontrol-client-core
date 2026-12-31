@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
+const { systemExe } = require('./windows-paths');
 
 let cachedFingerprint = null;
 
@@ -15,7 +16,7 @@ function getMachineFingerprint() {
   let machineGuid = null;
 
   try {
-    const output = execFileSync('reg', [
+    const output = execFileSync(systemExe('reg'), [
       'query',
       'HKLM\\SOFTWARE\\Microsoft\\Cryptography',
       '/v', 'MachineGuid',

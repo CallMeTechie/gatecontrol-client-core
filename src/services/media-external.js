@@ -13,6 +13,7 @@
  */
 
 const http = require('http');
+const { systemExe, programFolders } = require('../utils/windows-paths');
 const nodePath = require('path');
 const { Readable } = require('stream');
 const { mimeOf } = require('../utils/media-share');
@@ -24,15 +25,16 @@ const MAX_TOKENS = 16;
 function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
 
 /** Where VLC may be: the registry's InstallDir first, then the usual folders (also the Store app's alias). */
-function vlcCandidates(env = process.env, registryDir = null) {
+/**
+ * Only below „Program Files“, wherever the registry says VLC is: this app runs as administrator, and a program it starts
+ * does as well. Other folders may belong to the person.
+ */
+function vlcCandidates(programs, registryDir = null) {
   const out = [];
+  const inside = (dir) => programs.some((p) => nodePath.win32.normalize(dir).toLowerCase().startsWith(nodePath.win32.join(p, '\\').toLowerCase()));
   const add = (dir) => { if (dir) out.push(nodePath.win32.join(dir, 'vlc.exe')); };
-  add(registryDir);
-  add(env.ProgramFiles && nodePath.win32.join(env.ProgramFiles, 'VideoLAN', 'VLC'));
-  add(env['ProgramFiles(x86)'] && nodePath.win32.join(env['ProgramFiles(x86)'], 'VideoLAN', 'VLC'));
-  add(env.ProgramW6432 && nodePath.win32.join(env.ProgramW6432, 'VideoLAN', 'VLC'));
-  add(env.LOCALAPPDATA && nodePath.win32.join(env.LOCALAPPDATA, 'Programs', 'VideoLAN', 'VLC'));
-  add(env.LOCALAPPDATA && nodePath.win32.join(env.LOCALAPPDATA, 'Microsoft', 'WindowsApps'));
+  if (registryDir && inside(registryDir)) add(registryDir);
+  for (const p of programs) add(nodePath.win32.join(p, 'VideoLAN', 'VLC'));
   return [...new Set(out)];
 }
 
@@ -58,17 +60,17 @@ class MediaExternal {
    * @param {object} o.stream - MediaStreamService (the relay asks it like the page does)
    * @param {(target: string) => Promise<string>|string} [o.openPath] - Electron's shell.openPath ('' = done)
    * @param {string} [o.platform]
-   * @param {object} [o.env]
+   * @param {() => string[]} [o.programs] - the folders of „Program Files“ (tests)
    * @param {object} [o.fs] - node:fs (tests)
    * @param {Function} [o.spawn] - child_process.spawn (tests)
    * @param {Function} [o.execFile] - child_process.execFile (tests)
    * @param {object} [o.log]
    */
-  constructor({ stream, openPath = null, platform = process.platform, env = process.env, fs = null, spawn = null, execFile = null, log = null }) {
+  constructor({ stream, openPath = null, platform = process.platform, programs = () => programFolders(), fs = null, spawn = null, execFile = null, log = null }) {
     this.stream = stream;
     this.openPath = typeof openPath === 'function' ? openPath : null;
     this.platform = platform;
-    this.env = env;
+    this.programs = programs;
     this.fs = fs || require('fs');
     this.spawn = spawn || require('child_process').spawn;
     this.execFile = execFile || require('child_process').execFile;
@@ -82,7 +84,7 @@ class MediaExternal {
   _registryDir() {
     return new Promise((resolve) => {
       try {
-        this.execFile('reg', ['query', 'HKLM\\SOFTWARE\\VideoLAN\\VLC'], { windowsHide: true, timeout: 4000 }, (err, stdout) => resolve(err ? null : parseRegistry(stdout)));
+        this.execFile(systemExe('reg'), ['query', 'HKLM\\SOFTWARE\\VideoLAN\\VLC'], { windowsHide: true, timeout: 4000 }, (err, stdout) => resolve(err ? null : parseRegistry(stdout)));
       } catch { resolve(null); }
     });
   }
@@ -93,7 +95,7 @@ class MediaExternal {
     if (this._vlc !== undefined && !fresh) return this._vlc;
     const dir = await this._registryDir();
     let found = null;
-    for (const p of vlcCandidates(this.env, dir)) {
+    for (const p of vlcCandidates(this.programs(), dir)) {
       try { if (this.fs.statSync(p).isFile()) { found = p; break; } } catch { /* not there */ }
     }
     this._vlc = found;

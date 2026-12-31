@@ -12,6 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
 const { revealItem } = require('../src/utils/reveal');
+const { systemExe } = require('../src/utils/windows-paths');
 
 const NAMES = ['einfach.txt', 'a,b.txt', 'mit Leerzeichen, und Komma.txt'];
 
@@ -70,7 +71,7 @@ describe('revealItem on Windows', { skip: process.platform !== 'win32' }, () => 
       const out = await new Promise((resolve, reject) => {
         revealItem(null, file, {
           spawn: (cmd, args, opts) => {
-            assert.equal(cmd, 'explorer.exe');
+            assert.equal(cmd, systemExe('explorer.exe'));
             const child = spawn('cmd.exe', ['/d', '/c', 'echo', ...args], { ...opts, detached: false, windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] });
             child.unref = () => {}; // revealItem lets the Explorer go; this one is waited for
             const parts = [];

@@ -109,6 +109,7 @@
     "installFailed": "Update konnte nicht installiert werden",
     "installVpnRestored": "Die VPN-Verbindung wurde wiederhergestellt.",
     "installError": {
+      "no_folder": "Der Ordner für das Update unter „Programme“ lässt sich nicht anlegen. Starte den PC neu und versuche es noch einmal, oder installiere die neue Version selbst.",
       "not_ready": "Das Update ist nicht mehr bereit. Bitte erneut nach Updates suchen.",
       "verify_failed": "Die heruntergeladene Datei ist beschädigt oder wurde verändert. Sie wird neu geladen.",
       "launch_failed": "Der Installer ließ sich nicht starten.",

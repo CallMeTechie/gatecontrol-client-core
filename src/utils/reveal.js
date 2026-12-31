@@ -18,6 +18,7 @@
  */
 
 const path = require('path');
+const { systemExe } = require('./windows-paths');
 
 /**
  * Shows `file` selected in its folder → true when it was handed on.
@@ -41,7 +42,7 @@ function revealItem(shell, file, { platform = process.platform, spawn = null, lo
   try {
     const run = spawn || require('child_process').spawn;
     // always in quotation marks (Node sets them for spaces only): a comma would end the path. A path cannot contain any
-    const child = run('explorer.exe', [`/select,"${target}"`], { detached: true, stdio: 'ignore', windowsHide: false, windowsVerbatimArguments: true });
+    const child = run(systemExe('explorer.exe'), [`/select,"${target}"`], { detached: true, stdio: 'ignore', windowsHide: false, windowsVerbatimArguments: true });
     if (child && typeof child.on === 'function') {
       child.on('error', (err) => {
         if (log) log.warn(`explorer.exe could not be started (${err.code || err.message}) – showItemInFolder instead`);

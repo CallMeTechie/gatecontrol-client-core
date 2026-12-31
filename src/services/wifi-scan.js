@@ -36,6 +36,8 @@
  *   failed           anything else (`win32` carries the Windows error code)
  */
 
+const { systemDll } = require('../utils/windows-paths');
+
 // ── Windows constants ──────────────────────────────────────
 
 const WLAN_CLIENT_VERSION = 2;                    // Vista and later
@@ -303,7 +305,7 @@ function copyNative(koffi, ptr, n) {
 function loadNative() {
   if (native) return native;
   const koffi = require('koffi');
-  const lib = koffi.load('wlanapi.dll');
+  const lib = koffi.load(systemDll('wlanapi.dll'));
   const f = {
     open: lib.func('uint32_t __stdcall WlanOpenHandle(uint32_t dwClientVersion, void *pReserved, _Out_ uint32_t *pdwNegotiatedVersion, _Out_ void **phClientHandle)'),
     close: lib.func('uint32_t __stdcall WlanCloseHandle(void *hClientHandle, void *pReserved)'),

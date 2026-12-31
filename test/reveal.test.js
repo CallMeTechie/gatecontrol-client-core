@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const EventEmitter = require('node:events');
 const { revealItem, explorerShell } = require('../src/utils/reveal');
 const { runAs } = require('../src/utils/session-user');
+const { systemExe } = require('../src/utils/windows-paths');
 
 function fakeSpawn({ fail = false } = {}) {
   const calls = [];
@@ -30,7 +31,7 @@ describe('revealItem / explorerShell', () => {
     const ok = revealItem({ showItemInFolder: (p) => shown.push(p) }, 'C:\\Users\\Max Muster\\Downloads\\GateControl\\IMG 1.jpg', { platform: 'win32', spawn });
     assert.equal(ok, true);
     assert.equal(spawn.calls.length, 1);
-    assert.equal(spawn.calls[0].cmd, 'explorer.exe');
+    assert.equal(spawn.calls[0].cmd, systemExe('explorer.exe'));
     assert.deepEqual(spawn.calls[0].args, ['/select,"C:\\Users\\Max Muster\\Downloads\\GateControl\\IMG 1.jpg"']);
     assert.equal(spawn.calls[0].opts.windowsVerbatimArguments, true);
     assert.equal(spawn.calls[0].opts.detached, true);

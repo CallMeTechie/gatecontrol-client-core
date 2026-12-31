@@ -27,6 +27,7 @@
  */
 
 const { WinRt, WinRtError, loadApi } = require('./windows-hello');
+const { systemDll } = require('../utils/windows-paths');
 
 const CLASS = {
   engine: 'Windows.Media.Ocr.OcrEngine',
@@ -81,7 +82,7 @@ function ocrProtos(koffi) {
 
 /** Windows Hello's Win32 functions plus WindowsGetStringRawBuffer (HSTRINGs the OCR returns). */
 function loadOcrApi(koffi) {
-  const combase = koffi.load('combase.dll');
+  const combase = koffi.load(systemDll('combase.dll'));
   return {
     ...loadApi(koffi),
     WindowsGetStringRawBuffer: combase.func('const char16_t *__stdcall WindowsGetStringRawBuffer(void *string, _Out_ uint32_t *length)'),

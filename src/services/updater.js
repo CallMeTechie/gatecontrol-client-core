@@ -57,6 +57,8 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { adminDir, hold } = require('../utils/admin-dir');
+const { systemDir } = require('../utils/windows-paths');
 const HC = require('../utils/home-cache');
 const { fetchLan } = require('./home-cache');
 
@@ -198,7 +200,8 @@ class Updater {
    * @param {'pro'|'community'} [opts.clientType] - Alias für product (Altbestand)
    * @param {string} opts.publicKey - Ed25519-Public-Key (SPKI-PEM). Ohne gültigen
    *   Schlüssel bleibt der Updater deaktiviert.
-   * @param {string} [opts.downloadDir] - Zielverzeichnis (Standard: tmp/gatecontrol-update)
+   * @param {string} [opts.downloadDir] - Zielverzeichnis (Standard unter Windows: ein Ordner unter „Programme“,
+   *   den nur Administratoren ändern können, utils/admin-dir.js; sonst tmp/gatecontrol-update)
    * @param {Function} [opts.spawn] - child_process.spawn (Tests)
    * @param {Function} [opts.openPath] - shell.openPath (Tests)
    * @param {number} [opts.launchGraceMs] - Beobachtung des gestarteten Installers
@@ -221,13 +224,17 @@ class Updater {
     this.clientType = product || clientType || (appName.includes('pro') ? 'pro' : 'community');
     this.appName = app.getName() || '';
     this.currentVersion = app.getVersion();
-    this.downloadDir = path.resolve(downloadDir || path.join(os.tmpdir(), 'gatecontrol-update'));
+    this.downloadDir = downloadDir ? path.resolve(downloadDir) : null;
     this.downloadPath = null;
     this.latestRelease = null;
     this.checkTimer = null;
     this.startTimer = null;
     this.onUpdateReady = null;
     this.onPolicyChange = null;
+    this.problem = null; // warum ein angebotenes Update nicht geladen werden kann: 'no_folder'
+    this._ownDir = false; // downloadDir gehört nur dem Updater
+    this._hold = hold;
+    this._folder = adminDir;
     this._spawn = spawn || childProcess.spawn;
     this._openPath = openPath || ((p) => shell.openPath(p));
     this.launchGraceMs = Number.isInteger(launchGraceMs) && launchGraceMs >= 0 ? launchGraceMs : LAUNCH_GRACE_MS;
@@ -497,6 +504,7 @@ class Updater {
       mandatory: this.isMandatory(),
       updateReady: this.isUpdateReady(),
       version: this.isUpdateReady() ? this.latestRelease.version : null,
+      ...(this.problem ? { problem: this.problem } : {}),
     };
   }
 
@@ -536,6 +544,18 @@ class Updater {
 
   async _downloadOnce(rel) {
 
+    if (!this.downloadDir) {
+      try {
+        const own = this._folder(`GateControl ${this.clientType === 'pro' ? 'Pro' : 'Community'} Update`);
+        this.downloadDir = own || path.join(os.tmpdir(), 'gatecontrol-update');
+        this._ownDir = !!own;
+      } catch (err) {
+        this._reject(`Kein Ordner für das Update: ${err.message}`);
+        this.problem = 'no_folder'; // für die Oberfläche: getUpdatePolicy().problem, _emitPolicy() nach dem Download
+        return;
+      }
+    }
+    this.problem = null;
     try {
       fs.mkdirSync(this.downloadDir, { recursive: true });
     } catch { /* createWriteStream meldet den Fehler */ }
@@ -549,6 +569,7 @@ class Updater {
     // löscht sie (früher teilten sich zwei Downloads `<Datei>.part`).
     const partPath = `${filePath}.${process.pid}-${crypto.randomBytes(6).toString('hex')}.part`;
     this._removeStaleParts(path.basename(filePath));
+    this._removeOldInstallers(path.basename(filePath));
 
     // Vorhandene Datei nur nach erneutem Hashen wiederverwenden.
     if (fs.existsSync(filePath)) {
@@ -635,6 +656,17 @@ class Updater {
     for (const name of names) {
       if (!name.startsWith(`${fileName}.`) || !name.endsWith('.part')) continue;
       try { fs.unlinkSync(path.join(this.downloadDir, name)); } catch { /* best effort */ }
+    }
+  }
+
+  /** Installer früherer Versionen aus dem eigenen Ordner räumen. */
+  _removeOldInstallers(fileName) {
+    if (!this._ownDir) return;
+    let names = [];
+    try { names = fs.readdirSync(this.downloadDir); } catch { return; }
+    for (const name of names) {
+      if (name === fileName || !/\.(?:exe|part)$/i.test(name)) continue;
+      try { fs.unlinkSync(path.join(this.downloadDir, name)); } catch { /* läuft vielleicht noch */ }
     }
   }
 
@@ -741,13 +773,30 @@ class Updater {
   async launchInstaller() {
     if (this._installing) return { ok: false, code: 'busy', message: 'Installation läuft bereits' };
     this._installing = true;
+    let release = () => {};
+    let held = false;
     try {
+      // Von der Prüfung bis zum Start festhalten: Gestartet wird genau die geprüfte Datei.
+      if (this._dl) await this._dl.promise.catch(() => {});
+      if (this.isUpdateReady()) {
+        try { release = this._hold(this.downloadPath); held = true; } catch (err) {
+          this.log.error(`Installer lässt sich nicht festhalten: ${err.message}`);
+          return { ok: false, code: 'verify_failed', message: 'Installer ist gerade in Benutzung' };
+        }
+      }
       const v = await this._verifyInstaller();
       if (!v.ok) return v;
       const file = this.downloadPath;
       this.log.info(`Starte Installer: "${file}" ${INSTALLER_ARGS.join(' ')} (SHA-256 ${v.sha256})`);
 
-      const direct = await this._spawnInstaller(file);
+      let direct = await this._spawnInstaller(file);
+      if (!direct.ok && direct.code === 'launch_failed' && held) {
+        // Vielleicht stört die offen gehaltene Datei. Der Ordner, den nur Administratoren ändern können, genügt auch allein.
+        this.log.warn(`Installer-Start mit festgehaltener Datei fehlgeschlagen (${direct.message}) – noch einmal ohne`);
+        release();
+        held = false;
+        direct = await this._spawnInstaller(file);
+      }
       if (direct.ok) {
         this.log.info(`Installer läuft (PID ${direct.pid})`);
         return { ok: true, via: 'spawn' };
@@ -772,6 +821,7 @@ class Updater {
       this.log.info('Installer über die Shell gestartet');
       return { ok: true, via: 'shell' };
     } finally {
+      if (held) release();
       this._installing = false;
     }
   }
@@ -799,7 +849,7 @@ class Updater {
       const onExit = (code, signal) => done({ ok: false, code: 'exited', message: `Exit-Code ${code === null ? signal : code}` });
       try {
         child = this._spawn(file, [...INSTALLER_ARGS], {
-          cwd: path.dirname(file),
+          cwd: systemDir() || path.dirname(file),
           detached: true,     // überlebt das Beenden der App (eigener Job/Prozessgruppe)
           stdio: 'ignore',
           windowsHide: false,

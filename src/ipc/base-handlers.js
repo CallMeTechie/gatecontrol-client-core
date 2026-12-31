@@ -720,6 +720,8 @@ function registerBaseHandlers(ipcMain, ctx) {
   ipcMain.on('window:close', () => getMainWindow()?.hide());
 
   // ── Autostart ───────────────────────────────────────────
+  // available: false in the portable app (overridden by the apps)
+  handle('autostart:state', () => ({ available: true }));
   handle('autostart:set', (_, enabled) => {
     store.set('app.startWithWindows', enabled);
     app.setLoginItemSettings({
