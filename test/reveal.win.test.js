@@ -1,8 +1,9 @@
 'use strict';
 
-// "Im Ordner anzeigen" on real Windows (CI job): the Explorer opens the folder with the very file selected, and the command
-// line it gets has the path in quotation marks, also for a name with a comma and no space (Node would set none; `cmd /c
-// echo` stands for explorer.exe there and prints what came). Skipped elsewhere.
+// "Im Ordner anzeigen" on real Windows (CI job): the Explorer opens the very folder, and once it is open selects the very
+// file. The limit of `/select` seen on the runner: the first call for a folder that is not open yet opens it, but does not
+// always select the file. The command line has the path in quotation marks, also for a name with a comma and no space (Node
+// would set none; `cmd /c echo` stands for explorer.exe there and prints what came). Skipped elsewhere.
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -41,24 +42,23 @@ async function wait(what, ok) {
 
 describe('revealItem on Windows', { skip: process.platform !== 'win32' }, () => {
   let dir;
-  let warm;
-  before(async () => {
+  before(() => {
     dir = fs.realpathSync.native(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'gc,reveal-')));
     for (const n of ['a', 'a.txt', 'b.txt', ...NAMES]) fs.writeFileSync(path.join(dir, n), '');
-    // The very first window of a fresh session came up without a selection (45 s, CI run of ec4b33b), the same call later
-    // selected the file. So one plain folder first: what is tested is the call, not the start of the Explorer.
-    warm = fs.realpathSync.native(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'gc-warm-')));
-    spawn('explorer.exe', [warm], { detached: true, stdio: 'ignore' }).unref();
-    const open = await wait('folders', (f) => f.includes(warm));
-    assert.ok(open.includes(warm), `the Explorer opens no folder at all: ${JSON.stringify(open)}`);
   });
   after(() => {
-    try { explorer('close', warm); explorer('close', dir); } catch { /* a window left open does no harm */ }
-    for (const d of [warm, dir]) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+    try { explorer('close', dir); } catch { /* a window left open does no harm */ }
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  it('the first call opens the folder of the file', async () => {
+    revealItem(null, path.join(dir, NAMES[0]));
+    const open = await wait('folders', (f) => f.includes(dir));
+    assert.ok(open.includes(dir), `open: ${JSON.stringify(open)}`);
   });
 
   for (const name of NAMES) {
-    it(`the Explorer selects „${name}“`, async () => {
+    it(`the folder is open: the Explorer selects „${name}“`, async () => {
       const file = path.join(dir, name);
       revealItem(null, file);
       const got = await wait('selected', (f) => f.includes(file));
