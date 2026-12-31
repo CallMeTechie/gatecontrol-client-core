@@ -24,6 +24,8 @@
  */
 
 const crypto = require('crypto');
+const http = require('http');
+const https = require('https');
 const axios = require('axios');
 const MessengerApi = require('./messenger-api');
 const local = require('../utils/remote-files');
@@ -195,6 +197,8 @@ class RemoteFiles {
         responseType: stream ? 'stream' : 'text', decompress: !stream, transformResponse: [(d) => d],
         maxRedirects: 0, maxBodyLength: Infinity, maxContentLength: stream ? Infinity : ANSWER_MAX, timeout: 0,
         validateStatus: () => true, signal: halt.signal,
+        // a download has its connection for itself: broken off it takes no other request with it
+        ...(stream ? { httpAgent: new http.Agent({ keepAlive: false }), httpsAgent: new https.Agent({ keepAlive: false }) } : {}),
         ...(onSent ? { onUploadProgress: (e) => { moved(); onSent(e.loaded); } } : {}),
       });
     } catch {
