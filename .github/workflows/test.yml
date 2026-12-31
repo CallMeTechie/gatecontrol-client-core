@@ -43,7 +43,6 @@ jobs:
       - run: node --test test/windows-hello.win.test.js test/windows-hello.test.js test/vault-hello.test.js test/autostart-task.test.js test/autostart-task.win.test.js test/windows-ocr.win.test.js test/windows-ocr.test.js test/user-folders.win.test.js test/user-folders.test.js test/screen-input.win.test.js test/screen-share.test.js
       - run: node --test test/foreign-file.test.js
       - run: node --test --test-name-pattern="files from others" test/gatedrop-service.test.js test/mail.test.js test/drive.test.js test/drive-vault.test.js test/notes.test.js test/messenger-ipc.test.js
-      - run: node --test test/reveal.win.test.js
       # Vorübergehend: Was kann der Explorer auf dem Runner? (Beleg für test/reveal.win.test.js, kommt wieder heraus)
       - name: Explorer des Runners
         shell: powershell
@@ -77,6 +76,7 @@ jobs:
           Start-Sleep 10
           Zustand 'nach: neuer Aufruf, a,b.txt'
           exit 0
+      - run: node --test test/reveal.win.test.js
 
   # Medien (Stufe 4e), the spike of the LAN binding with the VPN on: a real wireguard-nt adapter carries a network,
   # a connection bound to the LAN address (localAddress) still goes through the LAN, the host route of Plan B; and SMB

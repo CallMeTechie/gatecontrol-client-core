@@ -18,6 +18,7 @@ describe('revealItem on Windows', { skip: process.platform !== 'win32' }, () => 
           spawn: (cmd, args, opts) => {
             assert.equal(cmd, 'explorer.exe');
             const child = spawn('cmd.exe', ['/d', '/c', 'echo', ...args], { ...opts, detached: false, windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] });
+            child.unref = () => {}; // revealItem lets the Explorer go; this one is waited for
             const parts = [];
             child.stdout.on('data', (d) => parts.push(d));
             child.on('error', reject).on('close', () => resolve(Buffer.concat(parts).toString('utf8').trim()));
