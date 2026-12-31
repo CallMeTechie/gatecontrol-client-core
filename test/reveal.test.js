@@ -80,20 +80,32 @@ describe('revealItem: SHOpenFolderAndSelectItems first', () => {
     // the shell selected it: no explorer.exe, nothing shown
     const picked = [];
     const spawn = fakeSpawn();
-    const ok = revealItem(shell, file, { platform: 'win32', select: (p) => { picked.push(p); return true; }, spawn });
+    const ok = revealItem(shell, file, { platform: 'win32', elevated: false, select: (p) => { picked.push(p); return true; }, spawn });
     assert.equal(ok, true);
     assert.deepEqual(picked, [file]);
     assert.equal(spawn.calls.length, 0);
     assert.deepEqual(shown, []);
 
     // the shell did nothing (hr < 0): explorer.exe /select
-    revealItem(shell, file, { platform: 'win32', select: () => false, spawn });
+    revealItem(shell, file, { platform: 'win32', elevated: false, select: () => false, spawn });
     assert.deepEqual(spawn.calls.at(-1).args, [`/select,"${file}"`]);
 
     // the shell threw: logged, then explorer.exe
     const warned = [];
-    revealItem(shell, file, { platform: 'win32', select: () => { throw new Error('COM'); }, spawn, log: { warn: (m) => warned.push(m) } });
+    revealItem(shell, file, { platform: 'win32', elevated: false, select: () => { throw new Error('COM'); }, spawn, log: { warn: (m) => warned.push(m) } });
     assert.match(warned[0], /SHOpenFolderAndSelectItems/);
+    assert.equal(spawn.calls.length, 2);
+  });
+
+  it('elevated process: the shell call is skipped, straight to explorer.exe (no shell extensions in the elevated app)', () => {
+    const picked = [];
+    const spawn = fakeSpawn();
+    const file = 'C:\\x\\a.txt';
+    revealItem({ showItemInFolder() {} }, file, { platform: 'win32', elevated: true, select: () => { picked.push('!'); return true; }, spawn });
+    assert.deepEqual(picked, []);
+    assert.deepEqual(spawn.calls[0].args, [`/select,"${file}"`]);
+    revealItem({ showItemInFolder() {} }, file, { platform: 'win32', elevated: null, select: () => { picked.push('!'); return true; }, spawn });
+    assert.deepEqual(picked, []);
     assert.equal(spawn.calls.length, 2);
   });
 

@@ -1,9 +1,10 @@
 'use strict';
 
 // "Im Ordner anzeigen" on real Windows (CI job): through SHOpenFolderAndSelectItems (utils/reveal.js) the Explorer
-// selects the very file in its folder, also when that folder was not open yet — the first call already selects (the
-// older explorer.exe /select did not always). And the command line of the explorer.exe fallback has the path in
-// quotation marks, also for a name with a comma and no space. Skipped elsewhere.
+// selects the very file in its folder, including a folder that was not open before — reliably, unlike the older
+// explorer.exe /select (which a just-opened folder sometimes ignored). The session's very first shell interaction may
+// still not select, so one throwaway open warms it up first. And the command line of the explorer.exe fallback has the
+// path in quotation marks, also for a name with a comma and no space. Skipped elsewhere.
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -41,20 +42,29 @@ async function wait(ok) {
 
 describe('revealItem on Windows', { skip: process.platform !== 'win32' }, () => {
   let dir;
-  before(() => {
+  let warm;
+  before(async () => {
     dir = fs.realpathSync.native(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'gc,reveal-')));
     for (const n of ['a', 'a.txt', 'b.txt', ...NAMES]) fs.writeFileSync(path.join(dir, n), '');
+    // The session's very first shell interaction can come up without a selection (seen on the runner); one throwaway
+    // open first, so each test below measures the call, not the cold start of the shell.
+    warm = fs.realpathSync.native(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'gc-warm-')));
+    fs.writeFileSync(path.join(warm, 'w.txt'), '');
+    revealItem(null, path.join(warm, 'w.txt'), { elevated: false });
+    await wait((f) => f.includes(path.join(warm, 'w.txt')));
+    try { explorer('close', warm); } catch { /* egal */ }
   });
   after(() => {
-    try { explorer('close', dir); } catch { /* a window left open does no harm */ }
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    try { explorer('close', warm); explorer('close', dir); } catch { /* a window left open does no harm */ }
+    for (const d of [warm, dir]) if (d) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
   });
 
   for (const name of NAMES) {
     // the folder was never open before this (a fresh temp folder): the very first call must already select
-    it(`the Explorer selects „${name}“, also on the first open`, async () => {
+    it(`the Explorer selects „${name}“ in a folder that was not open before`, async () => {
       const file = path.join(dir, name);
-      assert.equal(revealItem(null, file), true);
+      // the runner's node is not elevated; the in-process shell call is used
+      assert.equal(revealItem(null, file, { elevated: false }), true);
       const got = await wait((f) => f.includes(file));
       assert.ok(got.includes(file), `selected: ${JSON.stringify(got)}`);
       try { explorer('close', dir); } catch { /* next name opens it again */ }

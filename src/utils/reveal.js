@@ -7,8 +7,10 @@
  * reports nothing back; from the elevated process that can silently do nothing. So:
  *
  *   1. `SHOpenFolderAndSelectItems` (shell32, through koffi): opens the folder in the running Explorer and selects the
- *      very file, also when that folder was not open yet. It talks to the running Explorer, so it starts no window of
- *      its own — no Explorer with administrator rights can come from it.
+ *      very file, also when that folder was not open yet. It starts no window of its own. Only when this process is NOT
+ *      elevated: in an elevated process the call would reach the person's Explorer (lower integrity) — it can return
+ *      S_OK while nothing happens there, so there is nothing to fall back from, and parsing the path can load the
+ *      person's shell extensions into this elevated process. Both are avoided by using it only without elevation.
  *   2. If that is not available or does nothing (`hr` < 0, no koffi): `explorer.exe /select,"<file>"`. It hands the
  *      folder to the running Explorer, but a folder that was not open yet is sometimes shown without a selection.
  *   3. If even that cannot be started: Electron's showItemInFolder().
@@ -21,8 +23,11 @@
 const path = require('path');
 
 const COINIT_APARTMENTTHREADED = 0x2;
+const TOKEN_QUERY = 0x8;
+const TokenElevation = 20;
 
-let _select; // makeSelect() once (null when it cannot be loaded)
+let _select;
+let _elevated; // isElevated() once // makeSelect() once (null when it cannot be loaded)
 
 /**
  * shell32's SHOpenFolderAndSelectItems through koffi → `(winPath) => boolean` (true: the Explorer selected it), or null.
@@ -54,17 +59,46 @@ function makeSelect(koffi = null) {
 }
 
 /**
+ * Is this process running with administrator rights? koffi (advapi32) → true | false, or null when it cannot be told.
+ * @param {object} [koffi] - the koffi module (tests)
+ */
+function isElevated(koffi = null) {
+  try {
+    const k = koffi || require('koffi');
+    const kernel = k.load('kernel32.dll');
+    const adv = k.load('advapi32.dll');
+    const getProc = kernel.func('void* __stdcall GetCurrentProcess()');
+    const openTok = adv.func('bool __stdcall OpenProcessToken(void *ProcessHandle, uint32_t DesiredAccess, _Out_ void **TokenHandle)');
+    const getInfo = adv.func('bool __stdcall GetTokenInformation(void *TokenHandle, int TokenInformationClass, _Out_ void *TokenInformation, uint32_t TokenInformationLength, _Out_ uint32_t *ReturnLength)');
+    const close = kernel.func('bool __stdcall CloseHandle(void *hObject)');
+    const tok = [null];
+    if (!openTok(getProc(), TOKEN_QUERY, tok) || !tok[0]) return null;
+    try {
+      const out = [0];
+      const len = [0];
+      if (!getInfo(tok[0], TokenElevation, out, 4, len)) return null; // TOKEN_ELEVATION: DWORD TokenIsElevated
+      return out[0] !== 0;
+    } finally {
+      close(tok[0]);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Shows `file` selected in its folder → true when it was handed on.
  * @param {object} shell - Electron's shell (showItemInFolder as the last fallback)
  * @param {string} file - absolute path
  * @param {object} [o]
  * @param {string} [o.platform=process.platform]
  * @param {Function|null} [o.select] - SHOpenFolderAndSelectItems (tests); the loaded one by default
+ * @param {boolean|null} [o.elevated] - is this process elevated? (tests); detected by default
  * @param {object} [o.koffi] - koffi for makeSelect (tests)
  * @param {Function} [o.spawn] - child_process.spawn (tests)
  * @param {object} [o.log]
  */
-function revealItem(shell, file, { platform = process.platform, select, koffi = null, spawn = null, log = null } = {}) {
+function revealItem(shell, file, { platform = process.platform, select, elevated, koffi = null, spawn = null, log = null } = {}) {
   if (typeof file !== 'string' || !file) return false;
   const fallback = () => {
     if (shell && typeof shell.showItemInFolder === 'function') shell.showItemInFolder(file);
@@ -75,12 +109,15 @@ function revealItem(shell, file, { platform = process.platform, select, koffi = 
   }
   const target = path.win32.normalize(file);
 
-  // 1. SHOpenFolderAndSelectItems: selects also when the folder was not open yet
-  const sel = select !== undefined ? select : (_select !== undefined ? _select : (_select = makeSelect(koffi)));
-  try {
-    if (sel && sel(target)) return true;
-  } catch (err) {
-    if (log) log.warn(`SHOpenFolderAndSelectItems failed (${(err && err.message) || err}) – explorer.exe /select instead`);
+  // 1. SHOpenFolderAndSelectItems — only in a process that is not elevated (see the note at the top)
+  const elev = elevated !== undefined ? elevated : (_elevated !== undefined ? _elevated : (_elevated = isElevated(koffi)));
+  if (elev === false) {
+    const sel = select !== undefined ? select : (_select !== undefined ? _select : (_select = makeSelect(koffi)));
+    try {
+      if (sel && sel(target)) return true;
+    } catch (err) {
+      if (log) log.warn(`SHOpenFolderAndSelectItems failed (${(err && err.message) || err}) – explorer.exe /select instead`);
+    }
   }
 
   // 2. explorer.exe /select (a path cannot contain a quotation mark; Node sets its own only around spaces)
@@ -120,4 +157,4 @@ function explorerShell(shell, opts = {}) {
   });
 }
 
-module.exports = { revealItem, explorerShell, makeSelect };
+module.exports = { revealItem, explorerShell, makeSelect, isElevated };
