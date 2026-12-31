@@ -1,0 +1,72 @@
+name: VPN service (trial)
+
+# Versuch: ein kleiner Dienst für das VPN (vpn-service/, Rust). Wird nicht ausgeliefert, läuft nur auf diesem Zweig.
+#   - Linux: Format, Clippy, Tests der Aufträge und der Konfiguration.
+#   - Windows: der Dienst mit einem echten Tunnel zu einer Gegenstelle auf demselben Rechner (test/vpn-service.win.test.js).
+
+on:
+  push:
+    branches: [versuch/vpn-dienst]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vpn-service-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  linux:
+    name: vpn-service (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: vpn-service
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  windows:
+    name: vpn-service (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GC_PAT }}
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Clippy
+        shell: bash
+        working-directory: vpn-service
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Build
+        shell: bash
+        working-directory: vpn-service
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked
+      - name: The service
+        run: node --test --test-concurrency=1 test/vpn-service.win.test.js
+        timeout-minutes: 30
+        env:
+          GC_VPN_SERVICE: '1'
+          GC_VPN_BIN: ${{ github.workspace }}\vpn-service\target\release

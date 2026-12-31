@@ -1,0 +1,392 @@
+'use strict';
+
+// The trial of the service for the VPN (vpn-service/, not shipped) on a real Windows: only with GC_VPN_SERVICE=1, elevated.
+// It registers the service, makes an account without administrator rights, and needs Go for the other end of the tunnel
+// (test/fixtures/wg-peer, on this machine). While the kill switch is on, this machine has no network, each time for seconds.
+//
+// The tests say what has to be so. What is only to be found out is printed as „RESULT …“.
+
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const dns = require('node:dns').promises;
+const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+
+const skip = process.platform !== 'win32' ? 'Windows only' : process.env.GC_VPN_SERVICE !== '1' ? 'set GC_VPN_SERVICE=1 (elevated)' : false;
+const SERVICE = 'GcVpnVersuch';
+const PIPE = '\\\\.\\pipe\\GateControl VPN Versuch';
+const HOME = 'C:\\Program Files\\GateControl VPN Versuch';
+const EXE = path.join(HOME, 'gc-vpn-service.exe');
+const CLIENT = path.join(HOME, 'gc-vpn-client.exe');
+const DLL = path.join(HOME, 'wireguard.dll');
+const DATA = path.join(HOME, 'data');
+const PERSON = 'gcvpnperson';
+const ACCESS_DENIED = 5;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const hex = (b64) => Buffer.from(b64, 'base64').toString('hex');
+const result = (name, value) => console.log(`RESULT ${name}: ${typeof value === 'string' ? value : JSON.stringify(value)}`);
+const run = (file, args, opts = {}) => execFileSync(file, args, { encoding: 'utf8', ...opts });
+const sc = (...args) => spawnSync('sc.exe', args, { encoding: 'utf8' });
+const powershell = (script, env = {}) => run('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'; ${script}`], { env: { ...process.env, ...env } });
+
+function keyPair() {
+  const { d, x } = crypto.generateKeyPairSync('x25519').privateKey.export({ format: 'jwk' });
+  return { privateKey: Buffer.from(d, 'base64url').toString('base64'), publicKey: Buffer.from(x, 'base64url').toString('base64') };
+}
+
+/** One order through the pipe, with the rights of the runner (administrator). */
+const order = (o) => JSON.parse(run(CLIENT, ['order', typeof o === 'string' ? o : JSON.stringify(o)]));
+
+function echo(host, bytes = 64 * 1024, timeout = 20000) {
+  const body = crypto.randomBytes(bytes);
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host, port: 8080, method: 'POST', agent: false, signal: AbortSignal.timeout(timeout) }, (res) => {
+      const parts = [];
+      res.on('data', (d) => parts.push(d)).on('end', () => resolve(Buffer.concat(parts).equals(body))).on('error', reject);
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+async function echoes(host, withinMs = 20000) {
+  const t = Date.now();
+  for (;;) {
+    try { return await echo(host, 1024, 3000); } catch (err) { if (Date.now() - t > withinMs) return err.code || err.name; await sleep(300); }
+  }
+}
+
+describe('service for the VPN (trial)', { skip }, () => {
+  let tmp;
+  let peerProc;
+  let tunnelAddress;
+  let outside;
+  const password = `${crypto.randomBytes(12).toString('hex')}aA1!`;
+
+  /** A connection out of this machine: 'open', or why not. */
+  const reach = () => new Promise((resolve) => {
+    const s = net.connect({ host: outside, port: 443 });
+    s.setTimeout(4000, () => { s.destroy(); resolve('timeout'); });
+    s.once('connect', () => { s.destroy(); resolve('open'); }).once('error', (e) => resolve(e.code));
+  });
+
+  /** A program as the person: its output. `args` as one command line. */
+  function asPerson(exe, args) {
+    const out = path.join(tmp, `out-${crypto.randomUUID()}`);
+    powershell(
+      `$c = [pscredential]::new('${PERSON}', (ConvertTo-SecureString $env:GC_PW -AsPlainText -Force))
+       $p = Start-Process -FilePath $env:GC_EXE -ArgumentList $env:GC_ARGS -Credential $c -WorkingDirectory "$env:SystemRoot\\System32" -LoadUserProfile -WindowStyle Hidden -PassThru -RedirectStandardOutput $env:GC_OUT -RedirectStandardError "$env:GC_OUT.err"
+       if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'the process of the person did not end' }`,
+      { GC_PW: password, GC_EXE: exe, GC_ARGS: args, GC_OUT: out },
+    );
+    const err = fs.readFileSync(`${out}.err`, 'utf8').trim();
+    if (err) console.log(`[person] ${err}`);
+    return fs.readFileSync(out, 'utf8').trim();
+  }
+  const orderAsPerson = (o) => JSON.parse(asPerson(CLIENT, `order "${JSON.stringify(o).replaceAll('"', '\\"')}"`));
+
+  const query = () => {
+    const out = sc('queryex', SERVICE).stdout || '';
+    return { state: Number(/STATE\s*:\s*(\d)/.exec(out)?.[1] || 0), pid: Number(/PID\s*:\s*(\d+)/.exec(out)?.[1] || 0), exit: Number(/WIN32_EXIT_CODE\s*:\s*(\d+)/.exec(out)?.[1] || 0) };
+  };
+  async function until(state, ms = 60000) {
+    const t = Date.now();
+    for (;;) {
+      const q = query();
+      if (q.state === state) return q;
+      if (Date.now() - t > ms) throw new Error(`service: ${JSON.stringify(q)} instead of ${state}`);
+      await sleep(200);
+    }
+  }
+  /** → null, or why it does not run */
+  async function start() {
+    const r = sc('start', SERVICE);
+    if (r.status !== 0) return `start ${r.status}`;
+    for (let i = 0; i < 300; i++) {
+      const q = query();
+      if (q.state === 4) return null;
+      if (q.state === 1) return `ended ${q.exit}`;
+      await sleep(200);
+    }
+    return 'does not start';
+  }
+  async function stop() {
+    if (query().state === 1 || query().state === 0) return;
+    sc('stop', SERVICE);
+    await until(1);
+  }
+  const clean = () => {
+    run(EXE, ['--unblock']);
+    fs.rmSync(path.join(DATA, 'state.json'), { force: true });
+  };
+  async function withoutDriver() {
+    for (let i = 0; i < 10 && run(CLIENT, ['driver', DLL]).trim() !== '0'; i++) { run(CLIENT, ['delete-driver', DLL]); await sleep(500); }
+    assert.equal(run(CLIENT, ['driver', DLL]).trim(), '0', 'no driver loaded');
+  }
+  /** Everything the service is for, once: where it stops, or 'ok'. */
+  async function cycle() {
+    const why = await start();
+    if (why) return why;
+    const say = (what, a) => `${what}: ${a.step} ${a.code}${a.log?.length ? ` [${a.log.slice(-4).join(' | ')}]` : ''}`;
+    try {
+      const c = order({ order: 'connect' });
+      if (!c.ok) return say('connect', c);
+      const e = await echoes(tunnelAddress);
+      if (e !== true) return `tunnel: ${e}`;
+      const k = order({ order: 'killswitch', on: true });
+      if (!k.ok) return say('killswitch', k);
+      const blocked = await reach();
+      const through = await echoes(tunnelAddress);
+      const off = order({ order: 'killswitch', on: false });
+      if (!off.ok) return say('killswitch off', off);
+      if (blocked === 'open' || through !== true) return `killswitch: outside ${blocked}, tunnel ${through}`;
+      const d = order({ order: 'disconnect' });
+      return d.ok ? 'ok' : say('disconnect', d);
+    } catch (err) {
+      return `pipe: ${String(err.message).slice(0, 200)}`;
+    } finally {
+      await stop();
+      clean();
+    }
+  }
+
+  before(async () => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gc-vpn-'));
+    outside = (await dns.lookup('github.com', { family: 4 })).address;
+    assert.equal(await reach(), 'open', 'this machine has a network');
+    const peerExe = path.join(tmp, 'wg-peer.exe');
+    run('go', ['build', '-o', peerExe, '.'], { cwd: path.join(__dirname, 'fixtures', 'wg-peer') });
+
+    fs.mkdirSync(DATA, { recursive: true });
+    for (const f of ['gc-vpn-service.exe', 'gc-vpn-client.exe']) fs.copyFileSync(path.join(process.env.GC_VPN_BIN, f), path.join(HOME, f));
+    fs.copyFileSync(path.join(__dirname, '..', 'resources', 'bin', 'wireguard.dll'), DLL);
+    run('icacls', [DATA, '/inheritance:r', '/grant', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F']);
+
+    const [server, client] = [keyPair(), keyPair()];
+    const psk = crypto.randomBytes(32).toString('base64');
+    tunnelAddress = '10.98.7.1';
+    peerProc = spawn(peerExe, [], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const port = await new Promise((resolve, reject) => {
+      let out = '';
+      peerProc.once('error', reject).once('exit', (code) => reject(new Error(`peer ended: ${code}`)));
+      peerProc.stdout.on('data', (d) => { out += d; if (out.includes('\n')) resolve(JSON.parse(out).port); });
+      peerProc.stdin.write(`${JSON.stringify({ privateKey: hex(server.privateKey), clientPublicKey: hex(client.publicKey), presharedKey: hex(psk), address: tunnelAddress, clientAddress: '10.98.7.2' })}\n`);
+    });
+    fs.writeFileSync(path.join(DATA, 'tunnel.conf'), [
+      '[Interface]', `PrivateKey = ${client.privateKey}`, 'Address = 10.98.7.2/24', `DNS = ${tunnelAddress}`, '',
+      '[Peer]', `PublicKey = ${server.publicKey}`, `PresharedKey = ${psk}`, 'AllowedIPs = 10.98.7.0/24', `Endpoint = 127.0.0.1:${port}`, 'PersistentKeepalive = 25', '',
+    ].join('\n'));
+
+    powershell(`New-LocalUser -Name '${PERSON}' -Password (ConvertTo-SecureString $env:GC_PW -AsPlainText -Force) | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member '${PERSON}'`, { GC_PW: password });
+    const c = sc('create', SERVICE, 'binPath=', `"${EXE}"`, 'start=', 'demand', 'obj=', 'LocalSystem');
+    assert.equal(c.status, 0, c.stdout);
+    await withoutDriver();
+  });
+
+  after(async () => {
+    if (!tmp) return;
+    try { await stop(); } catch (e) { console.log(e.message); }
+    if (fs.existsSync(EXE)) spawnSync(EXE, ['--unblock'], { stdio: 'inherit' });
+    sc('delete', SERVICE);
+    peerProc?.kill();
+    spawnSync('net', ['user', PERSON, '/delete']);
+  });
+
+  it('connects, carries data, disconnects; the first time with the driver', async () => {
+    assert.equal(await start(), null);
+    assert.equal(order({ order: 'status' }).tunnel, false);
+    const t = Date.now();
+    const c = order({ order: 'connect' });
+    result('connect with the driver, ms', Date.now() - t);
+    assert.ok(c.ok, JSON.stringify(c));
+    assert.equal(await echo(tunnelAddress, 4 * 1024 * 1024), true);
+    const s = order({ order: 'status' });
+    assert.ok(s.handshake && s.tx > 4e6 && s.rx > 4e6, JSON.stringify(s));
+    assert.equal(order({ order: 'disconnect' }).tunnel, false);
+    const again = Date.now();
+    assert.ok(order({ order: 'connect' }).ok);
+    result('connect again, ms', Date.now() - again);
+    assert.equal(await echoes(tunnelAddress), true);
+  });
+
+  it('kill switch: nothing but the tunnel gets out, off again as before', async () => {
+    const firewall = () => powershell('Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction | ConvertTo-Json -Compress; (Get-NetFirewallRule).Count');
+    const was = firewall();
+    try {
+      assert.ok(order({ order: 'killswitch', on: true }).ok);
+      assert.equal(await reach(), 'EACCES');
+      assert.equal(await echoes(tunnelAddress), true, 'the tunnel works');
+      order({ order: 'disconnect' });
+      assert.equal(await reach(), 'EACCES', 'also without the tunnel');
+      assert.ok(order({ order: 'connect' }).ok, 'and it can be made again');
+      assert.equal(await echoes(tunnelAddress), true);
+    } finally {
+      assert.ok(order({ order: 'killswitch', on: false }).ok);
+    }
+    assert.equal(await reach(), 'open');
+    assert.equal(firewall(), was, 'settings and rules of the Windows firewall are untouched');
+  });
+
+  it('crash: stays blocked, the service comes back with tunnel and kill switch', async () => {
+    assert.equal(sc('failure', SERVICE, 'reset=', '60', 'actions=', 'restart/1000/restart/1000/restart/1000').status, 0);
+    order({ order: 'connect' });
+    assert.ok(order({ order: 'killswitch', on: true }).ok);
+    try {
+      const { pid } = query();
+      const t = Date.now();
+      run('taskkill', ['/F', '/PID', String(pid)]);
+      const seen = [];
+      for (;;) {
+        seen.push(await reach());
+        const q = query();
+        if (q.state === 4 && q.pid !== pid) break;
+        assert.ok(Date.now() - t < 60000, 'the service is back');
+        await sleep(100);
+      }
+      seen.push(await reach());
+      assert.deepEqual([...new Set(seen)], ['EACCES'], 'never open');
+      assert.equal(await echoes(tunnelAddress), true, 'the tunnel is back');
+      result('after a crash: tunnel back, ms', Date.now() - t);
+      const s = order({ order: 'status' });
+      assert.ok(s.tunnel && s.killswitch, JSON.stringify(s));
+      // the service ends and is gone: still blocked, until the way out lifts it without the service
+      await stop();
+      assert.equal(await reach(), 'EACCES', 'the service was stopped');
+      run(EXE, ['--unblock']);
+      assert.equal(await reach(), 'open', '--unblock');
+    } finally {
+      clean();
+    }
+    sc('failure', SERVICE, 'reset=', '0', 'actions=', '');
+  });
+
+  it('orders: only the known ones, no more than fits, nobody holds the pipe for long', async () => {
+    assert.equal(await start(), null);
+    for (const bad of ['{}', 'x', '{"order":"run"}', '{"order":"status","path":"C:\\\\x"}', '{"order":"connect","config":"[Interface]"}', '{"order":"killswitch","on":1}']) {
+      assert.deepEqual(order(bad), { ok: false, refused: 'invalid' }, bad);
+    }
+    for (const n of ['1025', '4096', '5000000']) {
+      const a = JSON.parse(run(CLIENT, ['big', n]));
+      // a very long one: the service answers and closes while the other side still writes
+      assert.ok(a.refused === 'too_long' || a.error, `${n}: ${JSON.stringify(a)}`);
+      result(`order of ${n} bytes`, a);
+    }
+    const holder = spawn(CLIENT, ['hold', '4', '15'], { stdio: ['ignore', 'pipe', 'inherit'] });
+    await new Promise((r) => { holder.stdout.once('data', (d) => { result('silent connections held', String(d).trim()); r(); }); });
+    const t = Date.now();
+    assert.ok('ok' in order({ order: 'status' }), 'answers although somebody holds every instance');
+    result('answer while somebody holds every instance, ms', Date.now() - t);
+    assert.ok(Date.now() - t < 9000);
+    holder.kill();
+    const answers = Array.from({ length: 32 }, () => order({ order: 'disconnect' }));
+    assert.ok(answers.some((a) => a.refused === 'too_many'), 'a limit for each minute');
+    assert.ok(!('refused' in order({ order: 'status' })));
+    assert.ok(!('refused' in orderAsPerson({ order: 'disconnect' })), 'the limit is for each account');
+    await stop();
+  });
+
+  it('an account without administrator rights: may give orders, nothing else', async () => {
+    assert.equal(await start(), null);
+    assert.ok(orderAsPerson({ order: 'connect' }).ok);
+    assert.equal(await echoes(tunnelAddress), true);
+    assert.ok(orderAsPerson({ order: 'killswitch', on: true }).ok);
+    try {
+      const a = JSON.parse(asPerson(CLIENT, `attempts "${HOME}"`));
+      result('attempts of the person', a);
+      assert.equal(a.service_pid, null, 'it can check who the service is');
+      delete a.service_pid;
+      for (const [what, code] of Object.entries(a)) assert.equal(code, ACCESS_DENIED, what);
+      assert.equal(await reach(), 'EACCES', 'the kill switch is still on');
+    } finally {
+      assert.ok(orderAsPerson({ order: 'killswitch', on: false }).ok);
+    }
+    const n = JSON.parse(run(CLIENT, ['network'], { input: `${PERSON}\n${password}\n` }));
+    assert.equal(n.error, ACCESS_DENIED, `signed in from the network: ${JSON.stringify(n)}`);
+    await stop();
+  });
+
+  it('what of today’s app works without administrator rights', async () => {
+    assert.equal(await start(), null);
+    const script = path.join(__dirname, 'fixtures', 'vpn-service-person.js');
+    result('administrator', run(process.execPath, [script, PIPE]).trim());
+    result('person', asPerson(process.execPath, `"${script}" "${PIPE}"`));
+    await stop();
+    clean();
+  });
+
+  it('which privileges the service needs', async () => {
+    const all = ['AssignPrimaryToken', 'Audit', 'Backup', 'CreateGlobal', 'CreatePagefile', 'CreatePermanent', 'CreateSymbolicLink', 'Debug', 'Impersonate', 'IncreaseBasePriority', 'IncreaseQuota',
+      'IncreaseWorkingSet', 'LoadDriver', 'LockMemory', 'ManageVolume', 'ProfileSingleProcess', 'Restore', 'Security', 'Shutdown', 'SystemEnvironment', 'SystemProfile', 'Systemtime', 'TakeOwnership',
+      'Tcb', 'TimeZone', 'Undock'].map((n) => `Se${n}Privilege`);
+    const keep = async (names) => {
+      const r = sc('privs', SERVICE, ['SeChangeNotifyPrivilege', ...names].join('/'));
+      assert.equal(r.status, 0, r.stdout);
+      await withoutDriver();
+      return cycle();
+    };
+    assert.equal(await keep(all), 'ok', 'with all of them');
+    let need = all;
+    const none = await keep([]);
+    result('none but SeChangeNotifyPrivilege', none);
+    if (none === 'ok') need = [];
+    else {
+      for (const name of all) {
+        const without = need.filter((n) => n !== name);
+        const r = await keep(without);
+        if (r === 'ok') need = without; else result(`without ${name}`, r);
+      }
+      assert.equal(await keep(need), 'ok');
+    }
+    result('privileges needed', need);
+    // with the driver already there
+    assert.equal(sc('privs', SERVICE, 'SeChangeNotifyPrivilege').status, 0);
+    result('none, driver already loaded', await cycle());
+    assert.equal(sc('privs', SERVICE, ['SeChangeNotifyPrivilege', ...need].join('/')).status, 0);
+  });
+
+  it('does a weaker account do?', async () => {
+    const virtual = `NT SERVICE\\${SERVICE}`;
+    const group = (sid, verb) => powershell(`${verb}-LocalGroupMember -SID '${sid}' -Member '${virtual}'`);
+    const variants = [
+      ['LocalSystem, SID restricted', 'LocalSystem', 'restricted'],
+      ['NetworkService', 'NT AUTHORITY\\NetworkService'],
+      ['LocalService', 'NT AUTHORITY\\LocalService'],
+      ['own account', virtual],
+      ['own account, Network Configuration Operators', virtual, 'unrestricted', 'S-1-5-32-556'],
+      ['own account, Administrators', virtual, 'unrestricted', 'S-1-5-32-544'],
+    ];
+    for (const [name, account, sidType = 'unrestricted', member] of variants) {
+      sc('delete', SERVICE);
+      let c;
+      for (let i = 0; i < 20; i++) {
+        c = sc('create', SERVICE, 'binPath=', `"${EXE}"`, 'start=', 'demand', 'obj=', account, ...(account === 'LocalSystem' ? [] : ['password=', '']));
+        if (c.status === 0) break;
+        await sleep(500);
+      }
+      assert.equal(c.status, 0, `${name}: ${c.stdout}`);
+      sc('sidtype', SERVICE, sidType);
+      run('icacls', [DATA, '/grant', `${virtual}:(OI)(CI)M`]);
+      if (member) group(member, 'Add');
+      try {
+        await withoutDriver();
+        result(`${name}, first time`, await cycle());
+        // the installer has put the driver there: once as LocalSystem, then this account
+        const as = (who) => assert.equal(sc('config', SERVICE, 'obj=', who, ...(who === 'LocalSystem' ? [] : ['password=', ''])).status, 0);
+        as('LocalSystem');
+        sc('sidtype', SERVICE, 'unrestricted');
+        assert.equal(await cycle(), 'ok');
+        as(account);
+        sc('sidtype', SERVICE, sidType);
+        result(`${name}, driver already installed`, await cycle());
+      } finally {
+        if (member) group(member, 'Remove');
+      }
+    }
+  });
+});
