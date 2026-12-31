@@ -1,0 +1,145 @@
+//! `run` auf jedem System: Auswählen, Lesen, Speichern, falsche Aufträge.
+
+mod common;
+use common::{temp, Client};
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+
+fn client(downloads: &Path) -> Client {
+    let mut c = Client::start(Path::new(env!("CARGO_BIN_EXE_gc-files-helper")), &["run"], &[("GC_TEST_DOWNLOADS", downloads)]);
+    assert_eq!(c.event()["event"], "ready");
+    c
+}
+
+#[cfg(unix)]
+fn link(to: &Path, at: &Path) {
+    std::os::unix::fs::symlink(to, at).unwrap();
+}
+#[cfg(windows)]
+fn link(to: &Path, at: &Path) {
+    // Junction: braucht anders als ein Symlink keine Rechte
+    let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(plain(at)).arg(plain(to)).status().unwrap();
+    assert!(ok.success());
+}
+#[cfg(windows)]
+fn plain(p: &Path) -> String {
+    p.to_string_lossy().trim_start_matches(r"\\?\").to_string()
+}
+
+#[test]
+fn choose_and_read() {
+    let d = temp("choose");
+    let out = temp("aussen");
+    fs::write(out.join("geheim.txt"), "geheim").unwrap();
+    fs::create_dir_all(d.join("web/css")).unwrap();
+    fs::create_dir(d.join("web/leer")).unwrap();
+    fs::write(d.join("web/index.html"), "<p>").unwrap();
+    fs::write(d.join("web/css/a.css"), "a{}").unwrap();
+    link(&out, &d.join("web/raus"));
+    let mut c = client(&d);
+    let (items, last) = c.choose(&[&d.join("web")]);
+    let seen: Vec<String> = items
+        .iter()
+        .map(|i| {
+            format!(
+                "{}:{}",
+                i["folders"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect::<Vec<_>>().join("/"),
+                i["name"].as_str().unwrap_or("-")
+            )
+        })
+        .collect();
+    assert_eq!(seen, ["web/css:a.css", "web:index.html", "web/leer:-"]);
+    assert_eq!(last["skipped"]["links"], json!(["web/raus"]));
+    // kein Pfad in der Antwort
+    assert!(!json!(items).to_string().contains("gcfh-"));
+
+    let n = items[1]["n"].clone();
+    assert_eq!(c.ask(json!({ "op": "read", "n": n, "at": 0, "len": 1 }))["error"], "invalid", "erst öffnen");
+    assert_eq!(c.ask(json!({ "op": "open", "n": n }))["size"], 3);
+    assert_eq!(c.all(json!({ "op": "read", "n": n, "at": 1, "len": 2 }), None).1, b"p>");
+    assert_eq!(c.ask(json!({ "op": "read", "n": n, "at": 1, "len": 9 }))["error"], "local_changed");
+    assert_eq!(c.ask(json!({ "op": "close", "n": n }))["same"], true);
+
+    // geändert, während gelesen wird, und danach gar nicht mehr zu öffnen
+    c.ask(json!({ "op": "open", "n": n }));
+    fs::write(d.join("web/index.html"), "<p>mehr").unwrap();
+    assert_eq!(c.ask(json!({ "op": "close", "n": n }))["same"], false);
+    assert_eq!(c.ask(json!({ "op": "open", "n": n }))["error"], "local_changed");
+    // gegen einen Ordner mit einer gleichnamigen Datei getauscht
+    let css = items[0]["n"].clone();
+    fs::write(out.join("a.css"), "a{}").unwrap();
+    fs::rename(d.join("web/css"), d.join("weg")).unwrap();
+    link(&out, &d.join("web/css"));
+    assert_eq!(c.ask(json!({ "op": "open", "n": css }))["error"], "local_changed");
+    c.end();
+}
+
+#[test]
+fn a_chosen_link_says_where_it_leads() {
+    let d = temp("link");
+    let out = temp("ziel");
+    fs::write(out.join("x.txt"), "x").unwrap();
+    link(&out, &d.join("l"));
+    let mut c = client(&d);
+    let (items, _) = c.choose(&[&d.join("l")]);
+    assert_eq!(items.len(), 1);
+    assert!(items[0]["link"].as_str().unwrap().contains("ziel"), "{items:?}");
+    fs::write(d.join("y"), "y").unwrap();
+    assert!(c.choose(&[&d.join("y")]).0[0]["link"].is_null());
+    c.end();
+}
+
+#[test]
+fn wrong_orders() {
+    let d = temp("falsch");
+    let mut c = client(&d);
+    for v in [
+        json!({ "op": "exec" }),
+        json!({}),
+        json!({ "op": "choose", "paths": [] }),
+        json!({ "op": "choose", "paths": ["relativ.txt"] }),
+        json!({ "op": "choose", "paths": [1] }),
+        json!({ "op": "open", "n": 99 }),
+        json!({ "op": "open", "n": -1 }),
+        json!({ "op": "read", "n": 1, "at": 0, "len": 1u64 << 40 }),
+        json!({ "op": "show", "n": 1 }),
+        json!({ "op": "finish", "n": 1, "name": "x" }),
+    ] {
+        assert_eq!(c.ask(v.clone())["error"], "invalid", "{v}");
+    }
+    let (_, last) = c.choose(&[&d.join("gibt es nicht")]);
+    assert_eq!(last["skipped"]["denied"], json!(["gibt es nicht"]));
+    // ein Rahmen, der zu lang ist: Schluss
+    use std::io::Write;
+    c.i.as_mut().unwrap().write_all(&u32::MAX.to_le_bytes()).unwrap();
+    assert!(c.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn save_and_drop() {
+    let d = temp("save").join("Downloads");
+    let mut c = client(&d);
+    assert!(c.save("a.txt", b"eins")["error"].is_null());
+    fs::write(d.join("b.txt"), "alt").unwrap();
+    let victim = temp("opfer").join("x");
+    link(&victim, &d.join("c.txt"));
+    let b = c.ask(json!({ "op": "begin" }));
+    for taken in ["a.txt", "b.txt", "c.txt"] {
+        assert_eq!(c.ask(json!({ "op": "finish", "n": b["n"], "name": taken }))["taken"], true, "{taken}");
+    }
+    for bad in ["../x", "a/b", "a:b", "", "x."] {
+        assert_eq!(c.ask(json!({ "op": "finish", "n": b["n"], "name": bad }))["error"], "invalid", "{bad}");
+    }
+    c.ask(json!({ "op": "drop", "n": b["n"] }));
+    assert_eq!(fs::read(d.join("a.txt")).unwrap(), b"eins");
+    assert_eq!(fs::read(d.join("b.txt")).unwrap(), b"alt");
+    assert!(!victim.exists());
+    // Client weg, mitten im Speichern: nichts bleibt
+    c.ask(json!({ "op": "begin" }));
+    c.end();
+    let mut left: Vec<_> = fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["a.txt", "b.txt", "c.txt"]);
+}

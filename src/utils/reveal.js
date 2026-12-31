@@ -41,7 +41,9 @@ function revealItem(shell, file, { platform = process.platform, spawn = null, lo
   try {
     const run = spawn || require('child_process').spawn;
     // two arguments: Node quotes the path (spaces); explorer.exe takes `/select, "C:\…\file"`
-    const child = run('explorer.exe', ['/select,', target], { detached: true, stdio: 'ignore', windowsHide: false });
+    // a comma would end the path for explorer.exe: then in quotes, which no path of Windows can contain
+    const comma = target.includes(',') && !target.includes('"');
+    const child = run('explorer.exe', comma ? [`/select,"${target}"`] : ['/select,', target], { detached: true, stdio: 'ignore', windowsHide: false, ...(comma ? { windowsVerbatimArguments: true } : {}) });
     if (child && typeof child.on === 'function') {
       child.on('error', (err) => {
         if (log) log.warn(`explorer.exe could not be started (${err.code || err.message}) – showItemInFolder instead`);

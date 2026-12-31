@@ -1,7 +1,7 @@
 'use strict';
 
-// Files of SSH sessions: the side of this PC (utils/remote-files.js) in a temp folder, and RemoteFiles with the real
-// ApiClient against the test server (fixtures/files-server.js) — the ref only in the header, parts, going on after a
+// Files of SSH sessions: names for Windows (utils/remote-files.js), and RemoteFiles with the real ApiClient against the
+// test server (fixtures/files-server.js) and a helper for the files of the PC (fixtures/user-files-fake.js) — the ref only in the header, parts, going on after a
 // break and a lost answer, stopping, withdrawal, downloads under a provisional name, nothing of it in the log.
 
 const { describe, it, afterEach } = require('node:test');
@@ -14,7 +14,8 @@ const ApiClient = require('../src/services/api-client');
 const RemoteFiles = require('../src/services/remote-files');
 const RemoteTerm = require('../src/services/remote-term');
 const local = require('../src/utils/remote-files');
-const { dropWorks, levelIn } = require('../src/utils/integrity');
+const UserFiles = require('../src/services/user-files');
+const { options } = require('./fixtures/user-files-fake');
 const { termServer } = require('./fixtures/term-server');
 const { enc } = require('./fixtures/files-server');
 
@@ -29,7 +30,7 @@ function tempDir() {
 const code = (c) => (e) => { assert.equal(e.code, c); return true; };
 const MiB = 1024 * 1024;
 
-async function setup(o) {
+async function setup(o, fake) {
   const srv = await termServer();
   const f = srv.withFiles(o);
   const lines = [];
@@ -37,15 +38,16 @@ async function setup(o) {
   const apiClient = new ApiClient(srv.url, 'gc_token', log, null, { clientType: 'pro' });
   const downloads = path.join(tempDir(), 'Downloads');
   // the waits after a break run 200× faster; the limit for „nothing moves“ stays as it is
-  const rf = new RemoteFiles({ apiClient, downloads: () => downloads, log, setTimer: (fn, ms) => setTimeout(fn, ms > 100000 ? ms : ms / 200) });
-  cleanups.push(async () => { rf.closeAll(); await srv.close(); });
+  const userFiles = new UserFiles({ ...options(downloads, fake), log });
+  const rf = new RemoteFiles({ apiClient, userFiles, log, setTimer: (fn, ms) => setTimeout(fn, ms > 100000 ? ms : ms / 200) });
+  cleanups.push(async () => { rf.closeAll(); userFiles.stop(); await srv.close(); });
   const id = await rf.ticket(2);
-  return { srv, f, rf, id, lines, downloads, apiClient, log };
-}
-async function chosen(name, data) {
-  const p = path.join(tempDir(), name);
-  fs.writeFileSync(p, data);
-  return (await local.collect([p])).items[0];
+  const chosen = async (name, data) => {
+    const p = path.join(tempDir(), name);
+    fs.writeFileSync(p, data);
+    return Object.assign((await userFiles.choose([p])).items[0], { test: p });
+  };
+  return { srv, f, rf, id, lines, downloads, apiClient, log, chosen };
 }
 const begin = async (rf, id, name, size) => (await rf.act(id, { op: 'upload', dir: enc('/home/demo'), name, size, taken: 'ask' })).upload;
 
@@ -75,7 +77,7 @@ describe('names for Windows', () => {
   });
 
   it('what the Explorer acts on by itself is no longer that', () => {
-    for (const s of ['x.lnk', 'x.URL', 'x.scf', 'desktop.ini', 'Desktop.INI', 'x.library-ms', 'x.{20D04FE0-3AEA-1069-A2D8-08002B30309D}']) assert.equal(n(s), s + '.download');
+    for (const s of ['x.lnk', 'x.URL', 'x.scf', 'x.website', 'x.appref-ms', 'x.theme', 'x.deskthemepack', 'desktop.ini', 'Desktop.INI', 'x.library-ms', 'x.{20D04FE0-3AEA-1069-A2D8-08002B30309D}']) assert.equal(n(s), s + '.download');
     assert.equal(n('setup.exe'), 'setup.exe', 'a program stays one: Windows asks because of the mark');
   });
 
@@ -89,126 +91,9 @@ describe('names for Windows', () => {
   });
 });
 
-describe('what the person chose', () => {
-  it('folders with everything in them; links are named, not followed', async () => {
-    const d = tempDir();
-    const outside = tempDir();
-    fs.writeFileSync(path.join(outside, 'geheim.txt'), 'geheim');
-    fs.mkdirSync(path.join(d, 'web', 'css'), { recursive: true });
-    fs.mkdirSync(path.join(d, 'web', 'leer'));
-    fs.writeFileSync(path.join(d, 'web', 'index.html'), '<p>');
-    fs.writeFileSync(path.join(d, 'web', 'css', 'a.css'), 'a{}');
-    fs.symlinkSync(outside, path.join(d, 'web', 'raus'), 'junction');
-    if (process.platform !== 'win32') fs.symlinkSync(path.join(outside, 'geheim.txt'), path.join(d, 'web', 'css', 'link.css'));
-    const r = await local.collect([path.join(d, 'web')]);
-    assert.deepEqual(r.items.map((i) => [i.folders.join('/'), i.name]), [['web/css', 'a.css'], ['web', 'index.html'], ['web/leer', null]]);
-    assert.deepEqual(r.skipped.links, process.platform === 'win32' ? ['web/raus'] : ['web/css/link.css', 'web/raus']);
-  });
-
-  it('too many: nothing is taken; no relative path', async () => {
-    const d = tempDir();
-    for (let i = 0; i < 5; i++) fs.writeFileSync(path.join(d, `f${i}`), '');
-    await assert.rejects(local.collect([d], { max: 4 }), code('too_many'));
-    await assert.rejects(local.collect(['f1']), code('invalid'));
-  });
-
-  it('swapped or written to after it was chosen: not read', async () => {
-    const d = tempDir();
-    const secret = path.join(tempDir(), 'x.txt');
-    fs.writeFileSync(secret, 'abc');
-    fs.mkdirSync(path.join(d, 'o'));
-    fs.writeFileSync(path.join(d, 'o', 'x.txt'), 'abc');
-    const item = async () => (await local.collect([path.join(d, 'o')])).items[0];
-    const i = await item();
-    await (await local.openChosen(i)).close();
-    fs.renameSync(path.join(d, 'o'), path.join(d, 'alt'));
-    fs.symlinkSync(path.dirname(secret), path.join(d, 'o'), 'junction');
-    await assert.rejects(local.openChosen(i), code('local_changed'));
-    fs.rmSync(path.join(d, 'o'));
-    fs.renameSync(path.join(d, 'alt'), path.join(d, 'o'));
-    fs.writeFileSync(path.join(d, 'o', 'x.txt'), 'abcd');
-    await assert.rejects(local.openChosen(i), code('local_changed'));
-    fs.rmSync(path.join(d, 'o', 'x.txt'));
-    await assert.rejects(local.openChosen(i), code('local_changed'));
-  });
-});
-
-describe('downloads folder', () => {
-  it('provisional name, marked before the first byte, then the name; taken ones get a number', async () => {
-    const d = path.join(tempDir(), 'neu');
-    const marks = [];
-    const s = new local.Saver({ dir: () => d, mark: async (f) => { marks.push([path.basename(f), fs.statSync(f).size]); return true; } });
-    fs.mkdirSync(path.join(d, 'a (2).txt'), { recursive: true });
-    fs.writeFileSync(path.join(d, 'a.txt'), 'alt');
-    const o = await s.begin();
-    await o.write(Buffer.from('neu'));
-    assert.ok(fs.readdirSync(d).some((x) => local.PART_RE.test(x)));
-    assert.match(marks[0][0], local.PART_RE);
-    assert.equal(marks[0][1], 0);
-    assert.deepEqual(await o.finish('a.txt'), { path: path.join(d, 'a (3).txt'), name: 'a (3).txt', changed: false, marked: true });
-    assert.equal(fs.readFileSync(path.join(d, 'a.txt'), 'utf8'), 'alt');
-    assert.equal(fs.readFileSync(path.join(d, 'a (3).txt'), 'utf8'), 'neu');
-    assert.equal(fs.readdirSync(d).filter((x) => local.PART_RE.test(x)).length, 0);
-  });
-
-  it('dropped: nothing stays; old leftovers of ours go, nothing else', async () => {
-    const d = tempDir();
-    const old = `gc-${'a'.repeat(24)}.gcpart`;
-    const fresh = `gc-${'b'.repeat(24)}.gcpart`;
-    for (const x of [old, fresh, 'mein.gcpart']) fs.writeFileSync(path.join(d, x), 'x');
-    const past = new Date(Date.now() - 2 * 24 * 3600 * 1000);
-    for (const x of [old, 'mein.gcpart']) fs.utimesSync(path.join(d, x), past, past);
-    const o = await new local.Saver({ dir: () => d }).begin();
-    await o.write(Buffer.from('halb'));
-    await o.drop();
-    await assert.rejects(o.finish('x'), code('stopped'));
-    assert.deepEqual(fs.readdirSync(d).sort(), [fresh, 'mein.gcpart'].sort());
-  });
-
-  it('a link with the wanted name is not written through', { skip: process.platform === 'win32' }, async () => {
-    const d = tempDir();
-    const victim = path.join(tempDir(), 'opfer');
-    fs.symlinkSync(victim, path.join(d, 'a.txt'));
-    const o = await new local.Saver({ dir: () => d }).begin();
-    await o.write(Buffer.from('x'));
-    assert.equal((await o.finish('a.txt')).name, 'a (2).txt');
-    assert.ok(!fs.existsSync(victim));
-  });
-
-  it('long folder: the whole path stays short enough for the Explorer', async () => {
-    const d = path.join(tempDir(), 'x'.repeat(100), 'y'.repeat(60));
-    const o = await new local.Saver({ dir: () => d }).begin();
-    const r = await o.finish('z'.repeat(200) + '.pdf');
-    assert.ok(r.path.length <= 259 && r.changed && r.name.endsWith('.pdf'));
-  });
-
-  it('„Downloads“ must not lead into Windows or programs', () => {
-    const env = { SystemRoot: 'C:\\Windows', ProgramFiles: 'C:\\Program Files' };
-    for (const d of ['C:\\Windows', 'c:\\windows\\System32', 'C:\\Program Files\\x', '\\\\?\\C:\\Windows\\x']) assert.equal(local.isSystemDir(d, env), true, d);
-    for (const d of ['C:\\Users\\demo\\Downloads', 'C:\\WindowsDownloads', 'D:\\Windows']) assert.equal(local.isSystemDir(d, env), false, d);
-  });
-});
-
-describe('drag and drop from the Explorer', () => {
-  it('only when the Explorer has at least the level of the app', () => {
-    const api = (mine, theirs) => ({ explorerPid: () => 5, levelOf: (p) => (p === 5 ? theirs : mine) });
-    const works = (m, t) => dropWorks({ platform: 'win32', pid: 1, api: api(m, t) });
-    assert.equal(works(0x3000, 0x2000), false);
-    assert.equal(works(0x3000, 0x3000), true);
-    assert.equal(works(0x2000, 0x2000), true);
-    assert.equal(works(0x3000, null), false);
-    assert.equal(dropWorks({ platform: 'win32', api: { explorerPid() { throw new Error('x'); } } }), false);
-    const label = Buffer.alloc(28);
-    label.set([1, 1, 0, 0, 0, 0, 0, 16], 16);
-    label.writeUInt32LE(0x3000, 24);
-    assert.equal(levelIn(label), 0x3000);
-    assert.equal(levelIn(Buffer.alloc(28)), null);
-  });
-});
-
 describe('RemoteFiles against the test server', () => {
   it('ticket, start, list; the ref only in the header and never in the log', async () => {
-    const { srv, f, rf, id, lines } = await setup({ mode: 'control', sudo: true });
+    const { srv, f, rf, id, lines, chosen } = await setup({ mode: 'control', sudo: true });
     assert.deepEqual(rf.info(id), { id, deviceId: 2, deviceName: 'pi-werkstatt', files: { mode: 'control', sudo: true } });
     f.put('/home/demo/a.txt', 'hallo');
     const s = await rf.act(id, { op: 'start' });
@@ -259,7 +144,7 @@ describe('RemoteFiles against the test server', () => {
   });
 
   it('upload in parts; a break, a lost answer and a busy server do not start it over', async () => {
-    const { f, rf, id } = await setup();
+    const { f, rf, id, chosen } = await setup();
     const data = crypto.randomBytes(5 * MiB + 77);
     const item = await chosen('film.bin', data);
     f.onPart = (n) => ({ 2: 'drop', 4: 'lose', 6: { status: 429, code: 'busy' } }[n]);
@@ -275,7 +160,7 @@ describe('RemoteFiles against the test server', () => {
   });
 
   it('the answer to the end gets lost: unsure, not sent again', async () => {
-    const { f, rf, id } = await setup();
+    const { f, rf, id, chosen } = await setup();
     const up = await begin(rf, id, 'n.txt', 3);
     await rf.send(id, { bytes: Buffer.from('abc'), upload: up });
     let n = 0;
@@ -289,7 +174,7 @@ describe('RemoteFiles against the test server', () => {
   });
 
   it('stopped in the middle: the request ends at once', async () => {
-    const { f, rf, id } = await setup();
+    const { f, rf, id, chosen } = await setup();
     const item = await chosen('gross', Buffer.alloc(3 * MiB));
     const up = await begin(rf, id, 'gross', item.size);
     const halt = new AbortController();
@@ -303,15 +188,15 @@ describe('RemoteFiles against the test server', () => {
   });
 
   it('written to while it is sent: not finished', async () => {
-    const { f, rf, id } = await setup();
+    const { f, rf, id, chosen } = await setup();
     const item = await chosen('log', Buffer.alloc(2 * MiB));
     const up = await begin(rf, id, 'log', item.size);
-    f.onPart = (n) => { if (n === 1) fs.appendFileSync(item.path, 'mehr'); };
+    f.onPart = (n) => { if (n === 1) fs.appendFileSync(item.test, 'mehr'); };
     await assert.rejects(rf.send(id, { item, upload: up }), code('local_changed'));
   });
 
   it('withdrawn: what runs ends, nothing more goes out, no way back', async () => {
-    const { f, rf, id } = await setup();
+    const { f, rf, id, chosen } = await setup();
     const item = await chosen('x', Buffer.alloc(3 * MiB));
     const up = await begin(rf, id, 'x', item.size);
     f.onPart = (n) => { if (n === 2) f.end(); };
@@ -324,7 +209,7 @@ describe('RemoteFiles against the test server', () => {
   });
 
   it('a device switched off is no lost connection', async () => {
-    const { f, rf, id } = await setup();
+    const { f, rf, id, chosen } = await setup();
     f.end('device_disabled');
     const item = await chosen('x', 'abc');
     await assert.rejects(rf.send(id, { item, upload: 'a'.repeat(24) }), (e) => e.code === 'device_disabled' && e.over);
@@ -332,7 +217,7 @@ describe('RemoteFiles against the test server', () => {
   });
 
   it('download: into the folder, cut off begins anew, never a half file', async () => {
-    const { f, rf, id, downloads } = await setup();
+    const { f, rf, id, downloads, chosen } = await setup();
     const data = crypto.randomBytes(2 * MiB);
     f.put('/home/demo/12:30.log', data);
     f.onDownload = (n, res, d) => {
@@ -344,8 +229,8 @@ describe('RemoteFiles against the test server', () => {
       return true;
     };
     const r = await rf.save(id, { dir: enc('/home/demo'), id: enc('12:30.log'), name: '12:30.log' });
-    assert.deepEqual([r.name, r.changed, path.dirname(r.path)], ['12_30.log', true, downloads]);
-    assert.ok(fs.readFileSync(r.path).equals(data));
+    assert.deepEqual([r.name, r.changed, r.marked, 'path' in r], ['12_30.log', true, true, false]);
+    assert.ok(fs.readFileSync(path.join(downloads, r.name)).equals(data));
     assert.deepEqual(fs.readdirSync(downloads), ['12_30.log']);
     f.downloads = 1; // the next one ends too early, without a length
     f.onDownload = (n, res, d) => { res.writeHead(200); res.write(d); setTimeout(() => res.destroy(), 20); return true; };
@@ -355,7 +240,7 @@ describe('RemoteFiles against the test server', () => {
   });
 
   it('download stopped or withdrawn: nothing stays', async () => {
-    const { f, rf, id, downloads } = await setup();
+    const { f, rf, id, downloads, chosen } = await setup();
     f.put('/home/demo/a', Buffer.alloc(MiB));
     const halt = new AbortController();
     f.onDownload = (n, res, d) => { res.writeHead(200, { 'content-length': d.length }); res.write(d.subarray(0, 1000)); if (n === 1) setTimeout(() => halt.abort(), 30); else setTimeout(() => f.end(), 30); return true; };
@@ -365,7 +250,7 @@ describe('RemoteFiles against the test server', () => {
   });
 
   it('a picture stays in the memory, at most 30 MB', async () => {
-    const { f, rf, id, downloads } = await setup();
+    const { f, rf, id, downloads, chosen } = await setup();
     f.put('/home/demo/p.png', '\x89PNG');
     assert.equal((await rf.picture(id, { dir: enc('/home/demo'), id: enc('p.png') })).length, Buffer.byteLength('\x89PNG'));
     assert.equal(f.ops.at(-1).view, true);
@@ -374,8 +259,38 @@ describe('RemoteFiles against the test server', () => {
     assert.ok(!fs.existsSync(downloads));
   });
 
+  it('more than there is room for, or without an end: stopped, nothing stays', async () => {
+    const { f, rf, id, downloads } = await setup({}, 'full'); // room for 1000 bytes
+    f.put('/home/demo/a', Buffer.alloc(5000));
+    const get = () => rf.save(id, { dir: enc('/home/demo'), id: enc('a'), name: 'a' });
+    await assert.rejects(get(), code('local_space'));
+    f.onDownload = (n, res, d) => { res.writeHead(200); res.end(d); return true; }; // says no length
+    await assert.rejects(get(), code('local_space'));
+    assert.deepEqual(fs.readdirSync(downloads), []);
+  });
+
+  it('without a helper nothing is saved or sent; list and text go on', async () => {
+    const { f, rf, id, downloads } = await setup({}, 'no_shell');
+    f.put('/home/demo/a', 'abc');
+    await assert.rejects(rf.save(id, { dir: enc('/home/demo'), id: enc('a'), name: 'a' }), code('local_helper'));
+    assert.ok(!fs.existsSync(downloads));
+    assert.equal((await rf.act(id, { op: 'text', dir: enc('/home/demo'), id: enc('a') })).text, 'abc');
+  });
+
+  it('another server or sign-in meanwhile: the ref does not go there', async () => {
+    const { f, rf, id, apiClient } = await setup();
+    const other = await termServer();
+    cleanups.push(() => other.close());
+    const g = other.withFiles({});
+    apiClient.configure(other.url, 'gc_other');
+    await assert.rejects(rf.act(id, { op: 'start' }), (e) => e.code === 'ended' && e.over);
+    rf.close(id);
+    await new Promise((r) => { setTimeout(r, 50); });
+    assert.deepEqual([f.queries.length, g.queries.length], [0, 0]);
+  });
+
   it('closed: a goodbye, then nothing', async () => {
-    const { f, rf, id } = await setup();
+    const { f, rf, id, chosen } = await setup();
     await rf.act(id, { op: 'start' });
     rf.close(id);
     for (let i = 0; i < 100 && f.ops.at(-1).op !== 'bye'; i++) await new Promise((r) => { setTimeout(r, 10); });

@@ -13,9 +13,9 @@
  *   ticket(deviceId, { confirm })     → area (its own ticket)
  *   attach({ ref, … })                → area (the ticket of a terminal)
  *   act(area, { op, … })              → the server's answer; refused: Error with code and at | left | wait
- *   send(area, { item | bytes, upload, part, root }, onProgress, signal)   all parts, goes on after a break
+ *   send(area, { item (of UserFiles) | bytes, upload, part, root }, onProgress, signal)   all parts, goes on after a break
  *   finish(area, { upload, stamp, root })                                  the upload gets its name
- *   save(area, { dir, id | download, name, root }, onProgress, signal)     → { path, name, changed } in „Downloads“
+ *   save(area, { dir, id | download, name, root }, onProgress, signal)     → { id, name, changed, marked } in „Downloads“
  *   picture(area, { dir, id, root }, onProgress, signal)                   → Buffer (at most 30 MB)
  *   close(area) · closeAll()
  *
@@ -28,7 +28,6 @@ const http = require('http');
 const https = require('https');
 const axios = require('axios');
 const MessengerApi = require('./messenger-api');
-const local = require('../utils/remote-files');
 
 const PLUGIN = '/api/v1/client/plugins/gatecontrol-remote/api/';
 const BASE = '/api/v1/client/remote/files';
@@ -46,6 +45,7 @@ const PICTURE_MAX = 30 * MiB;
 const ACT_MS = 180000; // a slow folder may take two minutes
 const STILL_MS = 330000; // the server gives a part up after 5 minutes
 const AREAS_MAX = 24;
+const SAVE_MAX = 21 * 1024 * MiB; // without a length: a ZIP has at most 20 GB, what comes beyond is no answer of ours
 
 const OPS = new Set(['start', 'root_on', 'root_off', 'bye', 'list', 'find', 'find_go', 'find_stop', 'rights', 'chmod', 'mkdir', 'folders',
   'rename', 'remove', 'paste', 'paste_go', 'paste_stop', 'has_bin', 'bin', 'bin_do', 'download', 'zip', 'text', 'upload', 'upload_finish', 'upload_cancel']);
@@ -99,18 +99,17 @@ class RemoteFiles {
   /**
    * @param {object} o
    * @param {object} o.apiClient - ApiClient / ApiClientPro (address and headers are re-read on every call)
-   * @param {() => string} o.downloads - „Downloads“ of the person signed in
+   * @param {object} [o.userFiles] - UserFiles (./user-files.js): begin() for downloads. Without it nothing is saved
    * @param {object} [o.log]
    * @param {object} [o.http] - MessengerApi-compatible transport of the plugin (tests)
-   * @param {object} [o.saver] - local.Saver (tests)
    * @param {Function} [o.setTimer] / [o.clearTimer] - the waits (tests)
    * @param {() => number} [o.now]
    */
-  constructor({ apiClient, downloads, log, http = null, saver = null, setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now }) {
+  constructor({ apiClient, userFiles = null, log, http = null, setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now }) {
     this.apiClient = apiClient;
     this.log = log || noopLog();
     this.http = http || new MessengerApi({ apiClient, log: this.log });
-    this.saver = saver || new local.Saver({ dir: downloads });
+    this.userFiles = userFiles;
     this._set = setTimer;
     this._clear = clearTimer;
     this.now = now;
@@ -138,9 +137,12 @@ class RemoteFiles {
     const f = filesOf(files);
     if (!f || typeof ref !== 'string' || !REF_RE.test(ref)) throw fault('invalid_answer');
     const id = 'files_' + crypto.randomBytes(9).toString('base64url');
-    this.areas.set(id, { ref, deviceId, deviceName: cleanName(deviceName), files: f, halt: new AbortController(), over: null });
+    this.areas.set(id, { ref, deviceId, deviceName: cleanName(deviceName), files: f, halt: new AbortController(), over: null, server: this._server() });
     return id;
   }
+
+  /** Whose server and sign-in: a ref goes nowhere else, also when the app is set up anew meanwhile. */
+  _server() { const a = this.apiClient || {}; return `${a.serverUrl || ''}\n${a.apiKey || ''}`; }
 
   info(id) {
     const a = this.areas.get(id);
@@ -175,6 +177,7 @@ class RemoteFiles {
   async _request(a, method, path, { json, bytes, params, ms = ACT_MS, stream = false, onSent = null, signal = null, last = false } = {}) {
     const api = this.apiClient;
     if (!api || !api.serverUrl || typeof api.buildHeaders !== 'function') throw fault('offline');
+    if (a.server !== this._server()) throw fault('ended');
     const halt = new AbortController();
     const from = [last ? null : a.halt.signal, signal].filter(Boolean);
     const stop = () => halt.abort();
@@ -246,7 +249,7 @@ class RemoteFiles {
   // ─── uploads ───
 
   /**
-   * All parts of an upload in turn. item: a chosen file (local.collect), or bytes: the text of the editor.
+   * All parts of an upload in turn. item: a chosen file (UserFiles.choose), or bytes: the text of the editor.
    * onProgress(sent, again): again true while it waits after a break.
    */
   async send(id, { item = null, bytes = null, upload, part = PART_MAX, root = false }, onProgress = () => {}, signal = null) {
@@ -255,18 +258,10 @@ class RemoteFiles {
     const max = Number.isSafeInteger(part) && part > 0 ? Math.min(part, PART_MAX) : PART_MAX;
     const size = item ? item.size : bytes.length;
     if (!size) return;
-    const h = item ? await local.openChosen(item) : null;
-    const buf = h ? Buffer.allocUnsafe(Math.min(max, size)) : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const read = async (at, n) => {
-      if (!h) return buf.subarray(at, at + n);
-      for (let got = 0; got < n;) {
-        const r = await h.read(buf, got, n - got, at + got).catch(() => null);
-        if (!r) throw fault('local_denied');
-        if (!r.bytesRead) throw fault('local_changed');
-        got += r.bytesRead;
-      }
-      return buf.subarray(0, n);
-    };
+    const h = item ? await item.open() : null;
+    const buf = h ? null : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const read = (at, n) => (h ? h.read(at, n) : buf.subarray(at, at + n));
+    let same = null;
     try {
       let at = 0;
       let tries = 0;
@@ -295,8 +290,8 @@ class RemoteFiles {
         }
       }
       // written to while it was read: what arrived is neither the old file nor the new one
-      if (h && !await local.stillChosen(h, item).catch(() => false)) throw fault('local_changed');
-    } catch (e) { throw this._heard(id, e); } finally { if (h) await h.close().catch(() => {}); }
+      if (h) { same = await h.close(); if (!same) throw fault('local_changed'); }
+    } catch (e) { throw this._heard(id, e); } finally { if (h && same === null) await h.close().catch(() => {}); }
   }
 
   /**
@@ -323,7 +318,7 @@ class RemoteFiles {
   // ─── downloads ───
 
   /** The content behind a number, piece by piece to take(chunk). → bytes */
-  async _fetch(a, download, root, take, onProgress, signal, max = Infinity) {
+  async _fetch(a, download, root, take, onProgress, signal, { max = Infinity, room = Infinity } = {}) {
     if (!KEY_RE.test(String(download))) throw fault('invalid');
     const s = await this._request(a, 'GET', `/download/${download}`, { params: root ? { as: 'root' } : undefined, stream: true, ms: STILL_MS, signal });
     const body = s.res.data;
@@ -331,11 +326,14 @@ class RemoteFiles {
     let n = 0;
     try {
       if (said !== null && said > max) throw fault('too_large');
+      if (said !== null && said > room) throw fault('local_space');
+      const end = said === null ? Math.min(max, SAVE_MAX) : said;
       // one after the other: a slow disk holds the server back instead of filling the memory
       for await (const chunk of body) {
         s.moved();
         n += chunk.length;
-        if (n > max) throw fault('too_large');
+        if (n > end) throw fault('too_large');
+        if (n > room) throw fault('local_space');
         await take(chunk);
         onProgress(n, said);
       }
@@ -369,9 +367,10 @@ class RemoteFiles {
       for (let n = 0; ; n++) {
         let out = null;
         try {
+          if (!this.userFiles) throw fault('local_helper');
           const nr = download || await this._number(id, a, { dir, id: entry, root }, signal);
-          out = await this.saver.begin();
-          await this._fetch(a, nr, root, (c) => out.write(c), onProgress, signal);
+          out = await this.userFiles.begin();
+          await this._fetch(a, nr, root, (c) => out.write(c), onProgress, signal, { room: out.room });
           if (a.halt.signal.aborted || (signal && signal.aborted)) throw halted(a);
           const r = await out.finish(name);
           this.log.info('Remote files: one download saved');
@@ -392,7 +391,7 @@ class RemoteFiles {
     const parts = [];
     try {
       const nr = await this._number(id, a, { dir, id: entry, root, view: true }, signal);
-      await this._fetch(a, nr, root, (c) => { parts.push(c); }, onProgress, signal, PICTURE_MAX);
+      await this._fetch(a, nr, root, (c) => { parts.push(c); }, onProgress, signal, { max: PICTURE_MAX });
       return Buffer.concat(parts);
     } catch (e) { throw this._heard(id, e); }
   }
