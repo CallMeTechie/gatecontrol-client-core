@@ -25,7 +25,7 @@ Android's `:core:media`.
 | `src/services/media-share.js` | `SmbShare` (UNC + `WNetAddConnection2W` via koffi, no drive letter, 1219 → `smb_conflict`, `useExisting`), `WebDavShare` (PROPFIND, GET with Range, Basic/Digest, pin) |
 | `src/services/media-share-library.js` | 4h: a share as a library: rows, grids (A–Z, added, year; unwatched), seasons, episodes, search, detail; the progress on this PC (90 % = gesehen, under 30 s no place, read again after 10 minutes) |
 | `src/services/media-external.js` | 4h: "In VLC öffnen" (VLC from the registry or the usual folders, a loopback address `http://127.0.0.1:<port>/<token>/<name>` — only that Host, only tokens made for it, Range — never the access), "In anderer App öffnen" (Windows' app with the UNC path of an SMB file) |
-| `src/services/media-lan-route.js` | Windows: `GetBestRoute2` diagnosis, Plan B host route (`netsh … <nas>/32 … metric=1 store=active`), removed again |
+| `src/system/lan-route.js` | behind `src/system` (area `lanRoute`), Windows: `GetBestRoute2` diagnosis, Plan B host route (`netsh … <nas>/32 … metric=1 store=active`), removed again |
 | `src/services/media-store.js` | electron-store: sources as one safeStorage blob, device id, track choice per series, share progress (newest 500), quality |
 | `src/services/media-stream.js` | the scheme `gcmedia:` (token only in the page, HLS playlists without `api_key`, Range, CORS only for the app page) |
 | `src/services/media.js` | `MediaService`: the way (home/away), setup, rows, play, report, shares; `.stream` is the protocol handler |
@@ -86,7 +86,7 @@ of a target routed into the tunnel, unbound the TCP connection dies in the tunne
 (also HTTP through `MediaNet`), `GetBestRoute2` with and without the source address agrees.
 
 **Not with binding:** SMB goes through Windows' own redirector (UNC paths, the Explorer) — there is no socket of ours.
-**Plan B** (implemented, `MediaLanRoute`): when the diagnosis says the unbound way is the tunnel, a host route for the
+**Plan B** (implemented, `src/system`, area `lanRoute`): when the diagnosis says the unbound way is the tunnel, a host route for the
 NAS's address alone through the LAN adapter (`/32`, metric 1, `store=active`: in memory only), set by `check()` at home
 for SMB (and for HTTP if the binding should not hold, e.g. `weakhostsend` on the LAN adapter), removed by `close()` /
 `forgetAll()`. The `/32` wins over the tunnel's `/24` by the longer prefix (tested on the runner as well). The app runs

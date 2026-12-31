@@ -8,7 +8,7 @@
 //   2. The spike: a real wireguard-nt adapter (the driver of the app) gets the route of a network — as when the tunnel
 //      carries the home network. Unbound, a connection to that network goes into the tunnel (and nowhere); bound to the
 //      LAN address (localAddress) it goes through the LAN adapter (strong host model). Plan B: the host route of
-//      MediaLanRoute (/32 through the LAN) brings the unbound way (SMB, the Explorer) back to the LAN; removed again.
+//      the area lanRoute of src/system (/32 through the LAN) brings the unbound way (SMB, the Explorer) back to the LAN; removed again.
 //   3. SMB through Windows: a local share and user, WNetAddConnection2W without a drive letter, the folder and a range
 //      through the UNC path, error 1219 for a second user on the same server, the connection cancelled.
 
@@ -22,7 +22,8 @@ const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 
-const MediaLanRoute = require('../src/services/media-lan-route');
+const { createSystem } = require('../src/system');
+const LanRoute = require('../src/system/lan-route');
 const MediaNet = require('../src/services/media-net');
 const { SmbShare, loadWnet } = require('../src/services/media-share');
 
@@ -45,7 +46,7 @@ function connects(host, port, localAddress = null, timeoutMs = 3000) {
 
 describe('Medien on Windows: GetBestRoute2 (koffi layout)', { skip: win ? false : 'Windows only' }, () => {
   it('loopback and the default way answer with their interface and source', () => {
-    const api = MediaLanRoute.loadIphlp();
+    const api = LanRoute.loadIphlp();
     assert.ok(api, 'iphlpapi through koffi');
     const lo = api.bestRoute('127.0.0.1');
     assert.equal(lo.error, 0);
@@ -73,7 +74,7 @@ describe('Medien on Windows: the spike — LAN binding while the tunnel carries 
     const { address } = await dns.lookup('example.com', { family: 4 });
     target = address;
     network = `${target.split('.').slice(0, 3).join('.')}.0/24`;
-    lan = MediaLanRoute.loadIphlp().bestRoute(target).source;
+    lan = LanRoute.loadIphlp().bestRoute(target).source;
     const WireGuardNative = require('../src/services/wireguard-native');
     wg = new WireGuardNative({ info() {}, warn() {}, error() {}, debug() {} }, { resourcesPath: path.join(__dirname, '..', 'resources') });
     adapter = wg._createAdapter(Buffer.from(`${NAME}\0`, 'utf16le'), Buffer.from('GateControl\0', 'utf16le'), null);
@@ -116,7 +117,7 @@ describe('Medien on Windows: the spike — LAN binding while the tunnel carries 
 
   it('unbound the way is the tunnel; bound to the LAN address the LAN adapter (diagnosis)', () => {
     // diagnose() takes home addresses only: for the public target GetBestRoute2 is asked directly
-    const api = MediaLanRoute.loadIphlp();
+    const api = LanRoute.loadIphlp();
     const free = api.bestRoute(target);
     const bound = api.bestRoute(target, lan);
     console.log(`free: ${JSON.stringify(free)} bound: ${JSON.stringify(bound)}`);
@@ -137,7 +138,7 @@ describe('Medien on Windows: the spike — LAN binding while the tunnel carries 
   });
 
   it('Plan B: the host route brings the unbound way (SMB, the Explorer) back to the LAN, and goes again', async () => {
-    const api = MediaLanRoute.loadIphlp();
+    const api = LanRoute.loadIphlp();
     const free = api.bestRoute(target);
     const bound = api.bestRoute(target, lan);
     assert.equal(free.ifIndex, tunIndex);
@@ -157,27 +158,28 @@ describe('Medien on Windows: the spike — LAN binding while the tunnel carries 
     assert.equal(api.bestRoute(target).ifIndex, tunIndex, 'removed: the tunnel again');
   });
 
-  it('MediaLanRoute with a home address in the tunnel: ensureHostRoute / removeHostRoutes', async () => {
+  it('lanRoute with a home address in the tunnel: state, ensure, clear', async () => {
     // 192.168.250.0/24 into the tunnel; the LAN has no such network: the bound way is the LAN's default gateway
     const nas = '192.168.250.20';
     await run('netsh', ['interface', 'ip', 'add', 'route', '192.168.250.0/24', `interface=${tunIndex}`, `nexthop=${TUN_IP}`, 'metric=5', 'store=active']);
-    const route = new MediaLanRoute();
+    const route = createSystem().lanRoute;
+    const ask = { nas, lanAddress: lan };
     try {
       await sleep(1000);
-      const d = route.diagnose(nas, lan);
+      const d = await route.state(ask);
       console.log(`home address in the tunnel: ${JSON.stringify(d)}`);
       assert.equal(d.tunnel, true);
       assert.equal(d.bindingHolds, true);
-      const r = await route.ensureHostRoute(nas, lan);
+      const r = await route.ensure(ask);
       assert.equal(r.ok, true, JSON.stringify(r));
       assert.equal(r.added, true);
-      assert.equal(route.diagnose(nas, lan).tunnel, false);
+      assert.equal((await route.state(ask)).tunnel, false);
     } finally {
-      await route.removeHostRoutes();
+      await route.clear();
       await run('netsh', ['interface', 'ip', 'delete', 'route', '192.168.250.0/24', `interface=${tunIndex}`]).catch(() => {});
     }
     await sleep(500);
-    assert.equal(route.diagnose(nas, lan).tunnel, false, 'tunnel route gone as well');
+    assert.equal((await route.state(ask)).tunnel, false, 'tunnel route gone as well');
   });
 });
 

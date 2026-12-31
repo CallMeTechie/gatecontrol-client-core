@@ -56,7 +56,8 @@ const DriveSync = require('./services/drive-sync');
 const MediaService = require('./services/media');
 const MediaStore = require('./services/media-store');
 const MediaStreamService = require('./services/media-stream');
-const MediaLanRoute = require('./services/media-lan-route');
+// What needs administrator rights, behind one interface (src/system)
+const { createSystem } = require('./system');
 // Medien-Plugin (W1): the sources from the server (plugin gatecontrol-medien, app API v1), the network rule
 const MediaServerSources = require('./services/media-server-sources');
 const MediaCastReceiver = require('./services/media-cast');
@@ -185,7 +186,7 @@ module.exports = {
   MediaService,
   MediaStore,
   MediaStreamService,
-  MediaLanRoute,
+  createSystem,
   MediaServerSources,
   mediaServerUtil,
   // "Auf TV/PC abspielen": this PC as the receiver of a cast from the phone (plugin Medien, cast contract v1)

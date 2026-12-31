@@ -13,8 +13,8 @@
  *     store=active` — only in memory (gone with a restart), only for the NAS's address, only while Medien needs it.
  *   removeHostRoutes() → removes every route this service added (the app quits, the source goes, the tunnel is down).
  *
- * The app runs elevated (it creates the WireGuard adapter), so netsh may change routes; a failure is reported, never
- * thrown, and Medien then plays through the tunnel as before.
+ * Only src/system/index.js uses it (the area lanRoute); a failure is reported, never thrown, and Medien then plays through
+ * the tunnel as before.
  */
 
 const { execFile } = require('child_process');
@@ -84,7 +84,7 @@ function loadIphlp(koffi = null) {
   return api;
 }
 
-class MediaLanRoute {
+class LanRoute {
   /**
    * @param {object} [opts]
    * @param {object} [opts.api] - loadIphlp() (tests: a fake)
@@ -161,8 +161,8 @@ class MediaLanRoute {
   routes() { return [...this._routes.keys()]; }
 }
 
-MediaLanRoute.loadIphlp = loadIphlp;
-MediaLanRoute.sockaddr = sockaddr;
-MediaLanRoute.ipOf = ipOf;
+LanRoute.loadIphlp = loadIphlp;
+LanRoute.sockaddr = sockaddr;
+LanRoute.ipOf = ipOf;
 
-module.exports = MediaLanRoute;
+module.exports = LanRoute;

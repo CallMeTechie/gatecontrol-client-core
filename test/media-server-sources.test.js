@@ -100,7 +100,7 @@ function setup({ jf, handlers = {}, tunnel = null, now = () => clock.t, mem = cr
   const store = new MediaStore({ store: mem, protect });
   const media = new MediaService({
     store, client: 'GateControl Pro', version: '1.10.0', deviceName: () => 'Büro-PC', networkInterfaces: ifaces, now,
-    lanRoute: { supported: false, removeHostRoutes: async () => {} }, tunnel, ...(net ? { net } : {}), ...(shares ? { shares } : {}),
+    system: { lanRoute: { state: async () => ({ ok: false, code: 'unsupported' }), clear: async () => ({ ok: true }) } }, tunnel, ...(net ? { net } : {}), ...(shares ? { shares } : {}),
   });
   const api = fakeApi({
     'GET /api/v1/client/plugins': () => ({ ok: true, plugins: [{ id: MSV.PLUGIN_ID, version: '1.0.0', tab: { label: 'Medien' } }] }),

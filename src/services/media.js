@@ -14,7 +14,7 @@
  * PC and answers there — bound to that adapter's address (Jellyfin: its server id checked, so a hotel's 192.168.1.x
  * is not taken for home). Then every connection is bound to the LAN address, and for SMB (Windows' own redirector)
  * the route is checked and, where the tunnel would carry the NAS, a host route through the LAN set (Plan B,
- * services/media-lan-route.js). Away: through the tunnel, the bandwidth measured (every 5 minutes at most).
+ * system/lan-route.js). Away: through the tunnel, the bandwidth measured (every 5 minutes at most).
  *
  * Shares (Stufe 4h): the rows, grids, detail and play of Jellyfin take a share's id as well — its films and series
  * come from the folders (services/media-share-library.js: the file names and the pictures beside them), always the
@@ -57,7 +57,7 @@ const MC = require('../utils/media-convert');
 const { normalizeFingerprint, localAddresses } = require('../utils/home-cache');
 const MediaNet = require('./media-net');
 const MediaDiscovery = require('./media-discovery');
-const MediaLanRoute = require('./media-lan-route');
+const { createSystem } = require('../system');
 const MediaStreamService = require('./media-stream');
 const { JellyfinClient, JellyfinLibrary, JellyfinSignIn, idOk } = require('./media-jellyfin');
 const { SmbShare, WebDavShare } = require('./media-share');
@@ -84,7 +84,7 @@ class MediaService extends EventEmitter {
    * @param {() => object} [opts.networkInterfaces] - os.networkInterfaces (tests)
    * @param {object} [opts.net] - MediaNet
    * @param {object} [opts.discovery] - MediaDiscovery
-   * @param {object} [opts.lanRoute] - MediaLanRoute (Windows: GetBestRoute2, host routes)
+   * @param {object} [opts.system] - createSystem() (its area lanRoute: how Windows sends a connection to the NAS, the host route)
    * @param {object} [opts.shares] - { smb(source) → SmbShare, webdav(source, way) → WebDavShare } (tests)
    * @param {(target: string) => Promise<string>} [opts.openPath] - Electron's shell.openPath ("In anderer App öffnen")
    * @param {object} [opts.external] - MediaExternal (tests)
@@ -96,7 +96,7 @@ class MediaService extends EventEmitter {
    */
   constructor({
     store, client = 'GateControl Pro', version = '0.0.0', deviceName = null, networkInterfaces = os.networkInterfaces,
-    net = null, discovery = null, lanRoute = null, shares = null, openPath = null, external = null, log = null, now = Date.now, timing = {},
+    net = null, discovery = null, system = null, shares = null, openPath = null, external = null, log = null, now = Date.now, timing = {},
     tunnel = null,
   }) {
     super();
@@ -113,7 +113,7 @@ class MediaService extends EventEmitter {
     this.log = log || noopLog();
     this.net = net || new MediaNet({ log: this.log });
     this.discovery = discovery || new MediaDiscovery({ networkInterfaces, log: this.log });
-    this.lanRoute = lanRoute || new MediaLanRoute({ log: this.log });
+    this.lanRoute = (system || createSystem({ log: this.log })).lanRoute;
     this.shareFactory = shares || {
       smb: (source) => new SmbShare({ source, log: this.log }),
       webdav: (source, way) => new WebDavShare({ source, net: this.net, way, log: this.log }),
@@ -540,11 +540,12 @@ class MediaService extends EventEmitter {
 
   /** How the NAS is reached at home (the spike): bound HTTP holds? SMB through the tunnel → the host route (Plan B). */
   async _route(src, host, localAddress) {
-    if (!this.lanRoute || !this.lanRoute.supported || !MA.isPrivateIpv4(host)) return null;
-    const d = this.lanRoute.diagnose(host, localAddress);
+    if (!MA.isPrivateIpv4(host)) return null;
+    const d = await this.lanRoute.state({ nas: host, lanAddress: localAddress });
+    if (d.code === 'unsupported') return null;
     const needsRoute = d.tunnel && (src.kind === 'smb' || !d.bindingHolds);
     if (!needsRoute) return { tunnel: !!d.tunnel, bindingHolds: !!d.bindingHolds, hostRoute: false };
-    const r = await this.lanRoute.ensureHostRoute(host, localAddress);
+    const r = await this.lanRoute.ensure({ nas: host, lanAddress: localAddress });
     return { tunnel: true, bindingHolds: !!d.bindingHolds, hostRoute: r.ok && r.added === true, hostRouteFailed: !r.ok };
   }
 
@@ -1313,7 +1314,7 @@ class MediaService extends EventEmitter {
     if (this._cast && typeof this._cast.reset === 'function') { try { this._cast.reset(); } catch { /* gone */ } }
     // the server's list, its times and the plugin's state belong to the person signed in before
     if (this._server && typeof this._server.reset === 'function') { try { this._server.reset(); } catch { /* gone */ } }
-    await this.lanRoute.removeHostRoutes().catch(() => {});
+    await this.lanRoute.clear();
     this._emitState();
     return { ok: true };
   }
@@ -1323,7 +1324,7 @@ class MediaService extends EventEmitter {
     this._dropShares();
     this.external.close();
     this.net.reset();
-    await this.lanRoute.removeHostRoutes().catch(() => {});
+    await this.lanRoute.clear();
   }
 }
 

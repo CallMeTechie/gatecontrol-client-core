@@ -83,7 +83,7 @@ describe('MediaService with a fake Jellyfin', () => {
     mem = createMemoryStore();
     media = new MediaService({
       store: new MediaStore({ store: mem, protect }), client: 'GateControl Pro', version: '1.9.2', deviceName: () => 'Büro-PC',
-      networkInterfaces: () => ({}), lanRoute: { supported: false, removeHostRoutes: async () => {} },
+      networkInterfaces: () => ({}), system: { lanRoute: { state: async () => ({ ok: false, code: 'unsupported' }), clear: async () => ({ ok: true }) } },
     });
   });
   afterEach(async () => { await media.close(); await srv.close(); });
@@ -260,12 +260,11 @@ describe('MediaService with shares', () => {
       store: new MediaStore({ store: createMemoryStore(), protect }),
       networkInterfaces: () => ({ Ethernet: [{ address: '192.168.1.37', family: 'IPv4', internal: false, cidr: '192.168.1.37/24' }] }),
       net,
-      lanRoute: {
-        supported: true,
-        diagnose: () => ({ supported: true, tunnel: true, bindingHolds: true }),
-        ensureHostRoute: async (nas, lan) => { routeCalls.push([nas, lan]); return { ok: true, added: true }; },
-        removeHostRoutes: async () => { routeCalls.push(['removed']); },
-      },
+      system: { lanRoute: {
+        state: async () => ({ ok: true, tunnel: true, bindingHolds: true }),
+        ensure: async ({ nas, lanAddress }) => { routeCalls.push([nas, lanAddress]); return { ok: true, added: true }; },
+        clear: async () => { routeCalls.push(['removed']); return { ok: true }; },
+      } },
       shares: {
         smb: (source) => new SmbShare({ source, wnet: { add: () => wnetAnswer, cancel: () => 0 }, localRoot: dir }),
         webdav: (source) => ({ kind: 'webdav', source, check: async () => ({ ok: true, value: true }), close: async () => {} }),
