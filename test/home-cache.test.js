@@ -13,6 +13,7 @@ const fs = require('node:fs');
 const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
+const { watchMarks } = require('./fixtures/marks');
 const { Readable } = require('node:stream');
 const Module = require('node:module');
 
@@ -198,6 +199,8 @@ describe('home cache: Drive content', () => {
   });
 
   it('opens a file from the home gateway; another certificate or a failure there: from the server', async () => {
+    const undo = [];
+    const seen = watchMarks(undo);
     const opened = [];
     const shell = { openPath: async (p) => { opened.push(p); return ''; } };
     const { srv, svc } = await driveSetup(['offline'], { shell });
@@ -210,6 +213,8 @@ describe('home cache: Drive content', () => {
     assert.equal(fs.readFileSync(r.path, 'utf8'), '%PDF-1.4 brief');
     assert.equal(gw.hits.length, 1);
     assert.equal(mediaHits(srv).length, 0);
+    assert.deepEqual(seen.map((x) => x.size), [0], 'marked „from the internet“ before the first byte');
+    undo[0]();
     // the pin does not match: not a byte to the gateway, the server's copy
     srv.lan = () => gw.lan(sha(data), { tlsSha256: 'cd'.repeat(32) });
     fs.rmSync(path.dirname(r.path), { recursive: true, force: true });

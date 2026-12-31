@@ -107,7 +107,8 @@ const MessengerApi = require('./messenger-api');
 const mail = require('../utils/mail');
 const SC = require('../utils/scan');
 const { startCodeListener } = require('./mail-loopback');
-const { unsafeToOpen, safeFileName } = require('../utils/messenger');
+const { safeFileName } = require('../utils/messenger');
+const { unsafeToOpen, openForeign, markInternet, markedStream } = require('../utils/foreign-file');
 const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
@@ -741,7 +742,7 @@ class MailService extends EventEmitter {
     const media = await this.api.attachment(messageId, attachmentId);
     await fs.promises.mkdir(path.dirname(file), { recursive: true });
     const part = `${file}.${crypto.randomBytes(4).toString('hex')}.part`;
-    const out = fs.createWriteStream(part);
+    const out = await markedStream(part);
     try {
       await this.api.download(media.mediaId, out);
       await fs.promises.rm(file, { force: true });
@@ -780,19 +781,18 @@ class MailService extends EventEmitter {
           }
         }
       }
-      if (!have) {
+      if (have) {
+        await markInternet(file); // a copy of an older version of the app has no mark
+      } else {
         const media = await this._attachmentFile(mid, aid, file);
         if (unsafeToOpen(fname, media.mime)) {
           await fs.promises.rm(path.dirname(file), { recursive: true, force: true }).catch(() => {});
           return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
         }
       }
-      const err = await this.shell.openPath(file);
-      if (err) {
-        this.log.warn(`Opening a mail attachment failed: ${err}`);
-        return { ok: false, code: 'open_failed', error: String(err) };
-      }
-      return { ok: true, path: file };
+      const r = await openForeign(this.shell, file, { mime });
+      if (r.code === 'open_failed') this.log.warn(`Opening a mail attachment failed: ${r.error}`);
+      return r.ok ? { ok: true, path: file } : r;
     });
   }
 

@@ -141,8 +141,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const {
-  posInt, isClientId, isMediaId, isAvatarPath, isNotifyMediaPath, safeFileName, unsafeToOpen, extForMime, extOf, prefsBody,
+  posInt, isClientId, isMediaId, isAvatarPath, isNotifyMediaPath, safeFileName, extForMime, extOf, prefsBody,
 } = require('../utils/messenger');
+const { unsafeToOpen, openForeign, writeMarked } = require('../utils/foreign-file');
 const SC = require('../utils/scan');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 
@@ -193,12 +194,6 @@ function fileArg(f) {
   };
 }
 
-/** Windows "Mark of the Web": files from a chat count as from the internet. */
-async function markOfTheWeb(file, platform, fsp) {
-  if (platform !== 'win32') return;
-  try { await fsp.writeFile(`${file}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n'); } catch { /* not NTFS */ }
-}
-
 /**
  * @param {Function} handle - registerBaseHandlers' handle(channel, fn)
  * @param {object} deps
@@ -211,12 +206,11 @@ async function markOfTheWeb(file, platform, fsp) {
  * @param {object} [deps.shell] - Electron shell (open)
  * @param {Function} [deps.getTempDir] - () => folder for opened files
  * @param {Function} [deps.dialogPath] - utils/user-folders dialogPath (save dialogs: the Downloads of the person signed in)
- * @param {string} [deps.platform]
  * @param {object} [deps.fsp]
  */
 function registerMessengerHandlers(handle, {
   messenger: m, chatNotifier = null, maps = null, getMainWindow, log, dialog = null, shell = null,
-  getTempDir = () => path.join(os.tmpdir(), 'gatecontrol-chat'), platform = process.platform, fsp = fs.promises,
+  getTempDir = () => path.join(os.tmpdir(), 'gatecontrol-chat'), fsp = fs.promises,
   dialogPath = defaultDialogPath,
 }) {
   const wrap = (fn) => async (_e, arg) => {
@@ -428,8 +422,7 @@ function registerMessengerHandlers(handle, {
     const win = getMainWindow && getMainWindow();
     const res = await dialog.showSaveDialog(win || undefined, { defaultPath: dialogPath('downloads', name) });
     if (!res || res.canceled || !res.filePath) return { ok: false, cancelled: true };
-    await fsp.writeFile(res.filePath, r.data);
-    await markOfTheWeb(res.filePath, platform, fsp);
+    await writeMarked(res.filePath, r.data);
     return { ok: true, path: res.filePath };
   }));
 
@@ -442,14 +435,10 @@ function registerMessengerHandlers(handle, {
     const dir = path.join(getTempDir(), String(a.mediaId).slice(0, 16));
     await fsp.mkdir(dir, { recursive: true });
     const file = path.join(dir, name);
-    await fsp.writeFile(file, r.data);
-    await markOfTheWeb(file, platform, fsp);
-    const err = await shell.openPath(file);
-    if (err) {
-      log.warn(`Opening a chat file failed: ${err}`);
-      return { ok: false, code: 'open_failed', error: String(err) };
-    }
-    return { ok: true };
+    await writeMarked(file, r.data);
+    const opened = await openForeign(shell, file, { mime: r.mime });
+    if (opened.code === 'open_failed') log.warn(`Opening a chat file failed: ${opened.error}`);
+    return opened;
   }));
 
   // ── Messenger 1.4.0 ──────────────────────────────────────

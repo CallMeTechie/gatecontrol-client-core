@@ -9,6 +9,7 @@
  */
 
 const crypto = require('crypto');
+const { stripHidden, shorten, unsafeToOpen } = require('./foreign-file');
 
 const PLUGIN_ID = 'gatecontrol-messenger';
 const CHAT_TOPIC = `plugin:${PLUGIN_ID}:message`;
@@ -179,19 +180,6 @@ const DELETE_SCOPES = ['me', 'all'];
 const EMOJI_MAX = 16;
 const TEXT_MAX = 4000;
 
-/**
- * File types that must never be opened straight from a chat (they run code
- * or open other programs). "Speichern unter …" is still offered.
- */
-const UNSAFE_EXT = new Set([
-  'exe', 'com', 'bat', 'cmd', 'msi', 'msp', 'msix', 'appx', 'appxbundle', 'ps1', 'psm1', 'psd1', 'vbs', 'vbe',
-  'js', 'jse', 'mjs', 'cjs', 'wsf', 'wsh', 'hta', 'scr', 'pif', 'cpl', 'lnk', 'url', 'reg', 'inf', 'jar', 'dll',
-  'sys', 'drv', 'ocx', 'application', 'appref-ms', 'gadget', 'msc', 'scf', 'settingcontent-ms', 'library-ms',
-  'xll', 'xlam', 'docm', 'dotm', 'xlsm', 'xltm', 'pptm', 'potm', 'ppam', 'sldm', 'chm', 'iso', 'img', 'vhd', 'vhdx',
-  'website', 'diagcab', 'search-ms', 'py', 'pyw', 'rb', 'pl', 'sh', 'bash', 'zsh', 'command', 'svg', 'html', 'htm',
-  'xhtml', 'mht', 'mhtml', 'shtml', 'xml', 'xsl',
-]);
-
 /** Fresh idempotency key for POST …/messages (UUID, matches [A-Za-z0-9_-]{8,64}). */
 /**
  * Messenger 1.25: `GET status/feed` → `bridged` — the contacts' status updates over a bridge (WhatsApp), checked and
@@ -285,27 +273,15 @@ function extOf(name) {
   return i > 0 ? base.slice(i + 1).toLowerCase() : '';
 }
 
-/** True when a file must not be opened directly (only saved). */
-function unsafeToOpen(fileName, mime) {
-  if (UNSAFE_EXT.has(extOf(fileName))) return true;
-  const m = String(mime || '').toLowerCase();
-  return m === 'application/x-msdownload' || m === 'application/x-ms-installer' || m === 'text/html'
-    || m === 'image/svg+xml' || m === 'application/javascript' || m === 'text/javascript' || m === 'application/hta';
-}
-
 /**
- * A file name that is safe on Windows: no path, no reserved characters or
+ * A file name that is safe on Windows: no path, no reserved or hidden characters, no
  * device names, at most 120 characters. `fallback` when nothing is left.
  */
 function safeFileName(name, fallback = 'datei') {
-  let s = String(name == null ? '' : name).slice(0, 1000).replace(/^.*[\\/]/, '');
+  let s = shorten(stripHidden(name).split(/[\\/]/).pop(), 1000);
   s = s.replace(/[\u0000-\u001f<>:"/\\|?*\u007f]/g, '_').replace(/^[\s.]+|[\s.]+$/g, '');
   if (/^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(s)) s = `_${s}`;
-  if (s.length > 120) {
-    const ext = extOf(s);
-    s = ext && ext.length < 12 ? `${s.slice(0, 119 - ext.length)}.${ext}` : s.slice(0, 120);
-  }
-  return s || fallback;
+  return shorten(s, 120) || fallback;
 }
 
 /** File extension for a stored type (used when a message has no file name). */

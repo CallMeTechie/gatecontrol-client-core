@@ -28,6 +28,8 @@
  * Every text from the server stays text: the renderer puts it into textContent only.
  */
 
+const { visibleName } = require('./foreign-file');
+
 const PLUGIN_ID = 'gatecontrol-notizen';
 const APP_ROUTE = `plg-${PLUGIN_ID}`;
 const PLUGINS_PATH = '/api/v1/client/plugins';
@@ -630,7 +632,7 @@ function normalizeAttachment(v) {
   if (!id) return null;
   const encrypted = bool(o.encrypted);
   return {
-    id, kind: o.kind === 'task' ? 'task' : 'note', refId: posId(o.refId), name: encrypted ? null : line(o.name, 255),
+    id, kind: o.kind === 'task' ? 'task' : 'note', refId: posId(o.refId), name: encrypted ? null : visibleName(line(o.name, 255)),
     nameCipher: encrypted ? b64uOf(o.nameCipher, 2000) : null, mime: typeof o.mime === 'string' && /^[a-z]+\/[A-Za-z0-9.+-]{1,100}$/.test(o.mime) ? o.mime : 'application/octet-stream',
     bytes: count(o.bytes) || 0, encrypted, hasText: bool(o.hasText), url: typeof o.url === 'string' && o.url.length <= 2000 ? o.url : null,
     createdAt: msOf(o.createdAt),

@@ -33,17 +33,15 @@ function revealItem(shell, file, { platform = process.platform, spawn = null, lo
   const fallback = () => {
     if (shell && typeof shell.showItemInFolder === 'function') shell.showItemInFolder(file);
   };
-  if (platform !== 'win32' || !path.win32.isAbsolute(file)) {
+  if (platform !== 'win32' || !path.win32.isAbsolute(file) || file.includes('"')) {
     fallback();
     return true;
   }
   const target = path.win32.normalize(file);
   try {
     const run = spawn || require('child_process').spawn;
-    // two arguments: Node quotes the path (spaces); explorer.exe takes `/select, "C:\…\file"`
-    // a comma would end the path for explorer.exe: then in quotes, which no path of Windows can contain
-    const comma = target.includes(',') && !target.includes('"');
-    const child = run('explorer.exe', comma ? [`/select,"${target}"`] : ['/select,', target], { detached: true, stdio: 'ignore', windowsHide: false, ...(comma ? { windowsVerbatimArguments: true } : {}) });
+    // always in quotation marks (Node sets them for spaces only): a comma would end the path. A path cannot contain any
+    const child = run('explorer.exe', [`/select,"${target}"`], { detached: true, stdio: 'ignore', windowsHide: false, windowsVerbatimArguments: true });
     if (child && typeof child.on === 'function') {
       child.on('error', (err) => {
         if (log) log.warn(`explorer.exe could not be started (${err.code || err.message}) – showItemInFolder instead`);

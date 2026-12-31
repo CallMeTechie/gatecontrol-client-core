@@ -451,7 +451,7 @@ function suite(PREFIX) {
   /**
    * Decrypts the vault file `src` chunk by chunk into `dest` (created / replaced) → { size, keyVersion }.
    * keys: keyVersion → TK. Tampered, reordered, cut or another vault's content: 'decrypt' (dest may hold a part then —
-   * the caller removes it).
+   * the caller removes it). o.opened(): dest is there, still empty.
    */
   async function decryptFile(keys, vaultId, src, dest, o = {}) {
     const inp = await fs.promises.open(src, 'r');
@@ -470,6 +470,7 @@ function suite(PREFIX) {
       const n = Math.ceil((total - HEADER) / step);
       key = fileKey(tk, vaultId, h.salt);
       out = await fs.promises.open(dest, 'w');
+      if (typeof o.opened === 'function') await o.opened();
       const chunk = Buffer.alloc(Math.min(step, total - HEADER));
       let done = 0;
       for (let i = 0; i < n; i++) {

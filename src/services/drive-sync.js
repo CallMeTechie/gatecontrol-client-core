@@ -111,6 +111,7 @@ const { pdfText, isPdf } = require('../utils/pdf-text');
 const { shot: readShot, isMediaName } = require('../utils/taken-at');
 const { createLimiter } = require('../utils/throttle');
 const { guessMime } = require('../utils/gatedrop');
+const { openFolder } = require('../utils/foreign-file');
 const SC = require('../utils/scan');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 
@@ -699,9 +700,7 @@ class DriveSync extends EventEmitter {
     const f = this._folder(id);
     if (!f) throw new DriveError('no such folder', { code: 'not_found' });
     if (!this.shell || typeof this.shell.openPath !== 'function') throw new DriveError('no shell', { code: 'unsupported' });
-    const err = await this.shell.openPath(f.path);
-    if (err) return { ok: false, code: 'open_failed', error: String(err) };
-    return { ok: true };
+    return openFolder(this.shell, f.path);
   }
 
   // ── Watching ─────────────────────────────────────────────
