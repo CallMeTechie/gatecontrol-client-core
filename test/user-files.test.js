@@ -47,6 +47,38 @@ describe('UserFiles', () => {
     assert.equal((await u.choose([path.join(d, 'web', 'a.bin')])).items[0].name, 'a.bin');
   });
 
+  it('only known fields are kept, long texts cut; too much is refused; the time counts from the last part', async () => {
+    const files = (d, n) => Array.from({ length: n }, (_, i) => { const p = path.join(d, `f${i}`); fs.writeFileSync(p, 'x'); return p; });
+    const a = setup('extra');
+    const [i] = (await a.u.choose(files(a.d, 1))).items;
+    assert.equal(i.link.length, 2000);
+    assert.ok(!('extra' in i));
+    const h = setup('huge');
+    await assert.rejects(h.u.choose(files(h.d, 1)), code('too_many'));
+    assert.equal(h.u.run.dead, false, 'transfers of others go on');
+    const s = setup('slow', { askMs: 400 });
+    assert.equal((await s.u.choose(files(s.d, 5))).items.length, 5);
+    const e = setup('empty-parts', { askMs: 400 });
+    await assert.rejects(e.u.choose(files(e.d, 1)), code('local_helper'));
+  });
+
+  it('room for all that is being saved together', async () => {
+    const { u } = setup('full'); // 1000 bytes
+    const a = await u.begin();
+    const b = await u.begin();
+    a.claim(700);
+    assert.throws(() => b.claim(400), code('local_space'));
+    b.claim(300);
+    await a.write(Buffer.alloc(600));
+    await assert.rejects(b.write(Buffer.alloc(301)), code('local_space'));
+    await b.write(Buffer.alloc(300));
+    await a.write(Buffer.alloc(100));
+    await assert.rejects(a.write(Buffer.alloc(1)), code('local_space'));
+    await a.drop();
+    const c = await u.begin(); // measured anew
+    c.claim(1000);
+  });
+
   it('save: harmless name, a number when it is taken, dropped leaves nothing, shown by its number', async () => {
     const { d, dl, u } = setup();
     for (const [raw, name, changed] of [['a:b.txt', 'a_b.txt', true], ['a_b.txt', 'a_b (2).txt', false], ['../../x', '.._.._x', true], ['y'.repeat(200) + '.pdf', 'y'.repeat(96) + '.pdf', true]]) {

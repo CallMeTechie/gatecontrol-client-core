@@ -53,7 +53,18 @@ function work(m, data) {
     case 'choose': {
       const r = choose(m.paths);
       if (FAKE === 'path-name') r.items[0].name = '..\\..\\x';
-      say({ r: m.r, more: true, items: r.items });
+      if (FAKE === 'extra') for (const i of r.items) { i.link = 'L'.repeat(3e6); i.extra = 'x'; }
+      if (FAKE === 'huge') {
+        const folders = Array.from({ length: 60 }, () => 'n'.repeat(1000));
+        for (let i = 0; i < 400; i++) say({ r: m.r, more: true, items: [{ n: ++next, name: 'a', size: 1, folders, link: null }] });
+      }
+      if (FAKE === 'slow') {
+        r.items.forEach((x, i) => setTimeout(() => say({ r: m.r, more: true, items: [x] }), 150 * (i + 1)));
+        setTimeout(() => say({ r: m.r, skipped: r.skipped }), 150 * (r.items.length + 1));
+        return null;
+      }
+      if (FAKE === 'empty-parts') { setInterval(() => say({ r: m.r, more: true, items: [] }), 50); return null; }
+      if (r.items.length) say({ r: m.r, more: true, items: r.items });
       return { skipped: r.skipped };
     }
     case 'open': if (!c) no('invalid'); if (!same(c)) no('local_changed'); return { size: c.size };

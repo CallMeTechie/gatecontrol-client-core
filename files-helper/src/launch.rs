@@ -4,8 +4,11 @@
 //! drive-sync/src/win/launch.rs). Geht das nicht, gibt es keinen Ersatz: Der Helfer läuft nie mit mehr Rechten als der Explorer.
 //!
 //! Dieser Teil läuft erhöht und kommt mit dem Konto der Person in Berührung. Deshalb:
-//!   - keine Umgebungsvariablen, keine Argumente außer `launch`, Bibliotheken nur aus dem Systemordner (build.rs, `run`);
-//!   - gestartet wird nur die eigene exe, und nur, wenn die Person weder sie noch ihren Ordner ändern darf (`safe_place`);
+//!   - er liest keine Umgebungsvariablen (Node reicht unter Windows einige durch, z. B. PATH, SYSTEMROOT, TEMP) und kein
+//!     Argument außer `launch`, Bibliotheken kommen nur aus dem Systemordner (build.rs, `run`);
+//!   - gestartet wird nur die eigene exe, und nur, wenn die Person weder sie noch ihren Ordner ändern darf (`safe_place`).
+//!     Das hält das Kind an, nicht den Starter: Eine ausgetauschte exe liefe da schon erhöht und würde nichts prüfen. Ob
+//!     die exe an einem sicheren Ort liegt, muss deshalb die App entscheiden, bevor sie ihn startet;
 //!   - das Kind bekommt genau stdin und stdout. `CreateProcessWithTokenW` vererbt sonst nichts (tests/launch_windows.rs);
 //!   - es entsteht angehalten und läuft erst, wenn Konto und Rechtestufe stimmen;
 //!   - es hängt an einem Job und endet mit dem Starter.
@@ -152,6 +155,19 @@ fn shell(o: &Opts) -> Result<Token, Fail> {
         return Err(("no_shell", "Explorer einer anderen Sitzung".into()));
     }
     let p = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|e| fail("no_access", "OpenProcess", e))?);
+    // Endete der Explorer eben, könnte die Nummer schon einem anderen Prozess gehören. Jetzt ist sie festgehalten.
+    if o.shell_pid.is_none() {
+        let mut again = 0u32;
+        unsafe {
+            let w = GetShellWindow();
+            if !w.0.is_null() {
+                GetWindowThreadProcessId(w, Some(&mut again));
+            }
+        }
+        if again != pid {
+            return Err(("no_shell", "Explorer hat gewechselt".into()));
+        }
+    }
     Token::of(p.0, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY).map_err(|(_, e)| ("no_access", e))
 }
 
@@ -245,8 +261,9 @@ fn start(o: &Opts) -> Result<(Owned, Owned), Fail> {
     if person.app || person.level < MEDIUM {
         return Err(("no_shell", format!("Explorer mit Stufe {:#x}", person.level)));
     }
-    // Erhöht darf der Explorer nur sein, wenn dieser PC gar keine zweite Stufe kennt (Benutzerkontensteuerung aus)
-    if person.level >= HIGH && !person.whole {
+    // Erhöht darf der Explorer nur sein, wenn es für dieses Konto gar keine zweite Stufe gibt (Benutzerkontensteuerung aus):
+    // dasselbe Konto wie der Starter, und beide Token ungeteilt
+    if person.level >= HIGH && !(person.whole && me.whole && me.same_user(&person)) {
         return Err(("elevated_shell", "Explorer läuft erhöht".into()));
     }
     let exe = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| fail("launch", "exe", e))?;

@@ -318,7 +318,7 @@ class RemoteFiles {
   // ─── downloads ───
 
   /** The content behind a number, piece by piece to take(chunk). → bytes */
-  async _fetch(a, download, root, take, onProgress, signal, { max = Infinity, room = Infinity } = {}) {
+  async _fetch(a, download, root, take, onProgress, signal, { max = Infinity, claim = () => {} } = {}) {
     if (!KEY_RE.test(String(download))) throw fault('invalid');
     const s = await this._request(a, 'GET', `/download/${download}`, { params: root ? { as: 'root' } : undefined, stream: true, ms: STILL_MS, signal });
     const body = s.res.data;
@@ -326,14 +326,13 @@ class RemoteFiles {
     let n = 0;
     try {
       if (said !== null && said > max) throw fault('too_large');
-      if (said !== null && said > room) throw fault('local_space');
+      if (said !== null) claim(said);
       const end = said === null ? Math.min(max, SAVE_MAX) : said;
       // one after the other: a slow disk holds the server back instead of filling the memory
       for await (const chunk of body) {
         s.moved();
         n += chunk.length;
         if (n > end) throw fault('too_large');
-        if (n > room) throw fault('local_space');
         await take(chunk);
         onProgress(n, said);
       }
@@ -370,7 +369,7 @@ class RemoteFiles {
           if (!this.userFiles) throw fault('local_helper');
           const nr = download || await this._number(id, a, { dir, id: entry, root }, signal);
           out = await this.userFiles.begin();
-          await this._fetch(a, nr, root, (c) => out.write(c), onProgress, signal, { room: out.room });
+          await this._fetch(a, nr, root, (c) => out.write(c), onProgress, signal, { claim: out.claim });
           if (a.halt.signal.aborted || (signal && signal.aborted)) throw halted(a);
           const r = await out.finish(name);
           this.log.info('Remote files: one download saved');

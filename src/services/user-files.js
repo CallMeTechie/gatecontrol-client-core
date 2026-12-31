@@ -12,8 +12,9 @@
  *                   items: { name, size, folders, link, open() → { read(at, n), close() → still the same }, forget() },
  *                   an empty folder: { name: null, folders }. link: the person chose a link, where it leads.
  *                   skipped: { links, denied, other, more }: named, not followed, not read
- *   begin()         a new file in „Downloads“ of the person → { room, write(chunk), finish(name) → { id, name, changed,
- *                   marked }, drop() }; under a provisional name until finish, never written over
+ *   begin()         a new file in „Downloads“ of the person → { claim(bytes), write(chunk), finish(name) → { id, name,
+ *                   changed, marked }, drop() }; under a provisional name until finish, never written over. claim: how much
+ *                   will come; there must be room for all files that are being saved together
  *   show(id)        shows a file saved with begin() in its folder; nothing is opened or started
  *   stop()
  *
@@ -31,6 +32,8 @@ const READ_MAX = 1024 * 1024;
 const START_MS = 30000;
 const ASK_MS = 120000; // a network drive may take its time
 const ITEMS_MAX = 20000;
+const CHOICE_MAX = 32 * 1024 * 1024; // bytes one choice may take here (names, folders, links)
+const LINK_MAX = 2000;
 const CODES = new Set(['invalid', 'local_denied', 'local_changed', 'local_space', 'too_many', 'busy']);
 const WHY_RE = /^[a-z_]{1,30}$/;
 
@@ -38,7 +41,9 @@ const fault = (code, more) => Object.assign(new Error(code), { code }, more);
 const isNumber = (v) => Number.isSafeInteger(v) && v >= 0;
 /** One name inside a folder, as the helper lists it: shown and sent to the device, never used as a path here. */
 const isName = (v) => typeof v === 'string' && v.length > 0 && v.length <= 1024 && !/[\\/\0]/.test(v) && v !== '.' && v !== '..';
-const strings = (v, max) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string').map((x) => x.slice(0, 2000)).slice(0, max) : []);
+/** A copy of the beginning: slice() alone would keep all of a long text in the memory. */
+const short = (s, n) => (s.length > n ? Buffer.from(s.slice(0, n), 'utf16le').toString('utf16le') : s);
+const strings = (v, max) => (Array.isArray(v) ? v.slice(0, max).filter((x) => typeof x === 'string').map((x) => short(x, 2000)) : []);
 
 function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
 
@@ -57,6 +62,7 @@ class UserFiles {
     this.log = log || noopLog();
     this.run = null; // { proc, ready, asks: Map, buf, dead }
     this.next = 1;
+    this.space = { free: 0, sent: 0, outs: new Set() }; // of the drive with „Downloads“, for all that is being saved
   }
 
   _start() {
@@ -69,7 +75,8 @@ class UserFiles {
     });
     run.ready.catch(() => {});
     try {
-      // no environment: nothing of it is needed, and that of the person must not steer the launcher
+      // nothing of the person's environment is passed on, it must not steer the launcher. Node adds a few variables on
+      // Windows by itself (PATH, SYSTEMROOT, TEMP …); the helper reads none
       run.proc = this.spawn(this.exe, this.args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env: {} });
     } catch (e) { this._end(run, 'spawn'); return run.ready; }
     run.proc.on('error', () => this._end(run, 'spawn'));
@@ -129,7 +136,11 @@ class UserFiles {
     const a = isNumber(m.r) ? run.asks.get(m.r) : null;
     if (!a) return false;
     if (m.error !== undefined) { a.fail(fault(CODES.has(m.error) ? m.error : 'local_denied')); return true; }
-    if (m.more === true) return a.more ? a.more(m) : false;
+    if (m.more === true) {
+      if (!a.more || !a.more(m)) return false;
+      a.moved(); // a part of the answer: the time begins anew
+      return true;
+    }
     if (a.bytes !== null) return false;
     a.done(m);
     return true;
@@ -158,9 +169,11 @@ class UserFiles {
     if (run.dead) throw fault('local_helper', { why: 'ended' });
     const r = this.next++;
     return new Promise((ok, no) => {
-      const timer = setTimeout(() => this._end(run, 'timeout'), this.askMs);
+      const late = () => setTimeout(() => this._end(run, 'timeout'), this.askMs);
+      let timer = late();
+      const moved = () => { clearTimeout(timer); timer = late(); };
       const over = (fn) => (v) => { clearTimeout(timer); run.asks.delete(r); fn(v); };
-      run.asks.set(r, { bytes, more, done: over((v) => ok({ run, m: v })), fail: over(no) });
+      run.asks.set(r, { bytes, more, moved, done: over((v) => ok({ run, m: v })), fail: over(no) });
       frame(run.proc.stdin, 0x4a, Buffer.from(JSON.stringify({ ...body, r })));
       if (data) frame(run.proc.stdin, 0x44, data);
     });
@@ -172,6 +185,15 @@ class UserFiles {
     if (!Array.isArray(paths) || !paths.length || paths.length > 1000 || !paths.every((p) => typeof p === 'string' && p)) throw fault('invalid');
     const raw = [];
     const seen = new Set();
+    let count = 0;
+    let size = 0;
+    // only what is known and checked is kept, never the object that came
+    const keep = (i) => {
+      const link = typeof i.link === 'string' ? short(i.link, LINK_MAX) : null;
+      size += 200 + 2 * (link ? link.length : 0) + i.folders.reduce((n, f) => n + 2 * f.length + 40, 0) + (i.n === null ? 0 : 2 * i.name.length);
+      if (size > CHOICE_MAX) { raw.length = 0; return; }
+      raw.push(i.n === null ? { n: null, name: null, size: 0, folders: [...i.folders], link } : { n: i.n, name: i.name, size: i.size, folders: [...i.folders], link });
+    };
     const good = (i) => {
       if (!i || typeof i !== 'object' || !Array.isArray(i.folders) || i.folders.length > 64 || !i.folders.every(isName)) return false;
       if (i.link !== null && i.link !== undefined && typeof i.link !== 'string') return false;
@@ -181,8 +203,13 @@ class UserFiles {
       return true;
     };
     const { run, m } = await this._ask({ op: 'choose', paths }, {
-      more: (x) => { if (!Array.isArray(x.items) || raw.length + x.items.length > ITEMS_MAX || !x.items.every(good)) return false; raw.push(...x.items); return true; },
+      more: (x) => {
+        if (!Array.isArray(x.items) || !x.items.length || (count += x.items.length) > ITEMS_MAX || !x.items.every(good)) return false;
+        x.items.forEach(keep);
+        return true;
+      },
     });
+    if (size > CHOICE_MAX) throw fault('too_many');
     const s = m.skipped && typeof m.skipped === 'object' ? m.skipped : {};
     return {
       items: raw.map((i) => this._item(run, i)),
@@ -191,7 +218,7 @@ class UserFiles {
   }
 
   _item(run, i) {
-    const link = typeof i.link === 'string' ? i.link.slice(0, 2000) : null;
+    const { link } = i;
     if (i.n === null) return { name: null, size: 0, folders: i.folders, link };
     return {
       name: i.name, size: i.size, folders: i.folders, link,
@@ -218,14 +245,27 @@ class UserFiles {
   // ─── „Downloads“ ───
 
   async begin() {
+    const { space } = this;
+    const before = space.sent;
     const { run, m } = await this._ask({ op: 'begin' });
     if (!isNumber(m.n) || !isNumber(m.room)) throw fault('local_denied');
     const n = m.n;
     const max = isNumber(m.nameMax) ? Math.min(NAME_MAX, Math.max(20, m.nameMax)) : NAME_MAX;
     let over = false;
+    space.free = m.room - (space.sent - before); // what others wrote since the question is not in the answer
+    const me = { claimed: 0, written: 0 };
+    space.outs.add(me);
+    const others = () => [...space.outs].reduce((n2, o) => (o === me ? n2 : n2 + Math.max(0, o.claimed - o.written)), 0);
     return {
-      room: m.room,
+      claim: (bytes) => {
+        if (bytes > space.free - others()) throw fault('local_space');
+        me.claimed = me.written + bytes;
+      },
       write: async (chunk) => {
+        if (chunk.length > space.free - others()) throw fault('local_space');
+        space.free -= chunk.length;
+        space.sent += chunk.length;
+        me.written += chunk.length;
         for (let at = 0; at < chunk.length; at += READ_MAX) await this._ask({ op: 'write', n }, { run, data: chunk.subarray(at, at + READ_MAX) });
       },
       finish: async (raw) => {
@@ -235,11 +275,12 @@ class UserFiles {
           const r = (await this._ask({ op: 'finish', n, name }, { run })).m;
           if (r.taken === true) continue;
           over = true;
+          space.outs.delete(me);
           return { id: { run, n }, name, changed: w.changed || w.name.length > max, marked: r.marked === true };
         }
         throw fault('local_denied');
       },
-      drop: async () => { if (!over && !run.dead) { over = true; await this._ask({ op: 'drop', n }, { run }).catch(() => {}); } },
+      drop: async () => { space.outs.delete(me); if (!over && !run.dead) { over = true; await this._ask({ op: 'drop', n }, { run }).catch(() => {}); } },
     };
   }
 

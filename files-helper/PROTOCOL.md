@@ -7,13 +7,18 @@ Die App läuft mit Administratorrechten. Dateien der angemeldeten Person liest u
 ## Start
 
 `gc-files-helper.exe launch` (erhöht, vom Client) startet dieselbe exe als `run` mit dem Token des Explorers dieser Sitzung.
-Beide benutzen stdin und stdout, die der Client angelegt hat: anonym für alle anderen, kein Name, kein Geheimnis. Der
+Beide benutzen stdin und stdout, die der Client angelegt hat. Unter Windows sind das benannte Pipes von Node mit zufälligem
+Namen; ein Geheimnis geht nicht darüber, und was von dort kommt, prüft die App wie alles von außen. Umgebungsvariablen liest
+der Helfer nicht; Node reicht unter Windows einige durch (z. B. PATH, SYSTEMROOT, TEMP). Der
 Starter schreibt genau eine Nachricht, dann nur noch der Helfer:
 
 | Nachricht | Bedeutung |
 |---|---|
 | `{"event":"launched","pid","level","sameUser"}` | Konto und Rechtestufe des Kindes sind geprüft. Danach kommt `ready` mit derselben `pid` |
-| `{"event":"error","code","detail"}` | nicht gestartet: `no_shell` (kein Explorer), `elevated_shell` (Explorer erhöht, obwohl es eine niedrigere Stufe gibt), `no_access`, `not_safe` (die Person dürfte die exe oder ihren Ordner ändern, z. B. portable Fassung), `launch` |
+| `{"event":"error","code","detail"}` | nicht gestartet: `no_shell` (kein Explorer), `elevated_shell` (Explorer erhöht, obwohl es eine niedrigere Stufe gibt), `no_access`, `not_safe` (die Person dürfte die exe oder ihren Ordner ändern), `launch` |
+
+Die Prüfung `not_safe` kommt für den Starter selbst zu spät. Die App startet ihn deshalb nur aus „Programme“ und meldet in der
+portablen Fassung gleich `local_unsafe`.
 
 Es gibt keinen Ersatzweg. Startet der Helfer nicht, gibt es kein Hoch- und Herunterladen.
 
