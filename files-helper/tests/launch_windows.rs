@@ -1,6 +1,7 @@
 //! Der Start mit den Rechten einer anderen, normalen Person, wie im Betrieb (nur Windows, CI: .github/workflows/
 //! files-helper.yml). Der Runner hat keine Benutzerkontensteuerung, sein Explorer volle Rechte. Deshalb gibt es ein
 //! zweites Konto ohne Administratorrechte; ein Prozess davon steht für den Explorer (Merkmal `test-hooks`).
+//!   GC_TEST_ADMIN_PID    ein Prozess eines anderen Kontos mit Administratorrechten
 //!   GC_TEST_PERSON_PID   dieser Prozess    GC_TEST_PERSON_HOME  Profil des Kontos    GC_TEST_SAFE  Kopie der exe unter „Programme“
 #![cfg(all(windows, feature = "test-hooks"))]
 
@@ -15,8 +16,10 @@ fn var(k: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| panic!("{k} fehlt"))
 }
 fn launch(exe: &Path, more: &[&str]) -> (Client, Value) {
-    let pid = var("GC_TEST_PERSON_PID");
-    let mut a = vec!["launch", "--shell-pid", &pid];
+    launch_as(exe, "--shell-pid", &var("GC_TEST_PERSON_PID"), more)
+}
+fn launch_as(exe: &Path, how: &str, pid: &str, more: &[&str]) -> (Client, Value) {
+    let mut a = vec!["launch", how, pid];
     a.extend(more);
     let mut c = Client::start(exe, &a, &[]);
     let v = c.event();
@@ -107,6 +110,25 @@ fn refused_where_the_person_can_change_the_exe() {
     assert_eq!((&v["event"], &v["code"]), (&json!("error"), &json!("not_safe")), "{v}");
     assert_eq!(c.event(), Value::Null);
     println!("FILES-RESULT: ok place");
+}
+
+/// Volle, ungeteilte Rechte zählen nur beim eigenen Konto (mit dem eigenen: `with_the_real_shell`).
+#[test]
+fn refused_for_an_elevated_shell_of_somebody_else() {
+    let (mut c, v) = launch_as(&safe(), "--shell-pid", &var("GC_TEST_ADMIN_PID"), &[]);
+    assert_eq!((&v["event"], &v["code"]), (&json!("error"), &json!("elevated_shell")), "{v}");
+    assert_eq!(c.event(), Value::Null);
+    println!("FILES-RESULT: ok elevated");
+}
+
+/// Die Nummer des Explorers gehört beim Öffnen schon einem anderen Prozess.
+#[test]
+fn refused_when_the_shell_has_changed() {
+    let (mut c, v) = launch_as(&safe(), "--shell-first", &var("GC_TEST_PERSON_PID"), &[]);
+    assert_eq!((&v["event"], &v["code"]), (&json!("error"), &json!("no_shell")), "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("gewechselt"), "{v}");
+    assert_eq!(c.event(), Value::Null);
+    println!("FILES-RESULT: ok changed");
 }
 
 #[test]

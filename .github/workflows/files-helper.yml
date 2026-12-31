@@ -82,6 +82,14 @@ jobs:
           $sid = (Get-LocalUser $name).SID.Value
           $home2 = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
           "GC_TEST_PERSON_PID=$($p.Id)" >> $env:GITHUB_ENV
+          # and somebody else with them (no UAC on the runner: full rights at once)
+          New-LocalUser -Name 'gcadmin' -Password $secure | Out-Null
+          Add-LocalGroupMember -SID 'S-1-5-32-544' -Member 'gcadmin'
+          $cred = [pscredential]::new('gcadmin', $secure)
+          $a = Start-Process -FilePath "$env:SystemRoot\System32\ping.exe" -ArgumentList '-n 1200 127.0.0.1' -Credential $cred -WorkingDirectory "$env:SystemRoot\System32" -LoadUserProfile -WindowStyle Hidden -PassThru
+          Start-Sleep 3
+          if ($a.HasExited) { throw 'the process of the administrator ended' }
+          "GC_TEST_ADMIN_PID=$($a.Id)" >> $env:GITHUB_ENV
           "GC_TEST_PERSON_HOME=$home2" >> $env:GITHUB_ENV
           "GC_TEST_SAFE=$safe\gc-files-helper.exe" >> $env:GITHUB_ENV
       - name: Launcher
@@ -90,7 +98,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --features test-hooks --test launch_windows -- --nocapture --test-threads=1 2>&1 | tee launch.log
-          test "$(grep -c 'FILES-RESULT: ok' launch.log)" -eq 5
+          test "$(grep -c 'FILES-RESULT: ok' launch.log)" -eq 7
       # die echte Gegenstelle (src/services/user-files.js) mit der echten exe und dem Explorer des Runners
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

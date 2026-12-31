@@ -53,6 +53,8 @@ fn fail(code: &'static str, what: &str, e: impl std::fmt::Display) -> Fail {
 #[derive(Default)]
 struct Opts {
     shell_pid: Option<u32>,
+    /// als erste Antwort auf die Frage nach dem Explorer; die zweite kommt von Windows
+    shell_first: Option<u32>,
     check: bool,
     secret: Option<String>,
     child: Option<String>,
@@ -67,6 +69,7 @@ fn options(_args: &[String]) -> Opts {
         while let Some(a) = i.next() {
             match a.as_str() {
                 "--shell-pid" => o.shell_pid = i.next().and_then(|v| v.parse().ok()),
+                "--shell-first" => o.shell_first = i.next().and_then(|v| v.parse().ok()),
                 "--check" => o.check = true,
                 "--secret" => o.secret = i.next().cloned(),
                 "--child" => o.child = i.next().cloned(),
@@ -136,7 +139,7 @@ impl Token {
 /// Der Explorer der Sitzung, in der das Fenster des Clients steht (nicht der einer anderen angemeldeten Person).
 fn shell(o: &Opts) -> Result<Token, Fail> {
     let mut pid = 0u32;
-    match o.shell_pid {
+    match o.shell_pid.or(o.shell_first) {
         Some(p) => pid = p,
         None => unsafe {
             let w = GetShellWindow();
