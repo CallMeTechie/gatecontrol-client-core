@@ -2620,7 +2620,8 @@
       "folder_missing": "Diesen Ordner gibt es nicht (mehr).",
       "folder_readonly": "In diesen Ordner darf GateControl nicht schreiben – bitte einen anderen wählen.",
       "failed": "Das hat nicht geklappt ({{code}}).",
-      "gone": "Der Versand ist abgelaufen oder wurde vom Admin entfernt."
+      "gone": "Der Versand ist abgelaufen oder wurde vom Admin entfernt.",
+      "unsafe": "Dieser Dateityp wird aus Sicherheitsgründen nicht direkt geöffnet. „Anzeigen“ zeigt die Datei in ihrem Ordner."
     },
     "runAs": "GateControl läuft als Windows-Benutzer „{{user}}“, angemeldet ist „{{session}}“. Empfangene Dateien speichert GateControl trotzdem im Ordner von „{{session}}“: {{path}}. Windows-Benachrichtigungen gehen so nicht – GateControl zeigt sie selbst an.",
     "runAsUnknown": "GateControl läuft als Windows-Benutzer „{{user}}“, angemeldet ist „{{session}}“. Die Ordner von „{{session}}“ ließen sich nicht ermitteln: Empfangenes landet in den Downloads von „{{user}}“ (Pfad oben) – oder mit „Ändern …“ einen Ordner wählen. Windows-Benachrichtigungen gehen so nicht – GateControl zeigt sie selbst an.",
