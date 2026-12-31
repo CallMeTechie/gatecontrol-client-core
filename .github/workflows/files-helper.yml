@@ -59,7 +59,7 @@ jobs:
       - name: Tests (run)
         shell: bash
         working-directory: files-helper
-        run: cargo test --locked --test run
+        run: cargo test --locked --bins --test run
       - name: Build with the hooks of the tests
         shell: bash
         run: bash scripts/build-files-helper.sh "$RUNNER_TEMP/helper" --features test-hooks
@@ -82,14 +82,16 @@ jobs:
           $sid = (Get-LocalUser $name).SID.Value
           $home2 = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
           "GC_TEST_PERSON_PID=$($p.Id)" >> $env:GITHUB_ENV
-          # and somebody else with them (no UAC on the runner: full rights at once)
+          # and somebody else with them. A task with the highest rights: started with a password only, the process would get
+          # the normal half of a split token
           New-LocalUser -Name 'gcadmin' -Password $secure | Out-Null
           Add-LocalGroupMember -SID 'S-1-5-32-544' -Member 'gcadmin'
-          $cred = [pscredential]::new('gcadmin', $secure)
-          $a = Start-Process -FilePath "$env:SystemRoot\System32\ping.exe" -ArgumentList '-n 1200 127.0.0.1' -Credential $cred -WorkingDirectory "$env:SystemRoot\System32" -LoadUserProfile -WindowStyle Hidden -PassThru
-          Start-Sleep 3
-          if ($a.HasExited) { throw 'the process of the administrator ended' }
-          "GC_TEST_ADMIN_PID=$($a.Id)" >> $env:GITHUB_ENV
+          $act = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\ping.exe" -Argument '-n 1201 127.0.0.1'
+          Register-ScheduledTask -TaskName gcadmin -Action $act -User 'gcadmin' -Password $pw -RunLevel Highest | Out-Null
+          Start-ScheduledTask -TaskName gcadmin
+          for ($i = 0; $i -lt 20 -and -not $a; $i++) { Start-Sleep 1; $a = Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object CommandLine -like '*-n 1201 *' }
+          if (-not $a) { throw 'the process of the administrator did not start' }
+          "GC_TEST_ADMIN_PID=$($a.ProcessId)" >> $env:GITHUB_ENV
           "GC_TEST_PERSON_HOME=$home2" >> $env:GITHUB_ENV
           "GC_TEST_SAFE=$safe\gc-files-helper.exe" >> $env:GITHUB_ENV
       - name: Launcher

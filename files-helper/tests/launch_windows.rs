@@ -112,11 +112,14 @@ fn refused_where_the_person_can_change_the_exe() {
     println!("FILES-RESULT: ok place");
 }
 
-/// Volle, ungeteilte Rechte zählen nur beim eigenen Konto (mit dem eigenen: `with_the_real_shell`).
+/// Ein Explorer mit vollen Rechten, der einem anderen Konto gehört. Welche Stufe er hat, sagt der Starter selbst. (Alle Fälle
+/// der Regel: `level_ok` in launch.rs; dasselbe Konto mit ungeteiltem Token: `with_the_real_shell`.)
 #[test]
 fn refused_for_an_elevated_shell_of_somebody_else() {
     let (mut c, v) = launch_as(&safe(), "--shell-pid", &var("GC_TEST_ADMIN_PID"), &[]);
     assert_eq!((&v["event"], &v["code"]), (&json!("error"), &json!("elevated_shell")), "{v}");
+    let detail = v["detail"].as_str().unwrap();
+    assert!(detail.contains("Stufe 0x3000") && detail.contains("gleiches Konto false"), "{v}");
     assert_eq!(c.event(), Value::Null);
     println!("FILES-RESULT: ok elevated");
 }

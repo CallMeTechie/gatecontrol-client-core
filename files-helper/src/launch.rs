@@ -258,16 +258,35 @@ fn job() -> Result<Owned, Fail> {
     }
 }
 
+/// Erhöht darf der Explorer nur sein, wenn es für dieses Konto gar keine zweite Stufe gibt (Benutzerkontensteuerung aus):
+/// dasselbe Konto wie der Starter, und beide Token ungeteilt.
+fn level_ok(level: u32, whole: bool, my_whole: bool, same_user: bool) -> bool {
+    level < HIGH || (whole && my_whole && same_user)
+}
+
+#[cfg(test)]
+#[test]
+fn an_elevated_shell_only_without_a_second_level() {
+    for n in 0..8 {
+        let (whole, mine, same) = (n & 1 != 0, n & 2 != 0, n & 4 != 0);
+        assert!(level_ok(MEDIUM, whole, mine, same));
+        for level in [HIGH, 0x4000] {
+            assert_eq!(level_ok(level, whole, mine, same), n == 7, "{level:#x} {whole} {mine} {same}");
+        }
+    }
+}
+
 fn start(o: &Opts) -> Result<(Owned, Owned), Fail> {
     let me = Token::of(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
     let person = shell(o)?;
     if person.app || person.level < MEDIUM {
         return Err(("no_shell", format!("Explorer mit Stufe {:#x}", person.level)));
     }
-    // Erhöht darf der Explorer nur sein, wenn es für dieses Konto gar keine zweite Stufe gibt (Benutzerkontensteuerung aus):
-    // dasselbe Konto wie der Starter, und beide Token ungeteilt
-    if person.level >= HIGH && !(person.whole && me.whole && me.same_user(&person)) {
-        return Err(("elevated_shell", "Explorer läuft erhöht".into()));
+    let same = me.same_user(&person);
+    if !level_ok(person.level, person.whole, me.whole, same) {
+        let what =
+            format!("Explorer läuft erhöht (Stufe {:#x}, ungeteilt {}, Starter ungeteilt {}, gleiches Konto {same})", person.level, person.whole, me.whole);
+        return Err(("elevated_shell", what));
     }
     let exe = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| fail("launch", "exe", e))?;
     // Ist der Starter nicht höher als die Person, gewinnt niemand etwas daran
