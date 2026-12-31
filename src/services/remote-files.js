@@ -246,6 +246,21 @@ class RemoteFiles {
     });
   }
 
+  /**
+   * `p` of the files helper, unless it is stopped first. The helper does one thing after the other and may be busy with a
+   * slow folder: nobody waits for that. What comes too late goes to late(value).
+   */
+  _or(a, signal, p, late = () => {}) {
+    return new Promise((ok, no) => {
+      const from = [a.halt.signal, signal].filter(Boolean);
+      const off = () => { for (const s of from) s.removeEventListener('abort', stop); };
+      const stop = () => { off(); no(halted(a)); p.then(late, () => {}); };
+      if (from.some((s) => s.aborted)) { stop(); return; }
+      for (const s of from) s.addEventListener('abort', stop);
+      p.then((v) => { off(); ok(v); }, (e) => { off(); no(e); });
+    });
+  }
+
   // ─── uploads ───
 
   /**
@@ -258,9 +273,9 @@ class RemoteFiles {
     const max = Number.isSafeInteger(part) && part > 0 ? Math.min(part, PART_MAX) : PART_MAX;
     const size = item ? item.size : bytes.length;
     if (!size) return;
-    const h = item ? await item.open() : null;
+    const h = item ? await this._or(a, signal, item.open(), (x) => x.close().catch(() => {})) : null;
     const buf = h ? null : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const read = (at, n) => (h ? h.read(at, n) : buf.subarray(at, at + n));
+    const read = (at, n) => (h ? this._or(a, signal, h.read(at, n)) : buf.subarray(at, at + n));
     let same = null;
     try {
       let at = 0;
@@ -290,8 +305,8 @@ class RemoteFiles {
         }
       }
       // written to while it was read: what arrived is neither the old file nor the new one
-      if (h) { same = await h.close(); if (!same) throw fault('local_changed'); }
-    } catch (e) { throw this._heard(id, e); } finally { if (h && same === null) await h.close().catch(() => {}); }
+      if (h) { same = await this._or(a, signal, h.close()); if (!same) throw fault('local_changed'); }
+    } catch (e) { throw this._heard(id, e); } finally { if (h && same === null) h.close().catch(() => {}); }
   }
 
   /**
@@ -368,14 +383,16 @@ class RemoteFiles {
         try {
           if (!this.userFiles) throw fault('local_helper');
           const nr = download || await this._number(id, a, { dir, id: entry, root }, signal);
-          out = await this.userFiles.begin();
-          await this._fetch(a, nr, root, (c) => out.write(c), onProgress, signal, { claim: out.claim });
+          out = await this._or(a, signal, this.userFiles.begin(), (o) => o.drop());
+          await this._fetch(a, nr, root, (c) => this._or(a, signal, out.write(c)), onProgress, signal, { claim: out.claim });
           if (a.halt.signal.aborted || (signal && signal.aborted)) throw halted(a);
-          const r = await out.finish(name);
+          const r = await this._or(a, signal, out.finish(name));
           this.log.info('Remote files: one download saved');
           return r;
         } catch (e) {
-          if (out) await out.drop();
+          // stopped: not waited for; it is behind what the helper does now, also behind a finish
+          const gone = out && out.drop();
+          if (!a.halt.signal.aborted && !(signal && signal.aborted)) await gone;
           if (download || n >= 2 || !['short', 'offline', 'timeout', 'closed', 'busy'].includes(e.code)) throw e;
           onProgress(0, null);
           await this._wait(backoff(n + 1), a, signal);

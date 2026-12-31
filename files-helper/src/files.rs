@@ -346,11 +346,13 @@ impl Files {
     }
 
     /// Abgebrochen: nichts bleibt.
+    /// Doch nicht: die Datei verschwindet, auch wenn sie eben noch fertig geworden ist.
     pub fn drop_out(&mut self, n: u32) {
-        if let Some(mut o) = self.outs.remove(&n) {
-            o.file = None;
+        // der offene Handle geht mit dem Eintrag zu
+        let p = self.outs.remove(&n).map(|o| o.tmp).or_else(|| self.saved.remove(&n));
+        if let Some(p) = p {
             for i in 0..6 {
-                match std::fs::remove_file(&o.tmp) {
+                match std::fs::remove_file(&p) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(50 << i)),
                     _ => break,
                 }

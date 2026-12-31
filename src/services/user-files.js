@@ -25,13 +25,14 @@
  */
 
 const path = require('path');
+const { performance } = require('perf_hooks');
 const { windowsName, fitName, NAME_MAX } = require('../utils/remote-files');
 
 const FRAME_MAX = 4 * 1024 * 1024 + 16;
 const READ_MAX = 1024 * 1024;
 const START_MS = 30000;
 const ASK_MS = 120000; // a network drive may take its time
-const ALIVE_MS = 30 * 60 * 1000; // so long signs of life count while it goes through folders
+const ALIVE_MS = 30 * 60 * 1000; // so long signs of life and parts of an answer give more time
 const ITEMS_MAX = 20000;
 const CHOICE_MAX = 32 * 1024 * 1024; // bytes one choice may take here (names, folders, links)
 const LINK_MAX = 2000;
@@ -56,10 +57,11 @@ class UserFiles {
    * @param {Function} [o.spawn] - child_process.spawn (tests)
    * @param {string[]} [o.args] - tests
    * @param {number} [o.askMs]
+   * @param {() => number} [o.clock] - ms, not the time of day: that one can be set
    */
-  constructor({ exe, log, spawn = require('child_process').spawn, args = ['launch'], askMs = ASK_MS }) {
+  constructor({ exe, log, spawn = require('child_process').spawn, args = ['launch'], askMs = ASK_MS, clock = () => performance.now() }) {
     if (typeof exe !== 'string' || !path.isAbsolute(exe)) throw new TypeError('UserFiles: exe');
-    Object.assign(this, { exe, spawn, args, askMs });
+    Object.assign(this, { exe, spawn, args, askMs, clock });
     this.log = log || noopLog();
     this.run = null; // { proc, ready, asks: Map, buf, dead }
     this.next = 1;
@@ -139,12 +141,12 @@ class UserFiles {
     if (m.error !== undefined) { a.fail(fault(CODES.has(m.error) ? m.error : 'local_denied')); return true; }
     if (m.more === true) {
       if (!a.more || !a.more(m)) return false;
-      this._moved(run);
+      this._moved(run, a);
       return true;
     }
     if (m.alive === true) {
       if (!a.more) return false;
-      if (Date.now() - a.since < ALIVE_MS) this._moved(run);
+      this._moved(run, a);
       return true;
     }
     if (a.bytes !== null) return false;
@@ -152,8 +154,11 @@ class UserFiles {
     return true;
   }
 
-  /** It goes on: the time begins anew, also for what waits behind it (one after the other). */
-  _moved(run) { for (const a of run.asks.values()) a.moved(); }
+  /**
+   * It goes on with `busy`: the time begins anew, also for what waits behind it (one after the other). Not for ever: a
+   * helper that was taken over could hold up everything.
+   */
+  _moved(run, busy) { if (this.clock() - busy.since < ALIVE_MS) for (const a of run.asks.values()) a.moved(); }
 
   _hello(run, m) {
     if (m.event === 'error') {
@@ -182,7 +187,7 @@ class UserFiles {
       let timer = late();
       const moved = () => { clearTimeout(timer); timer = late(); };
       const over = (fn) => (v) => { clearTimeout(timer); run.asks.delete(r); fn(v); };
-      run.asks.set(r, { bytes, more, moved, since: Date.now(), done: over((v) => ok({ run, m: v })), fail: over(no) });
+      run.asks.set(r, { bytes, more, moved, since: this.clock(), done: over((v) => ok({ run, m: v })), fail: over(no) });
       frame(run.proc.stdin, 0x4a, Buffer.from(JSON.stringify({ ...body, r })));
       if (data) frame(run.proc.stdin, 0x44, data);
     });
@@ -282,6 +287,7 @@ class UserFiles {
         for (let i = 1; i < 1000; i++) {
           const name = fitName(w.name, max, i === 1 ? '' : ` (${i})`);
           const r = (await this._ask({ op: 'finish', n, name }, { run })).m;
+          if (over) throw fault('invalid'); // dropped in the meantime
           if (r.taken === true) continue;
           over = true;
           space.outs.delete(me);

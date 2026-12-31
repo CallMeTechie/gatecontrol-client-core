@@ -249,6 +249,55 @@ describe('RemoteFiles against the test server', () => {
     assert.deepEqual(fs.readdirSync(downloads), []);
   });
 
+  it('stopped while the helper goes through a slow folder: at once, and nothing stays on the disk', async () => {
+    const wait = (ms) => new Promise((ok) => { setTimeout(ok, ms); });
+    // where the download is when the folder begins: not begun, being written, being finished
+    for (const at of ['begin', 'write', 'finish']) {
+      const { f, rf, id, downloads } = await setup({}, 'alive'); // busy for 1.2 s
+      const u = rf.userFiles;
+      f.put('/home/demo/a', Buffer.alloc(MiB));
+      await u._start();
+      const dir = path.join(path.dirname(downloads), 'langsam');
+      fs.mkdirSync(dir);
+      let choice = null;
+      let entered;
+      const there = new Promise((ok) => { entered = ok; });
+      const slow = (fn) => (...x) => { if (!choice) { choice = u.choose([dir]); entered(); } return fn(...x); };
+      const { begin } = u;
+      if (at === 'begin') u.begin = slow(begin.bind(u)); else u.begin = async () => { const o = await begin.call(u); o[at] = slow(o[at]); return o; };
+      const halt = new AbortController();
+      const saving = rf.save(id, { dir: enc('/home/demo'), id: enc('a'), name: 'a' }, () => {}, halt.signal);
+      await there;
+      await wait(50);
+      const t = performance.now();
+      halt.abort();
+      await assert.rejects(saving, code('stopped'));
+      assert.ok(performance.now() - t < 300, at);
+      await choice;
+      // what came too late is dropped right after it came
+      const left = () => (fs.existsSync(downloads) ? fs.readdirSync(downloads) : []);
+      await wait(100);
+      for (let i = 0; i < 100 && left().length; i++) await wait(20);
+      assert.deepEqual(left(), [], at);
+      assert.equal(u.space.outs.size, 0);
+    }
+  });
+
+  it('an upload stopped while the helper is busy: at once', async () => {
+    const { rf, id, chosen } = await setup();
+    const item = await chosen('x', 'abc');
+    let closed = 0;
+    let open;
+    item.open = () => new Promise((ok) => { open = ok; });
+    const halt = new AbortController();
+    const sending = rf.send(id, { item, upload: 'a'.repeat(24) }, () => {}, halt.signal);
+    halt.abort();
+    await assert.rejects(sending, code('stopped'));
+    open({ close: async () => { closed++; } });
+    await new Promise((ok) => { setImmediate(ok); });
+    assert.equal(closed, 1);
+  });
+
   it('a picture stays in the memory, at most 30 MB', async () => {
     const { f, rf, id, downloads, chosen } = await setup();
     f.put('/home/demo/p.png', '\x89PNG');

@@ -71,15 +71,22 @@ describe('UserFiles', () => {
     const out = t.u.begin(); // a download at the same time: its answer comes after the folder
     assert.equal((await choice).items.length, 1);
     await (await out).drop();
-    // a helper that says so for ever
-    const e = setup('alive', { askMs: 400 });
-    fs.writeFileSync(path.join(e.d, 'f'), 'x');
-    await e.u._start();
-    const { now } = Date;
-    const long = e.u.choose([path.join(e.d, 'f')]);
-    await new Promise((ok) => { setImmediate(ok); });
-    Date.now = () => now() + 31 * 60 * 1000;
-    try { await assert.rejects(long, code('local_helper')); } finally { Date.now = now; }
+    // a helper that says so for ever, or sends one part after the other: with a clock that is 31 minutes on
+    for (const fake of ['alive-ever', 'parts-ever']) {
+      let on = 0;
+      const e = setup(fake, { askMs: 400, clock: () => performance.now() + on });
+      fs.writeFileSync(path.join(e.d, 'f'), 'x');
+      await e.u._start();
+      const all = Promise.allSettled([e.u.choose([path.join(e.d, 'f')]), e.u.begin()]);
+      await new Promise((ok) => { setTimeout(ok, 700); });
+      assert.equal(e.u.run.dead, false, `${fake}: longer than its time so far`);
+      const { now } = Date;
+      Date.now = () => now() + 31 * 60 * 1000; // the time of day has no say
+      try { await new Promise((ok) => { setTimeout(ok, 500); }); } finally { Date.now = now; }
+      assert.equal(e.u.run.dead, false);
+      on = 31 * 60 * 1000;
+      assert.deepEqual((await all).map((r) => r.reason && r.reason.code), ['local_helper', 'local_helper'], fake);
+    }
   });
 
   it('room for all that is being saved together', async () => {

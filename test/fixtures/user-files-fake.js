@@ -76,6 +76,8 @@ function work(m, data) {
         }, 1200);
         return null;
       }
+      if (FAKE === 'alive-ever') { busy = []; setInterval(() => say({ r: m.r, alive: true }), 100); return null; }
+      if (FAKE === 'parts-ever') { busy = []; setInterval(() => say({ r: m.r, more: true, items: [{ n: ++next, name: 'a', size: 1, folders: [], link: null }] }), 100); return null; }
       if (FAKE === 'empty-parts') { setInterval(() => say({ r: m.r, more: true, items: [] }), 50); return null; }
       if (r.items.length) say({ r: m.r, more: true, items: r.items });
       return { skipped: r.skipped };
@@ -110,7 +112,7 @@ function work(m, data) {
       saved.set(m.n, to);
       return { marked: FAKE !== 'unmarked' };
     }
-    case 'drop': if (o) fs.rmSync(o, { force: true }); outs.delete(m.n); return {};
+    case 'drop': if (o || saved.has(m.n)) fs.rmSync(o || saved.get(m.n), { force: true }); outs.delete(m.n); saved.delete(m.n); return {};
     case 'show': fs.writeFileSync(path.join(DOWNLOADS, '..', 'shown.txt'), saved.get(m.n)); return { shown: true };
     default: return no('invalid');
   }

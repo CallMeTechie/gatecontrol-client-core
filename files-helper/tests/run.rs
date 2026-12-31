@@ -153,6 +153,11 @@ fn save_and_drop() {
         assert_eq!(c.ask(json!({ "op": "finish", "n": b["n"], "name": bad }))["error"], "invalid", "{bad}");
     }
     c.ask(json!({ "op": "drop", "n": b["n"] }));
+    // auch eine, die eben fertig geworden ist
+    let late = c.save("spaet.txt", b"x");
+    assert!(d.join("spaet.txt").exists());
+    c.ask(json!({ "op": "drop", "n": late["n"] }));
+    assert!(!d.join("spaet.txt").exists());
     assert_eq!(fs::read(d.join("a.txt")).unwrap(), b"eins");
     assert_eq!(fs::read(d.join("b.txt")).unwrap(), b"alt");
     assert!(!victim.exists());
