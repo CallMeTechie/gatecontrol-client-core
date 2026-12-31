@@ -38,8 +38,25 @@ describe('names of files from others', () => {
     assert.equal(f.visibleName(null), null);
   });
 
+  it('a long name keeps its ending or gets none, never another one', () => {
+    for (const [safe, max] of [[messenger.safeFileName, 120], [gd.safeFileName, 180]]) {
+      for (const e of ['exe', 'bat', 'hta']) {
+        for (const tail of ['.abcdefghijklmnop', `.${'b'.repeat(30)}`, `.${'b'.repeat(2000)}`, `.x${' '.repeat(40)}y`, `${' '.repeat(30)}z`]) {
+          for (let k = -3; k <= 3; k++) {
+            const n = safe(`${'a'.repeat(max - 1 - e.length + k)}.${e}${tail}`);
+            assert.ok(n.length <= max);
+            assert.notEqual(f.endingOf(n), e, n);
+          }
+        }
+        assert.equal(f.endingOf(safe(`${'a'.repeat(5000)}.${e}`)), e);
+      }
+      assert.match(safe(`${'a'.repeat(300)}.jpeg`), /^a+\.jpeg$/);
+      assert.equal(safe(`${'a'.repeat(300)}.jpeg`).length, max);
+    }
+  });
+
   it('other scripts and emoji stay as they are', () => {
-    for (const n of ['Größe – 5 €.pdf', '見積書.docx', 'می\u200cخواهم.pdf', 'Familie 👨\u200d👩\u200d👧 ❤\ufe0f.jpg', 'עברית.txt']) {
+    for (const n of ['Größe – 5 €.pdf', '見積書.docx', 'می\u200cخواهم.pdf', 'Familie 👨\u200d👩\u200d👧 ❤\ufe0f.jpg', 'עברית.txt', 'England 🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}.png']) {
       assert.equal(f.visibleName(n), n);
       assert.equal(messenger.safeFileName(n), n);
     }
@@ -50,7 +67,9 @@ describe('types that are not opened', () => {
   it('programs, scripts, links, disk images, macros and the like', () => {
     const list = `exe com bat cmd msi msix appinstaller scr pif cpl ps1 vbs js jse wsf wsh sct hta jar py reg inf lnk url website webloc
       appref-ms theme themepack deskthemepack scf library-ms search-ms searchconnector-ms settingcontent-ms iso img vhd vhdx vhdset
-      docm dotm xlsm xltm xlsb xlam xll slk iqy pptm potm ppam ppsm accdb mdb one chm hlp msc rdp wsb diagcab ppkg svg html xml`;
+      docm dotm xlsm xltm xlsb xlam xll slk iqy pptm potm ppam ppsm accdb mdb one chm hlp msc rdp wsb diagcab ppkg svg html xml
+      vsdm vssm vstm pub webpnp printerexport vsmacros xnk prf pcd ops wcx app asx eappx eappxbundle emsix emsixbundle appcontent-ms
+      code-workspace jsproj sqlproj cab rdg oft cer crt der p7b pfx p12`;
     for (const e of list.trim().split(/\s+/)) {
       for (const n of [`a.${e}`, `a.${e.toUpperCase()}`, `Rechnung.pdf.${e}`, `a.${e}.`, `a.${e} `, `a.${e} . .`, `.${e}`, `a.${e}\u202c`, `a.${e}\u200d`, `C:\\x\\a.${e}`]) {
         assert.equal(f.unsafeToOpen(n), true, JSON.stringify(n));
@@ -62,20 +81,38 @@ describe('types that are not opened', () => {
   });
 
   it('documents, pictures, films, archives are', () => {
-    for (const n of ['a.pdf', 'a.docx', 'a.xlsx', 'a.pptx', 'a.odt', 'a.txt', 'a.csv', 'a.jpg', 'a.heic', 'a.mp4', 'a.ts', 'a.mkv', 'a.mp3', 'a.zip', 'a.eml', 'a.ics', 'a.vcf', 'exe', 'exe.pdf', 'ohne', '', null]) {
+    for (const n of ['a.pdf', 'a.doc', 'a.xls', 'a.ppt', 'a.rtf', 'a.docx', 'a.xlsx', 'a.pptx', 'a.odt', 'a.txt', 'a.csv', 'a.jpg', 'a.heic', 'a.mp4', 'a.ts', 'a.mkv', 'a.mp3', 'a.zip', 'a.eml', 'a.ics', 'a.vcf', 'exe', 'exe.pdf', 'ohne', '', null]) {
       assert.equal(f.unsafeToOpen(n), false, String(n));
     }
   });
 
-  it('is the one list of every place that opens a file', () => {
-    assert.equal(messenger.unsafeToOpen, f.unsafeToOpen);
+  it('foreign-file.js is the only place that opens a file or a folder', () => {
     const src = path.join(__dirname, '..', 'src');
-    const all = fs.readdirSync(src, { recursive: true }).map(String).filter((n) => n.endsWith('.js'));
-    const opening = all.filter((n) => /^(?! \*).*\b(?:shell|this)\._?openPath\(/m.test(fs.readFileSync(path.join(src, n), 'utf8'))).map((n) => n.replaceAll('\\', '/')).sort();
-    // a new place belongs here and checks the type. Not others' files: drive-sync.js (a folder), updater.js (its signed installer)
-    const own = ['services/drive-sync.js', 'services/updater.js'];
-    assert.deepEqual(opening, ['ipc/messenger-handlers.js', 'services/drive-sync.js', 'services/drive.js', 'services/gatedrop.js', 'services/mail.js', 'services/media-external.js', 'services/notes.js', 'services/updater.js']);
-    for (const n of opening.filter((x) => !own.includes(x))) assert.match(fs.readFileSync(path.join(src, n), 'utf8'), /unsafeToOpen\(/, n);
+    const all = fs.readdirSync(src, { recursive: true }).map((n) => String(n).replaceAll('\\', '/')).filter((n) => n.endsWith('.js') && n !== 'utils/foreign-file.js');
+    // a call, also an optional one or ['openPath'](…); comments do not count
+    const calls = all.flatMap((n) => fs.readFileSync(path.join(src, n), 'utf8').split('\n')
+      .filter((l) => !/^\s*(?:\*|\/\/)/.test(l) && /openPath['"\]]*(?:\?\.)?\(/.test(l)).map((l) => `${n}: ${l.trim()}`));
+    // the app's own installer, checked by hash and signature
+    assert.deepEqual(calls, [
+      'services/updater.js: this._openPath = openPath || ((p) => shell.openPath(p));',
+      'services/updater.js: shellError = await this._openPath(file);',
+    ]);
+  });
+
+  it('openForeign: the type of the path that is handed on decides; openFolder: folders only', async () => {
+    const opened = [];
+    const shell = { openPath: async (p) => { opened.push(p); return p.endsWith('kaputt.pdf') ? 'no app' : ''; } };
+    assert.deepEqual(await f.openForeign(shell, 'C:\\t\\a.pdf'), { ok: true });
+    assert.equal((await f.openForeign(shell, 'C:\\t\\a.pdf.exe')).code, 'unsafe');
+    assert.equal((await f.openForeign(shell, 'C:\\t\\a.pdf', { mime: 'text/html' })).code, 'unsafe');
+    assert.deepEqual(await f.openForeign(shell, '/t/kaputt.pdf'), { ok: false, code: 'open_failed', error: 'no app' });
+    assert.deepEqual(opened, ['C:\\t\\a.pdf', '/t/kaputt.pdf']);
+    const d = tmpDir();
+    const file = path.join(d, 'x.bat');
+    fs.writeFileSync(file, '');
+    assert.equal((await f.openFolder(shell, d)).ok, true);
+    assert.equal((await f.openFolder(shell, file)).code, 'open_failed');
+    assert.equal(opened.length, 3);
   });
 });
 

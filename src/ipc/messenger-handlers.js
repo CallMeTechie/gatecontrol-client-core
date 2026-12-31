@@ -143,7 +143,7 @@ const path = require('path');
 const {
   posInt, isClientId, isMediaId, isAvatarPath, isNotifyMediaPath, safeFileName, extForMime, extOf, prefsBody,
 } = require('../utils/messenger');
-const { unsafeToOpen, writeMarked } = require('../utils/foreign-file');
+const { unsafeToOpen, openForeign, writeMarked } = require('../utils/foreign-file');
 const SC = require('../utils/scan');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 
@@ -436,12 +436,9 @@ function registerMessengerHandlers(handle, {
     await fsp.mkdir(dir, { recursive: true });
     const file = path.join(dir, name);
     await writeMarked(file, r.data);
-    const err = await shell.openPath(file);
-    if (err) {
-      log.warn(`Opening a chat file failed: ${err}`);
-      return { ok: false, code: 'open_failed', error: String(err) };
-    }
-    return { ok: true };
+    const opened = await openForeign(shell, file, { mime: r.mime });
+    if (opened.code === 'open_failed') log.warn(`Opening a chat file failed: ${opened.error}`);
+    return opened;
   }));
 
   // ── Messenger 1.4.0 ──────────────────────────────────────

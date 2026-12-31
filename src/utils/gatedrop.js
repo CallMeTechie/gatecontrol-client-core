@@ -13,7 +13,7 @@
 
 const path = require('path');
 const SC = require('./scan');
-const { stripHidden } = require('./foreign-file');
+const { stripHidden, shorten } = require('./foreign-file');
 
 const PLUGIN_ID = 'gatecontrol-gatedrop';
 const APP_ROUTE = `plg-${PLUGIN_ID}`;
@@ -126,15 +126,11 @@ const RESERVED_RE = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\..*)?
 function safeFileName(name, fallback = null) {
   if (typeof name !== 'string') return fallback;
   let s = stripHidden(name.normalize('NFC')).replace(/[\u0000-\u001F\u007F]/g, '');
-  s = s.split(/[\\/]/).pop();                 // only the last part of a path
+  s = shorten(s.split(/[\\/]/).pop(), 1000);  // only the last part of a path
   s = s.replace(/[<>:"|?*]/g, '_').replace(/^[\s.]+/, '').replace(/[\s.]+$/, '');
   if (!s || s === '.' || s === '..') return fallback;
   if (RESERVED_RE.test(s)) s = `_${s}`;
-  if (s.length > 180) {
-    const ext = path.extname(s).slice(0, 20);
-    s = s.slice(0, 180 - ext.length).replace(/[\s.]+$/, '') + ext;
-  }
-  return s || fallback;
+  return shorten(s, 180) || fallback;
 }
 
 /** 'Bericht.pdf', 2 → 'Bericht (2).pdf' */
@@ -467,7 +463,7 @@ function normalizeItems(list) {
     out.push({
       index: idx !== null && idx < MAX_ITEMS ? idx : i,
       mediaId,
-      name: safeFileName(str(o.name, 400), `datei-${i + 1}`),
+      name: safeFileName(o.name, `datei-${i + 1}`),
       mime: str(o.mime, 120) || guessMime(o.name),
       bytes: nonNegInt(o.bytes),
       local: bool(o.local),

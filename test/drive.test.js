@@ -373,6 +373,15 @@ describe('DriveService', () => {
     assert.ok(reallyMarked(r.path) && reallyMarked(dest));
     await svc.open(12);
     assert.equal(seen.at(-1).file, r.path);
+    // cut to its length: the name on this PC counts
+    const count = seen.length;
+    for (const e of ['exe', 'bat', 'hta']) {
+      srv.state.nodes.get(12).name = `${'Rechnung '.repeat(20).slice(0, 119 - e.length)}.${e}.abcdefghijklmnop`;
+      srv.state.nodes.get(12).rev += 1;
+      const long = await svc.open(12);
+      assert.doesNotMatch(long.path || '', new RegExp(`\\.${e}$`));
+    }
+    assert.ok(seen.length > count);
     srv.state.nodes.get(12).name = 'Bild\u202efdp.theme';
     assert.equal((await svc.open(12)).code, 'unsafe');
   });

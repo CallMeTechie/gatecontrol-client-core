@@ -70,7 +70,7 @@ const Shop = require('../utils/notes-shopping');
 const Ev = require('../utils/notes-events');
 const { guessMime } = require('../utils/gatedrop');
 const { safeFileName } = require('../utils/messenger');
-const { unsafeToOpen, visibleName, markInternet, markedStream } = require('../utils/foreign-file');
+const { unsafeToOpen, visibleName, openForeign, markInternet, markedStream } = require('../utils/foreign-file');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 
@@ -1297,9 +1297,8 @@ class NotesService extends EventEmitter {
       if (unsafeToOpen(fname, a.mime)) return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
       const file = path.join(this.tempDir(), `a${N.posId(id)}-${crypto.randomBytes(4).toString('hex')}`, fname);
       await this._attachmentFile(a, vid, keys, file);
-      const err = await this.shell.openPath(file);
-      if (err) return { ok: false, code: 'open_failed', error: String(err) };
-      return { ok: true, path: file };
+      const r = await openForeign(this.shell, file, { mime: a.mime });
+      return r.ok ? { ok: true, path: file } : r;
     });
   }
 

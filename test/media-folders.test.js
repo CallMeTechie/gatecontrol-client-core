@@ -443,7 +443,8 @@ describe('MediaExternal', () => {
     assert.equal(await x.vlcPath(), null);
     assert.deepEqual(await x.openWithDefault('https://192.168.1.20/a.mkv'), { ok: false, code: 'unsupported' });
     assert.deepEqual(await x.openWithDefault('\\\\nas\\filme\\a.mkv.lnk'), { ok: false, code: 'unsupported' });
-    assert.equal((await x.openWithDefault('\\\\nas\\filme\\a.mkv')).ok, true);
+    for (const n of ['a.pdf', 'a', 'a.jpg', 'a.srt', 'a.exe:b.mkv']) assert.deepEqual(await x.openWithDefault(`\\\\nas\\filme\\${n}`), { ok: false, code: 'unsupported' }, n);
+    for (const n of ['a.mkv', 'b.mp3']) assert.equal((await x.openWithDefault(`\\\\nas\\filme\\${n}`)).ok, true);
     assert.deepEqual(await x.openInVlc('gcmedia://media/x/y'), { ok: false, code: 'no_vlc' });
     x.close();
   });

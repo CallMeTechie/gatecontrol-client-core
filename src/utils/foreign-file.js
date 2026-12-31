@@ -6,6 +6,9 @@
  *   stripHidden(name)          a name to save under: without characters that turn the writing direction or that nobody sees
  *   visibleName(name)          the same name to show: each of those characters as „�“
  *   unsafeToOpen(name, mime)   true: the app shows such a file in its folder or saves it, but does not open it
+ *   openForeign(shell, file) the one way such a file is opened: checks the type of the very file handed on
+ *   openFolder(shell, dir)     a folder in the Explorer, never a file
+ *   shorten(name, max)         cut to a length without giving the name another ending
  *   openMarked(file)           a file for writing, marked „from the internet“ before the first byte → FileHandle
  *   markedStream(file)         the same as a writable stream
  *   writeMarked(file, data)    the same in one go
@@ -16,6 +19,7 @@
  */
 
 const fs = require('fs');
+const path = require('path');
 
 // ─── names ───
 
@@ -23,13 +27,26 @@ const fs = require('fs');
 // line and paragraph separators, invisible operators, BOM, interlinear marks, tags, lone surrogates. Not among them:
 // U+200C / U+200D and the variation selectors, which Persian, Hindi and emoji need.
 const HIDDEN = '[\\u0080-\\u009f\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5\\u180e\\u200b\\u200e\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u3164\\ufeff\\uffa0\\ufff9-\\ufffb\\u{e0000}-\\u{e007f}\\p{Cs}]';
-const HIDDEN_RE = new RegExp(HIDDEN, 'gu');
+// the flags of England, Scotland, Wales are a black flag and tags: these stay
+const HIDDEN_RE = new RegExp(`(\\u{1f3f4}[\\u{e0030}-\\u{e0039}\\u{e0061}-\\u{e007a}]{2,6}\\u{e007f})|${HIDDEN}`, 'gu');
 
 /** Also without the „�“ of visibleName(): the page hands back the name it shows. */
-const stripHidden = (name) => String(name === null || name === undefined ? '' : name).replace(HIDDEN_RE, '').replace(/\ufffd/g, '');
+const stripHidden = (name) => String(name === null || name === undefined ? '' : name).replace(HIDDEN_RE, '$1').replace(/\ufffd/g, '');
 
 /** For showing only; null and '' stay as they are. */
-const visibleName = (name) => (typeof name === 'string' ? name.replace(HIDDEN_RE, '\ufffd') : name);
+const visibleName = (name) => (typeof name === 'string' ? name.replace(HIDDEN_RE, (_, flag) => flag || '\ufffd') : name);
+
+/**
+ * A name in at most `max` units. A short ending stays; one that is too long to be one goes with every other dot, so that
+ * nothing before it becomes the ending.
+ */
+function shorten(name, max) {
+  if (name.length <= max) return name;
+  const at = name.lastIndexOf('.');
+  const end = at > 0 && name.length - at <= 20 ? name.slice(at) : '';
+  const cut = name.slice(0, max - end.length).replace(/[\ud800-\udbff]$/, '');
+  return end ? cut + end : cut.replace(/\./g, '_').trimEnd();
+}
 
 // ─── types ───
 
@@ -38,23 +55,28 @@ const words = (s) => s.trim().split(/\s+/);
 const UNSAFE_EXT = new Set([
   // programs, installers, libraries
   ...words(`exe com bat cmd pif scr cpl msi msp mst msu msix msixbundle appx appxbundle appinstaller application appref-ms
-    gadget dll sys drv ocx jar jnlp xbap xap air vsix ppkg diagcab diagcfg diagpkg msc msrcincident job`),
+    gadget dll sys drv ocx jar jnlp xbap xap air vsix ppkg diagcab diagcfg diagpkg msc msrcincident job
+    eappx eappxbundle emsix emsixbundle app wcx cab webpnp printerexport`),
   // scripts
   ...words(`ps1 ps1xml ps2 ps2xml psm1 psd1 psc1 psc2 pssc psrc cdxml msh msh1 msh2 mshxml msh1xml msh2xml vb vbs vbe vbscript
     js jse mjs cjs ws wsf wsc wsh sct shb shs hta htc bas csx fsx py pyc pyo pyw pyz pyzw rb rbw pl pm sh bash zsh ksh csh fish
     command lua tcl php ahk au3 a3x`),
   // links, folders that are none, settings, connections
   ...words(`lnk url website webloc desklink mydocs mapimail zfsendtotarget scf library-ms search-ms searchconnector-ms
-    settingcontent-ms theme themepack deskthemepack contact group reg inf ins isp udl rdp ica wsb local manifest osd xrm-ms`),
+    settingcontent-ms theme themepack deskthemepack contact group reg inf ins isp udl rdp rdg ica wsb local manifest osd xrm-ms
+    appcontent-ms asx prf pcd ops xnk`),
   // help and pages with script
   ...words('chm chw hlp html htm xhtml xht shtml mht mhtml svg svgz xml xsl xslt xaml swf'),
+  // certificates: opening offers to install them
+  ...words('cer crt der p7b pfx p12'),
   // disk images
   ...words('iso img vhd vhdx vhdset avhd avhdx udf isz vfd vmdk wim esd'),
   // Office with macros, add-ins, data connections, Access, OneNote
   ...words(`docm dotm wbk wll wiz xlsm xltm xlam xlsb xla xll xlm slk iqy oqy dqy rqy odc pptm potm ppam ppsm sldm ppa
-    accda accdb accde accdr accdt accdu ade adp adn mda mdb mde mdn mdt mdw mdz maf mag mam maq mar mas mat mau mav maw one onepkg`),
+    accda accdb accde accdr accdt accdu ade adp adn mda mdb mde mdn mdt mdw mdz maf mag mam maq mar mas mat mau mav maw one onepkg
+    vsdm vssm vstm vsmacros pub oft`),
   // projects that run commands when they are opened
-  ...words('sln csproj vbproj vcxproj fsproj proj msbuild'),
+  ...words('sln csproj vbproj vcxproj fsproj jsproj sqlproj proj msbuild code-workspace'),
 ]);
 
 const CLSID_RE = /\.\{[0-9a-f-]{36}\}$/i;
@@ -77,6 +99,27 @@ const UNSAFE_MIME = new Set([
 function unsafeToOpen(fileName, mime) {
   if (UNSAFE_EXT.has(endingOf(fileName)) || CLSID_RE.test(stripHidden(fileName).trim())) return true;
   return UNSAFE_MIME.has(String(mime || '').toLowerCase());
+}
+
+// ─── opening ───
+
+/**
+ * Hands a file from others to its program → { ok: true } | { ok: false, code: 'unsafe' | 'open_failed', error }.
+ * The type is checked on the path that is handed on, whatever was checked before.
+ */
+async function openForeign(shell, file, { mime = null } = {}) {
+  // win32: both separators count
+  if (unsafeToOpen(path.win32.basename(file), mime)) return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
+  const err = await shell.openPath(file);
+  return err ? { ok: false, code: 'open_failed', error: String(err) } : { ok: true };
+}
+
+/** A folder in the Explorer → { ok: true } | { ok: false, code: 'open_failed', error }. */
+async function openFolder(shell, dir) {
+  const st = await fs.promises.stat(dir).catch(() => null);
+  if (!st || !st.isDirectory()) return { ok: false, code: 'open_failed', error: 'not a folder' };
+  const err = await shell.openPath(dir);
+  return err ? { ok: false, code: 'open_failed', error: String(err) } : { ok: true };
 }
 
 // ─── the mark ───
@@ -113,4 +156,4 @@ async function writeMarked(file, data) {
   try { await h.writeFile(data); } finally { await h.close(); }
 }
 
-module.exports = { stripHidden, visibleName, unsafeToOpen, endingOf, UNSAFE_EXT, markInternet, openMarked, markedStream, writeMarked, ZONE, host };
+module.exports = { stripHidden, visibleName, shorten, unsafeToOpen, openForeign, openFolder, endingOf, UNSAFE_EXT, markInternet, openMarked, markedStream, writeMarked, ZONE, host };

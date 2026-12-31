@@ -73,7 +73,7 @@ const gd = require('../utils/gatedrop');
 const { buildToastXml } = require('../utils/toast-xml');
 const { isSafeExternalUrl } = require('../utils/external-url');
 const SC = require('../utils/scan');
-const { unsafeToOpen, visibleName, markInternet, markedStream } = require('../utils/foreign-file');
+const { unsafeToOpen, visibleName, openForeign, openFolder, markInternet, markedStream } = require('../utils/foreign-file');
 const { userPath } = require('../utils/user-folders');
 
 const { GateDropError } = GateDropApi;
@@ -1158,7 +1158,6 @@ class GateDropService extends EventEmitter {
     let failed = 0;
     // GateDrop 1.4: files the host's virus scan blocks are not loaded; one still being checked is looked at again
     const blocked = send.items.filter((it) => SC.isBlocked(it.scan)).map((it) => ({ index: it.index, name: it.name, scan: it.scan }));
-    this._scanRecheck(p, send, blocked);
     for (const it of send.items) {
       if (!it.mediaId || !it.available) continue; // local on the sender's device / removed / blocked
       if (haveIdx.has(it.index)) continue; // saved by an earlier attempt
@@ -1176,6 +1175,8 @@ class GateDropService extends EventEmitter {
         this.log.warn(`GateDrop item ${it.name} could not be loaded: ${err.code || err.message}`);
       }
     }
+    // after the files of this run: the next look must not load them a second time
+    this._scanRecheck(p, send, blocked);
     // GateDrop 1.4: a file the host still checks (pending) is loaded once it is clean
     const checking = blocked.some((b) => b.scan && b.scan.state === 'pending');
     if (!files.length && !have.length && !send.text && !send.link && blocked.length && !failed) {
@@ -1538,8 +1539,8 @@ class GateDropService extends EventEmitter {
     const dir = await this._receiveDir();
     await fs.promises.mkdir(dir, { recursive: true }).catch(() => {});
     if (this.shell && typeof this.shell.openPath === 'function') {
-      const err = await this.shell.openPath(dir);
-      if (err) throw new GateDropError(err, { code: 'open_failed' });
+      const r = await openFolder(this.shell, dir);
+      if (!r.ok) throw new GateDropError(r.error, { code: r.code });
     }
     return { ok: true };
   }
@@ -1557,8 +1558,9 @@ class GateDropService extends EventEmitter {
     // saved by an older version of the app: without the mark. A newer one's is left alone, the person may have removed it
     if (!this._savedList().some((r) => r.files.some((f) => f.path === p && f.marked === true))) await markInternet(p);
     if (this.shell && typeof this.shell.openPath === 'function') {
-      const err = await this.shell.openPath(p);
-      if (err) throw new GateDropError(err, { code: 'open_failed' });
+      const r = await openForeign(this.shell, p);
+      if (r.code === 'open_failed') throw new GateDropError(r.error, { code: r.code });
+      return r;
     }
     return { ok: true };
   }

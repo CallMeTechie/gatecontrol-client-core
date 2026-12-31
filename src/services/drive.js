@@ -174,7 +174,7 @@ const G = require('../utils/drive-guard');
 const { pdfText, isPdf } = require('../utils/pdf-text');
 const { shot: readShot, isMediaName } = require('../utils/taken-at');
 const { safeFileName } = require('../utils/messenger');
-const { unsafeToOpen, stripHidden, markInternet, markedStream, writeMarked } = require('../utils/foreign-file');
+const { unsafeToOpen, openForeign, stripHidden, markInternet, markedStream, writeMarked } = require('../utils/foreign-file');
 const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
@@ -2753,14 +2753,11 @@ class DriveService extends EventEmitter {
       }
       if (node.encrypted && node.vaultId) return this._openVaultFile(node, versionId);
       const name = drive.safeName(node.name) || 'Datei';
-      if (unsafeToOpen(name, node.mime)) return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
+      if (unsafeToOpen(safeFileName(name, 'Datei'), node.mime)) return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
       const file = await this._localCopy(node, versionId, name);
-      const err = await this.shell.openPath(file);
-      if (err) {
-        this.log.warn(`Opening a Drive file failed: ${err}`);
-        return { ok: false, code: 'open_failed', error: String(err) };
-      }
-      return { ok: true, path: file };
+      const r = await openForeign(this.shell, file, { mime: node.mime });
+      if (r.code === 'open_failed') this.log.warn(`Opening a Drive file failed: ${r.error}`);
+      return r.ok ? { ok: true, path: file } : r;
     });
   }
 
@@ -2885,7 +2882,7 @@ class DriveService extends EventEmitter {
     await this.vault.tryOpen(node.vaultId);
     this.vault.keys(node.vaultId);
     const name = drive.safeName(this.vault.nameOf(node) || '') || 'Datei';
-    if (unsafeToOpen(name, null)) return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
+    if (unsafeToOpen(safeFileName(name, 'Datei'))) return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
     const dir = path.join(this.tempDir(), 'vault', crypto.randomBytes(8).toString('hex'));
     const file = path.join(dir, safeFileName(name, 'Datei'));
     const row = this._downloadRow(name, node.size);
@@ -2899,12 +2896,9 @@ class DriveService extends EventEmitter {
     }
     this._forgetOpened(dir);
     this._vaultOpenedIn.set(dir, node.vaultId);
-    const err = await this.shell.openPath(file);
-    if (err) {
-      this.log.warn(`Opening a Drive vault file failed: ${err}`);
-      return { ok: false, code: 'open_failed', error: String(err) };
-    }
-    return { ok: true, path: file };
+    const r = await openForeign(this.shell, file);
+    if (r.code === 'open_failed') this.log.warn(`Opening a Drive vault file failed: ${r.error}`);
+    return r.ok ? { ok: true, path: file } : r;
   }
 
   /**

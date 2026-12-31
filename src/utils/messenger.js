@@ -9,7 +9,7 @@
  */
 
 const crypto = require('crypto');
-const { stripHidden, unsafeToOpen } = require('./foreign-file');
+const { stripHidden, shorten, unsafeToOpen } = require('./foreign-file');
 
 const PLUGIN_ID = 'gatecontrol-messenger';
 const CHAT_TOPIC = `plugin:${PLUGIN_ID}:message`;
@@ -278,14 +278,10 @@ function extOf(name) {
  * device names, at most 120 characters. `fallback` when nothing is left.
  */
 function safeFileName(name, fallback = 'datei') {
-  let s = stripHidden(name).slice(0, 1000).replace(/^.*[\\/]/, '');
+  let s = shorten(stripHidden(name).split(/[\\/]/).pop(), 1000);
   s = s.replace(/[\u0000-\u001f<>:"/\\|?*\u007f]/g, '_').replace(/^[\s.]+|[\s.]+$/g, '');
   if (/^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(s)) s = `_${s}`;
-  if (s.length > 120) {
-    const ext = extOf(s);
-    s = ext && ext.length < 12 ? `${s.slice(0, 119 - ext.length)}.${ext}` : s.slice(0, 120);
-  }
-  return s || fallback;
+  return shorten(s, 120) || fallback;
 }
 
 /** File extension for a stored type (used when a message has no file name). */
