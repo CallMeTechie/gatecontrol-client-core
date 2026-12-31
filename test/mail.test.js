@@ -32,6 +32,8 @@ const { mailServer, PNG } = require('./fixtures/mail-server');
 
 const log = { info() {}, warn() {}, debug() {}, error() {} };
 
+const { watchMarks, reallyMarked } = require('./fixtures/marks');
+
 const cleanup = [];
 afterEach(async () => {
   for (const fn of cleanup.splice(0).reverse()) { try { await fn(); } catch { /* ignore */ } }
@@ -548,6 +550,26 @@ describe('MailService', () => {
     const s = await svc.saveAttachment(101, 1, { name: 'Rechnung.pdf' });
     assert.equal(s.path, saveTo);
     assert.ok(fs.existsSync(saveTo));
+  });
+
+  it('files from others: attachments are marked before the first byte, a turned name is shown and saved without', async () => {
+    const seen = watchMarks(cleanup);
+    const saveTo = path.join(tmpDir('mail-save-'), 'r.pdf');
+    let offered = null;
+    const dialog = { showSaveDialog: async (...a) => { offered = a.at(-1).defaultPath; return { canceled: false, filePath: saveTo }; } };
+    const { svc } = await setup({}, { shell: { openPath: async () => '' }, dialog });
+    const name = mail.normalizeMessage({ id: 1, accountId: 1, attachments: [{ id: 1, name: 'Bild\u202efdp.pdf' }] }).attachments[0].name;
+    assert.equal(name, 'Bild\ufffdfdp.pdf');
+    const r = await svc.openAttachment(101, 1, { name });
+    assert.equal(path.basename(r.path), 'Bildfdp.pdf');
+    await svc.saveAttachment(101, 1, { name });
+    assert.equal(path.basename(offered), 'Bildfdp.pdf');
+    assert.deepEqual(seen.map((x) => x.size), [0, 0]);
+    assert.ok(reallyMarked(r.path) && reallyMarked(saveTo));
+    // the copy is there already (maybe of an older version of the app)
+    await svc.openAttachment(101, 1, { name });
+    assert.equal(seen.at(-1).file, r.path);
+    assert.equal((await svc.openAttachment(101, 1, { name: 'x.appinstaller' })).code, 'unsafe');
   });
 
   it('AI, family calendar, Drive and "Zum Ablegen"', async () => {

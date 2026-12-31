@@ -42,6 +42,8 @@ const log = { info() {}, warn() {}, debug() {}, error() {} };
 const H = (s) => Buffer.from(s, 'hex');
 const NSX_FILE = path.join(__dirname, 'fixtures', 'notes', 'sample.nsx');
 
+const { watchMarks, reallyMarked } = require('./fixtures/marks');
+
 const cleanup = [];
 afterEach(async () => {
   for (const fn of cleanup.splice(0).reverse()) { try { await fn(); } catch { /* ignore */ } }
@@ -402,6 +404,31 @@ describe('NotesService: notes and attachments', () => {
     await assert.rejects(svc.api.mediaBytes('/api/v1/client/plugins/x'), (e) => e.code === 'invalid');
     const s = await svc.search({ q: 'samstag', area: 'private' });
     assert.deepEqual(s.notes.map((n) => n.title), ['Einkauf Samstag']);
+  });
+});
+
+describe('NotesService: files from others', () => {
+  it('attachments, also a Tresor notebook\'s, are marked before the first byte; a turned name is shown and saved without', async () => {
+    const seen = watchMarks(cleanup);
+    const dir = tmpDir('notes-files-');
+    fs.writeFileSync(path.join(dir, 'a.pdf'), '%PDF');
+    const opened = [];
+    const shell = { openPath: async (p) => { opened.push(fs.readFileSync(p, 'utf8')); return ''; } };
+    const saveTo = path.join(dir, 'saved.pdf');
+    const dialog = { showOpenDialog: async () => ({ canceled: false, filePaths: [path.join(dir, 'a.pdf')] }), showSaveDialog: async () => ({ canceled: false, filePath: saveTo }) };
+    const { srv, svc } = await setup({}, { shell, dialog, consent: fakeConsent() });
+    const note = (await svc.createNote({ notebookId: 32, title: 'x', body: 'y' })).note;
+    const [a] = (await svc.addAttachments({ kind: 'note', refId: note.id })).attachments;
+    srv.state.attachments.get(a.id).name = 'Bild\u202efdp.pdf';
+    assert.equal((await svc.note(note.id)).note.attachments[0].name, 'Bild\ufffdfdp.pdf');
+    const r = await svc.openAttachment(a.id);
+    assert.equal(path.basename(r.path), 'Bildfdp.pdf');
+    await svc.saveAttachment(a.id);
+    assert.deepEqual(seen.map((x) => x.size), [0, 0]);
+    assert.ok(reallyMarked(r.path) && reallyMarked(saveTo));
+    srv.state.attachments.get(a.id).name = 'x.theme';
+    assert.equal((await svc.openAttachment(a.id)).code, 'unsafe');
+    assert.deepEqual(opened, ['%PDF']);
   });
 });
 

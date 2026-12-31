@@ -21,6 +21,7 @@
 const crypto = require('crypto');
 const mailDark = require('./mail-dark');
 const SC = require('./scan');
+const { visibleName } = require('./foreign-file');
 
 const PLUGIN_ID = 'gatecontrol-mail';
 const APP_ROUTE = `plg-${PLUGIN_ID}`;
@@ -460,7 +461,7 @@ function normalizeAttachment(v) {
   const scan = attachmentScan(o);
   return {
     id,
-    name: line(o.name, NAME_MAX) || 'Anhang',
+    name: visibleName(line(o.name, NAME_MAX)) || 'Anhang',
     mime: line(o.mime, 120),
     size: count(o.size) || 0,
     inline: bool(o.inline),
@@ -508,7 +509,7 @@ function draftAttachment(v) {
   const id = o && posId(o.id);
   if (!id) return null;
   const scan = attachmentScan(o);
-  return { id, name: line(o.name, NAME_MAX) || 'Anhang', size: count(o.size) || 0, mime: line(o.mime, 120), as: o.as === 'link' ? 'link' : 'copy', url: httpsUrl(o.url), ...(scan ? { scan } : {}) };
+  return { id, name: visibleName(line(o.name, NAME_MAX)) || 'Anhang', size: count(o.size) || 0, mime: line(o.mime, 120), as: o.as === 'link' ? 'link' : 'copy', url: httpsUrl(o.url), ...(scan ? { scan } : {}) };
 }
 
 /** A `draft` ({ draft } or the draft itself), or null. */
@@ -635,7 +636,7 @@ function normalizeFiling(v) {
         messageId: posId(o.messageId),
         attachmentId: posId(o.attachmentId),
         accountId: posId(o.accountId),
-        name: line(o.name, NAME_MAX) || 'Anhang',
+        name: visibleName(line(o.name, NAME_MAX)) || 'Anhang',
         from: typeof o.from === 'string' ? { name: line(o.from, 200), email: null } : (normalizeAddress(o.from) || { name: null, email: null }),
         date: msOf(o.date),
         suggestion: normalizeSuggestion(o.suggestion),
@@ -650,7 +651,7 @@ function normalizeMedia(v) {
   if (!o || !isMediaId(o.mediaId)) return null;
   const scan = attachmentScan(o);
   // Mail 1.8: the answer carries `scan` (marked, not blocked: the app warns)
-  return { mediaId: o.mediaId, name: line(o.name, NAME_MAX) || 'Anhang', mime: line(o.mime, 120), size: count(o.size) || 0, ...(scan ? { scan } : {}) };
+  return { mediaId: o.mediaId, name: visibleName(line(o.name, NAME_MAX)) || 'Anhang', mime: line(o.mime, 120), size: count(o.size) || 0, ...(scan ? { scan } : {}) };
 }
 
 // ── Request bodies ─────────────────────────────────────────

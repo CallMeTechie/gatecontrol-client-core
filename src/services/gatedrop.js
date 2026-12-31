@@ -73,6 +73,7 @@ const gd = require('../utils/gatedrop');
 const { buildToastXml } = require('../utils/toast-xml');
 const { isSafeExternalUrl } = require('../utils/external-url');
 const SC = require('../utils/scan');
+const { unsafeToOpen, visibleName, markInternet, markedStream } = require('../utils/foreign-file');
 const { userPath } = require('../utils/user-folders');
 
 const { GateDropError } = GateDropApi;
@@ -114,6 +115,9 @@ function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
 function defaultDownloadsDir() {
   return path.join(userPath('downloads'), 'GateControl');
 }
+
+/** A saved file for the page; unsafe: only „show in its folder“ (openItem refuses it). */
+const localFile = (f) => ({ name: visibleName(f.name), path: f.path, bytes: f.bytes, ...(unsafeToOpen(path.basename(f.path)) ? { unsafe: true } : {}) });
 
 class GateDropService extends EventEmitter {
   /**
@@ -197,6 +201,7 @@ class GateDropService extends EventEmitter {
     this._inbox = new Map();     // kind → { at, data }
     this._prepared = new Map();  // token → { path, name, size, mime, at }
     this._pendingCompose = null;
+    this._marked = new Set();    // files saved in this run with the mark „from the internet“
     this._nonces = new Map();    // toast button nonce → action
     this._seen = new Set();      // handled direct transfers (replays)
     this._handled = null;        // Set of handled send ids (store `gatedropHandled`), loaded on first use
@@ -514,7 +519,7 @@ class GateDropService extends EventEmitter {
       const saved = this._savedList();
       for (const s of out) {
         const rec = saved.find((r) => r.sendId === s.id);
-        s.local = rec ? rec.files.filter((f) => this._exists(f.path)).map((f) => ({ name: f.name, path: f.path, bytes: f.bytes })) : [];
+        s.local = rec ? rec.files.filter((f) => this._exists(f.path)).map(localFile) : [];
         // the automatic download failed (not saved here): why — the page says so and offers "Speichern"
         const why = this._receiveErrors.get(s.id);
         if (why && !s.local.length) s.receiveError = why;
@@ -527,7 +532,7 @@ class GateDropService extends EventEmitter {
           id: r.sendId || `local-${r.key}`, at: r.at, from: r.from, to: null, text: r.text, link: r.link, note: r.note || null,
           items: r.files.map((f, i) => ({ index: i, mediaId: null, name: f.name, mime: gd.guessMime(f.name), bytes: f.bytes })),
           deliveries: [], opened: false, expiresAt: null,
-          local: r.files.filter((f) => this._exists(f.path)).map((f) => ({ name: f.name, path: f.path, bytes: f.bytes })),
+          local: r.files.filter((f) => this._exists(f.path)).map(localFile),
           localOnly: true, via: r.via,
         });
       }
@@ -1370,7 +1375,7 @@ class GateDropService extends EventEmitter {
 
   /**
    * Target of one received file: Downloads\GateControl\<unique name>, written
-   * as <name>.gdpart first and renamed when complete.
+   * as <name>.gdpart first (marked „from the internet“) and renamed when complete.
    */
   async _sink({ name }) {
     const dir = await this._receiveDir();
@@ -1390,7 +1395,14 @@ class GateDropService extends EventEmitter {
     }
     if (!finalPath) throw new GateDropError('no free name', { code: 'exists' });
     const tmp = `${finalPath}.${crypto.randomBytes(4).toString('hex')}.gdpart`;
-    const stream = fs.createWriteStream(tmp, { flags: 'wx' });
+    let stream;
+    try {
+      stream = await markedStream(tmp, 'wx');
+    } catch (err) {
+      await fs.promises.unlink(tmp).catch(() => {});
+      await fs.promises.unlink(finalPath).catch(() => {});
+      throw err;
+    }
     const cleanup = async () => {
       stream.destroy();
       await fs.promises.unlink(tmp).catch(() => {});
@@ -1402,6 +1414,7 @@ class GateDropService extends EventEmitter {
       commit: async () => {
         if (!stream.closed && !stream.writableFinished) await new Promise((r) => stream.once('close', r));
         await fs.promises.rename(tmp, finalPath);
+        this._marked.add(finalPath);
         return finalPath;
       },
       abort: cleanup,
@@ -1423,7 +1436,7 @@ class GateDropService extends EventEmitter {
     const rec = {
       key: String(key), sendId, transferId, at: this.now(),
       from: from ? { id: from.id || null, name: from.name || null, deviceId: from.deviceId || null, deviceName: from.deviceName || null, own: typeof from.own === 'boolean' ? from.own : null } : null,
-      files: files.map((f) => ({ ...(Number.isSafeInteger(f.index) ? { index: f.index } : {}), name: f.name, path: f.path, bytes: f.bytes })),
+      files: files.map((f) => ({ ...(Number.isSafeInteger(f.index) ? { index: f.index } : {}), name: f.name, path: f.path, bytes: f.bytes, ...(f.marked === true || this._marked.has(f.path) ? { marked: true } : {}) })),
       text: text || null, link: link || null, note: note || null, via,
     };
     // GateDrop 1.4: files of the send the virus scan blocks (not saved) — [{ index, name, scan }]
@@ -1537,8 +1550,12 @@ class GateDropService extends EventEmitter {
     return { ok: true };
   }
 
+  /** Opens a saved file in its program → { ok } | { ok: false, code: 'unsafe' } (such types: showItem() only). */
   async openItem(p) {
     if (!this.isSavedPath(p)) throw new GateDropError('unknown file', { code: 'invalid' });
+    if (unsafeToOpen(path.basename(p))) return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
+    // saved by an older version of the app: without the mark. A newer one's is left alone, the person may have removed it
+    if (!this._savedList().some((r) => r.files.some((f) => f.path === p && f.marked === true))) await markInternet(p);
     if (this.shell && typeof this.shell.openPath === 'function') {
       const err = await this.shell.openPath(p);
       if (err) throw new GateDropError(err, { code: 'open_failed' });

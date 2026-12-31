@@ -173,7 +173,8 @@ const S = require('../utils/drive-sync');
 const G = require('../utils/drive-guard');
 const { pdfText, isPdf } = require('../utils/pdf-text');
 const { shot: readShot, isMediaName } = require('../utils/taken-at');
-const { unsafeToOpen, safeFileName } = require('../utils/messenger');
+const { safeFileName } = require('../utils/messenger');
+const { unsafeToOpen, stripHidden, markInternet, markedStream, writeMarked } = require('../utils/foreign-file');
 const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
@@ -1116,7 +1117,7 @@ class DriveService extends EventEmitter {
       await fs.promises.mkdir(path.dirname(file), { recursive: true });
       let total = null;
       try {
-        await V.decryptFile(keys, node.vaultId, enc, part, { onProgress: (done, size) => { total = size; this._set(row.id, { sent: done, total: size }, { progress: true }); } });
+        await V.decryptFile(keys, node.vaultId, enc, part, { opened: () => markInternet(part), onProgress: (done, size) => { total = size; this._set(row.id, { sent: done, total: size }, { progress: true }); } });
       } catch (err) {
         if (err instanceof V.DriveVaultError) throw new DriveError(err.message, { code: err.code === 'decrypt' ? 'vault_decrypt' : 'vault_invalid' });
         throw err;
@@ -1337,7 +1338,7 @@ class DriveService extends EventEmitter {
       const base = drive.safeName(typeof name === 'string' ? name : '') || 'Drive';
       const fileName = /\.zip$/i.test(base) ? base : `${base}.zip`;
       const win = this.getMainWindow();
-      const opts = { defaultPath: this.dialogPath('downloads', fileName), filters: [{ name: 'ZIP', extensions: ['zip'] }] };
+      const opts = { defaultPath: this.dialogPath('downloads', stripHidden(fileName)), filters: [{ name: 'ZIP', extensions: ['zip'] }] };
       const res = win ? await this.dialog.showSaveDialog(win, opts) : await this.dialog.showSaveDialog(opts);
       if (!res || res.canceled || !res.filePath) return { ok: false, cancelled: true, code: 'cancelled' };
       const row = this._downloadRow(path.basename(res.filePath), 0);
@@ -1347,7 +1348,7 @@ class DriveService extends EventEmitter {
       try {
         const z = await this.api.zip(list, { name: typeof name === 'string' && name ? base.replace(/\.zip$/i, '') : null });
         skipped = z.skipped || [];
-        const out = fs.createWriteStream(part);
+        const out = await markedStream(part);
         try {
           const r = await this.api.downloadZip(z.url, out, { onProgress: (got, total) => this._set(row.id, { sent: got, ...(total ? { total } : {}) }, { progress: true }) });
           bytes = r.bytes;
@@ -2716,9 +2717,9 @@ class DriveService extends EventEmitter {
     await fs.promises.mkdir(path.dirname(file), { recursive: true });
     try {
       // Drive 1.5: an empty file has no media
-      if (c.empty) await fs.promises.writeFile(part, '');
+      if (c.empty) await writeMarked(part, '');
       // Drive 1.20: from the home gateway when it holds the file (lan), else from the server
-      else await this.api.downloadTo(c, part, { onProgress: (got, total) => this._set(row.id, { sent: got, ...(total ? { total } : {}) }, { progress: true }) });
+      else await this.api.downloadTo(c, part, { mark: true, onProgress: (got, total) => this._set(row.id, { sent: got, ...(total ? { total } : {}) }, { progress: true }) });
       await fs.promises.rm(file, { force: true });
       await fs.promises.rename(part, file);
     } catch (err) {
@@ -2778,6 +2779,7 @@ class DriveService extends EventEmitter {
     if (have) {
       // Already loaded this revision: the server still learns that it was opened (a child's folder).
       await this.api.content(node.id).catch(() => {});
+      await markInternet(file); // a copy of an older version of the app has no mark
       return file;
     }
     const row = this._downloadRow(name, node.size);
@@ -2970,7 +2972,7 @@ class DriveService extends EventEmitter {
       }
       const name = drive.safeName(vault ? this.vault.nameOf(node) || '' : node.name) || 'Datei';
       const win = this.getMainWindow();
-      const opts = { defaultPath: this.dialogPath('downloads', name) };
+      const opts = { defaultPath: this.dialogPath('downloads', stripHidden(name).trim() || 'Datei') };
       const res = win ? await this.dialog.showSaveDialog(win, opts) : await this.dialog.showSaveDialog(opts);
       if (!res || res.canceled || !res.filePath) return { ok: false, cancelled: true, code: 'cancelled' };
       const row = this._downloadRow(path.basename(res.filePath), node.size);

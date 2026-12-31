@@ -29,6 +29,7 @@ const https = require('https');
 const { Transform } = require('stream');
 const { pipeline } = require('stream/promises');
 const HC = require('../utils/home-cache');
+const { markedStream } = require('../utils/foreign-file');
 
 const CONNECT_TIMEOUT_MS = 4000;
 const IDLE_TIMEOUT_MS = 30000;
@@ -125,8 +126,9 @@ function request(lan, { agent, idleTimeoutMs }) {
  * @param {number} [opts.maxBytes]
  * @param {(got: number, total: number|null) => void} [opts.onProgress]
  * @param {() => import('stream').Transform|null} [opts.throttle] - Download-Grenze (Drive „Ordner sichern“)
+ * @param {boolean} [opts.mark] - als „aus dem Internet“ kennzeichnen (utils/foreign-file.js)
  */
-async function fetchLan(lan, file, { size = null, maxBytes = Number.MAX_SAFE_INTEGER, onProgress = null, throttle = null, connectTimeoutMs = CONNECT_TIMEOUT_MS, idleTimeoutMs = IDLE_TIMEOUT_MS } = {}) {
+async function fetchLan(lan, file, { size = null, maxBytes = Number.MAX_SAFE_INTEGER, onProgress = null, throttle = null, mark = false, connectTimeoutMs = CONNECT_TIMEOUT_MS, idleTimeoutMs = IDLE_TIMEOUT_MS } = {}) {
   if (!lan || typeof lan.url !== 'string' || !/^[0-9a-f]{64}$/.test(lan.sha256 || '')) throw new HomeCacheError('no lan hint', 'invalid');
   const limit = Number.isSafeInteger(size) && size >= 0 ? Math.min(size, maxBytes) : maxBytes;
   const agent = new PinnedAgent({ pin: lan.tlsSha256, connectTimeoutMs });
@@ -151,7 +153,7 @@ async function fetchLan(lan, file, { size = null, maxBytes = Number.MAX_SAFE_INT
         done(null, chunk);
       },
     });
-    const out = fs.createWriteStream(file);
+    const out = mark ? await markedStream(file) : fs.createWriteStream(file);
     const slow = typeof throttle === 'function' ? throttle() : null;
     await (slow ? pipeline(res, slow, tap, out) : pipeline(res, tap, out));
     if (Number.isSafeInteger(size) && got !== size) throw new HomeCacheError('wrong size', 'size_mismatch');

@@ -15,6 +15,7 @@
 const http = require('http');
 const nodePath = require('path');
 const { Readable } = require('stream');
+const { unsafeToOpen } = require('../utils/foreign-file');
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{24}$/;
 const MAX_TOKENS = 16;
@@ -172,6 +173,8 @@ class MediaExternal {
   /** Windows' app for the file type with an SMB file's UNC path → { ok } | { ok: false, code: 'unsupported' | 'failed' }. */
   async openWithDefault(uncPath) {
     if (!this.openPath || typeof uncPath !== 'string' || !uncPath.startsWith('\\\\')) return { ok: false, code: 'unsupported' };
+    // a share can hold anything: only films and music go to another app
+    if (unsafeToOpen(uncPath)) return { ok: false, code: 'unsupported' };
     try {
       const err = await this.openPath(uncPath);
       return err ? { ok: false, code: 'failed', error: String(err).slice(0, 200) } : { ok: true, app: 'default' };

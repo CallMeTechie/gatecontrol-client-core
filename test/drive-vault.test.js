@@ -35,6 +35,8 @@ const vectors = require('./fixtures/drive-vault-vectors.json');
 
 const log = { info() {}, warn() {}, debug() {}, error() {} };
 const H = (s) => Buffer.from(s, 'hex');
+const { watchMarks, reallyMarked } = require('./fixtures/marks');
+
 const cleanup = [];
 afterEach(async () => {
   for (const fn of cleanup.splice(0).reverse()) { try { await fn(); } catch { /* ignore */ } }
@@ -193,6 +195,21 @@ async function setup() {
 }
 
 describe('DriveService: vault folders', () => {
+  it('files from others: the decrypted copy is marked before the first byte', async () => {
+    const { svc } = await setup();
+    const made = await svc.vaultCreate(1, 'Steuer 2025');
+    const src = path.join(tmpDir('dv-src-'), 'Kontoauszug.txt');
+    fs.writeFileSync(src, 'geheim');
+    await svc.upload(made.node.id, [src]);
+    await until(async () => (await svc.folder(made.node.id)).items.length === 1);
+    const [file] = (await svc.folder(made.node.id)).items;
+    const seen = watchMarks(cleanup);
+    const o = await svc.open(file.id);
+    assert.equal(o.ok, true);
+    assert.deepEqual(seen.map((x) => [x.size, path.dirname(x.file)]), [[0, path.dirname(o.path)]]);
+    assert.ok(reallyMarked(o.path));
+  });
+
   it('make a vault, list it with its name, upload only ciphertext, open it decrypted, rename, new folder', async () => {
     const { srv, svc, store, tmp, opened } = await setup();
     const made = await svc.vaultCreate(1, 'Steuer 2025');

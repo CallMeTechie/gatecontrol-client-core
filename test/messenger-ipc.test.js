@@ -26,6 +26,8 @@ const MEDIA = '0123456789abcdef0123456789abcdef';
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gc-chat-ipc-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
+const { watchMarks, reallyMarked } = require('./fixtures/marks');
+
 function fakeMessenger() {
   const m = new EventEmitter();
   m.calls = [];
@@ -194,6 +196,20 @@ describe('messenger IPC', () => {
     assert.equal(opened.length, 1);
     messenger.media = async () => ({ mime: 'text/html', data: Buffer.from('<script>') });
     assert.equal((await call('chat:media:open', { mediaId: MEDIA })).code, 'unsafe');
+  });
+
+  it('files from others: marked before the first byte (open, save)', async () => {
+    const undo = [];
+    const seen = watchMarks(undo);
+    try {
+      const { call, opened } = setup();
+      const saved = await call('chat:media:save', { mediaId: MEDIA, fileName: 'Brief.pdf' });
+      assert.equal((await call('chat:media:open', { mediaId: MEDIA, fileName: 'Bild\u202efdp.pdf' })).ok, true);
+      assert.equal(path.basename(opened[0]), 'Bildfdp.pdf');
+      assert.deepEqual(seen.map((x) => x.size), [0, 0]);
+      assert.ok(reallyMarked(saved.path) && reallyMarked(opened[0]));
+      assert.equal((await call('chat:media:open', { mediaId: MEDIA, fileName: 'x.website' })).code, 'unsafe');
+    } finally { undo[0](); }
   });
 
   it('map: tiles as bytes, address search and reverse with checked arguments', async () => {

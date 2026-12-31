@@ -38,6 +38,8 @@ const { driveServer } = require('./fixtures/drive-server');
 
 const log = { info() {}, warn() {}, debug() {}, error() {} };
 
+const { watchMarks, reallyMarked } = require('./fixtures/marks');
+
 const cleanup = [];
 afterEach(async () => {
   for (const fn of cleanup.splice(0).reverse()) { try { await fn(); } catch { /* ignore */ } }
@@ -354,6 +356,25 @@ describe('DriveService', () => {
     assert.throws(() => svc.showItem('C:\\Windows\\notepad.exe'), (e) => e.code === 'invalid');
     const cancelled = await (await setup({}, { shell, dialog: { showSaveDialog: async () => ({ canceled: true }) } })).svc.saveAs(12);
     assert.equal(cancelled.cancelled, true);
+  });
+
+  it('files from others: marked before the first byte (open, save as), a turned name is saved without', async () => {
+    const seen = watchMarks(cleanup);
+    const dest = path.join(tmpDir('drive-save-'), 'Kopie.pdf');
+    let offered = null;
+    const dialog = { showSaveDialog: async (...a) => { offered = a.at(-1).defaultPath; return { canceled: false, filePath: dest }; } };
+    const { svc, srv } = await setup({}, { shell: { openPath: async () => '' }, dialog });
+    srv.state.nodes.get(12).name = 'Bild\u202efdp.pdf';
+    const r = await svc.open(12);
+    assert.equal(path.basename(r.path), 'Bildfdp.pdf');
+    await svc.saveAs(12);
+    assert.equal(path.basename(offered), 'Bildfdp.pdf');
+    assert.deepEqual(seen.map((x) => x.size), [0, 0]);
+    assert.ok(reallyMarked(r.path) && reallyMarked(dest));
+    await svc.open(12);
+    assert.equal(seen.at(-1).file, r.path);
+    srv.state.nodes.get(12).name = 'Bild\u202efdp.theme';
+    assert.equal((await svc.open(12)).code, 'unsafe');
   });
 
   it('empty files (Drive 1.5 emptyFiles): up without media, open and save as an empty file; older Drives refuse', async () => {
