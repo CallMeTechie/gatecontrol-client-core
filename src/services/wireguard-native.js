@@ -17,6 +17,7 @@ const fs = require('fs').promises;
 const dns = require('dns').promises;
 const { execFile } = require('child_process');
 const { promisify } = require('util');
+const { systemExe, powershellEnv, PS_MODULES } = require('../utils/windows-paths');
 
 const execFileAsync = promisify(execFile);
 
@@ -25,7 +26,7 @@ const { validateWgConfig } = require('@callmetechie/gatecontrol-config-hash');
 
 // Shell-safe netsh execution via execFile (no shell, argument array)
 function netsh(...args) {
-  return execFileAsync('netsh', args);
+  return execFileAsync(systemExe('netsh'), args);
 }
 
 // ── Adapter State Enum ──────────────────────────────────────
@@ -515,7 +516,7 @@ class WireGuardNative {
       }
 
       try {
-        await execFileAsync('ipconfig', ['/flushdns']);
+        await execFileAsync(systemExe('ipconfig'), ['/flushdns']);
         this.log.info('DNS cache flushed');
       } catch {}
     }
@@ -547,8 +548,8 @@ class WireGuardNative {
           if (endpointIP) {
             try {
               // Single PowerShell call instead of two — saves ~3-5s of .NET cold-start
-              const { stdout } = await execFileAsync('powershell', ['-Command',
-                '$r = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1; "$($r.NextHop)|$($r.InterfaceIndex)"']);
+              const { stdout } = await execFileAsync(systemExe('powershell'), ['-NoProfile', '-NonInteractive', '-Command',
+                PS_MODULES + '$r = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1; "$($r.NextHop)|$($r.InterfaceIndex)"'], { windowsHide: true, env: powershellEnv() });
               const [gwStr, ifStr] = stdout.trim().split('|');
               const gateway = validateIp(gwStr);
               if (gateway && gateway !== '0.0.0.0') {
@@ -683,7 +684,7 @@ class WireGuardNative {
       this._splitRoutes = null;
     }
 
-    try { await execFileAsync('ipconfig', ['/flushdns']); } catch {}
+    try { await execFileAsync(systemExe('ipconfig'), ['/flushdns']); } catch {}
 
     // Endpoint-Route aufräumen
     if (this._endpointRoute) {

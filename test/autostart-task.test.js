@@ -25,6 +25,8 @@ function tag(xml, name) {
   return m ? m[1] : null;
 }
 
+const { removePortableTask } = require('../src/utils/autostart-task');
+
 describe('buildAutostartTaskXml', () => {
   const xml = buildAutostartTaskXml({ command: EXE, userId: 'PC01\\maria', description: 'GateControl Pro autostart' });
 
@@ -124,7 +126,7 @@ describe('registerAutostartTask', () => {
       taskName: 'GateControlProAutostart',
       command: EXE,
       userId: 'PC01\\maria',
-      dir,
+      folder: () => dir,
       execFile: async (file, args) => {
         const xmlPath = args[args.indexOf('/XML') + 1];
         assert.equal(path.dirname(path.dirname(xmlPath)), dir);
@@ -147,7 +149,7 @@ describe('registerAutostartTask', () => {
   it('idempotent: a second call replaces the task again (/F)', async () => {
     const dir = tmp();
     const calls = [];
-    const o = { taskName: 'T', command: EXE, dir, execFile: async (f, a) => { calls.push(a); } };
+    const o = { taskName: 'T', command: EXE, folder: () => dir, execFile: async (f, a) => { calls.push(a); } };
     assert.equal(await registerAutostartTask(o), 'xml-any-user');
     assert.equal(await registerAutostartTask(o), 'xml-any-user');
     assert.equal(calls.length, 2);
@@ -161,7 +163,7 @@ describe('registerAutostartTask', () => {
     const log = logDouble();
     const calls = [];
     const res = await registerAutostartTask({
-      taskName: 'T', command: EXE, userId: 'X\\y', dir, log,
+      taskName: 'T', command: EXE, userId: 'X\\y', folder: () => dir, log,
       execFile: async (f, a) => {
         const xml = a.includes('/XML') ? fs.readFileSync(a[a.indexOf('/XML') + 1]).subarray(2).toString('utf16le') : null;
         calls.push({ a, xml });
@@ -183,7 +185,7 @@ describe('registerAutostartTask', () => {
     const dir = tmp();
     let n = 0;
     const res = await registerAutostartTask({
-      taskName: 'T', command: EXE, userId: 'X\\y', dir,
+      taskName: 'T', command: EXE, userId: 'X\\y', folder: () => dir,
       execFile: async () => { n += 1; if (n === 1) throw new Error('No mapping between account names and security IDs was done.'); },
     });
     assert.equal(res, 'xml-any-user');
@@ -194,7 +196,7 @@ describe('registerAutostartTask', () => {
   it('everything fails → the error of the last attempt', async () => {
     const dir = tmp();
     await assert.rejects(
-      registerAutostartTask({ taskName: 'T', command: EXE, dir, execFile: async (f, a) => { throw new Error(a.includes('/XML') ? 'xml' : 'Access is denied.'); } }),
+      registerAutostartTask({ taskName: 'T', command: EXE, folder: () => dir, execFile: async (f, a) => { throw new Error(a.includes('/XML') ? 'xml' : 'Access is denied.'); } }),
       /Access is denied/,
     );
     assert.deepEqual(fs.readdirSync(dir), []);
@@ -204,10 +206,25 @@ describe('registerAutostartTask', () => {
   it('a folder that cannot be created → still the old registration', async () => {
     const calls = [];
     const res = await registerAutostartTask({
-      taskName: 'T', command: EXE, dir: path.join(os.tmpdir(), 'gc-does-not-exist', 'nested'),
+      taskName: 'T', command: EXE, folder: () => path.join(os.tmpdir(), 'gc-does-not-exist', 'nested'),
       execFile: async (f, a) => { calls.push(a); },
     });
     assert.equal(res, 'legacy');
     assert.deepEqual(calls, [schtasksLegacyArgs('T', EXE)]);
+  });
+
+  it('portable: its own old task goes, one of the installed app stays, none is no error', async () => {
+    const run = async (command) => {
+      const calls = [];
+      const removed = await removePortableTask({
+        taskName: 'T', installed: (f) => f.startsWith('C:\\Program Files\\'),
+        execFile: async (f, a) => { calls.push(a[0]); if (command === null) throw new Error('no such task'); return { stdout: `<Task><Exec><Command>${command}</Command></Exec></Task>` }; },
+      });
+      return [removed, calls.join()];
+    };
+    assert.deepEqual(await run('D:\\Tools &amp; mehr\\GateControl.exe'), [true, '/Query,/Delete']);
+    assert.deepEqual(await run('C:\\Program Files\\GateControl\\a.exe'), [false, '/Query']);
+    assert.deepEqual(await run(''), [true, '/Query,/Delete']);
+    assert.deepEqual(await run(null), [false, '/Query']);
   });
 });

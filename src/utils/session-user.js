@@ -15,6 +15,7 @@
  */
 
 const os = require('os');
+const { systemDll } = require('./windows-paths');
 
 const WTS_CURRENT_SERVER_HANDLE = null;
 const WTS_CURRENT_SESSION = 0xffffffff;
@@ -28,7 +29,7 @@ function loadWts(koffi) {
   if (wts !== undefined) return wts;
   try {
     const k = koffi || require('koffi');
-    const lib = k.load('wtsapi32.dll');
+    const lib = k.load(systemDll('wtsapi32.dll'));
     wts = {
       k,
       query: lib.func('bool __stdcall WTSQuerySessionInformationW(void *hServer, uint32_t SessionId, int WTSInfoClass, _Out_ void **ppBuffer, _Out_ uint32_t *pBytesReturned)'),

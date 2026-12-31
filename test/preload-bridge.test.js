@@ -48,7 +48,7 @@ describe('createBridgeApi', () => {
     exercise(createBridgeApi(ipc, i18n));
     const invoked = [...new Set(ipc.calls.invoke.map((c) => c[0]))].sort();
     assert.deepEqual(invoked, [
-      'app:version', 'autostart:set',
+      'app:version', 'autostart:set', 'autostart:state',
       'cameras:check', 'cameras:clips', 'cameras:list', 'cameras:live', 'cameras:push:set', 'cameras:status', 'cameras:still:save',
       'chat:action', 'chat:actions', 'chat:archive', 'chat:arrival:stop', 'chat:avatar', 'chat:block', 'chat:blocks',
       'chat:bridge:cancel', 'chat:bridge:chat', 'chat:bridge:consent', 'chat:bridge:contact-chat', 'chat:bridge:contacts', 'chat:bridge:handoff', 'chat:bridge:handoff:end', 'chat:bridge:history', 'chat:bridge:login', 'chat:bridge:recognition', 'chat:bridge:resolve', 'chat:bridge:step', 'chat:bridge:unlink', 'chat:bridges',

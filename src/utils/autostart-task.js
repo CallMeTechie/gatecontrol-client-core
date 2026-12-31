@@ -23,6 +23,8 @@
 
 'use strict';
 
+const { systemExe, programData, inProgramFiles } = require('./windows-paths');
+
 const TASK_NS = 'http://schemas.microsoft.com/windows/2004/02/mit/task';
 
 /**
@@ -166,11 +168,9 @@ function schtasksLegacyArgs(taskName, command) {
 /**
  * Create or replace the autostart task (idempotent).
  *
- * The task XML goes into a fresh directory (mkdtemp) under `dir` and is
- * removed afterwards. For an elevated app `dir` should be a place a normal
- * process of the same user cannot change (e.g. %ProgramData%: a new folder
- * there belongs to the administrators), otherwise the file could be swapped
- * before schtasks reads it.
+ * The task XML goes into a fresh directory (mkdtemp) in %ProgramData% and is
+ * removed afterwards: a new folder there belongs to the administrators, a
+ * normal process of the same user cannot replace a file in it.
  *
  * Order: XML for this account → XML without account → old schtasks
  * arguments (the app still autostarts, with the Task Scheduler defaults).
@@ -180,7 +180,7 @@ function schtasksLegacyArgs(taskName, command) {
  * @param {string} o.command
  * @param {string[]} [o.args]
  * @param {(file: string, args: string[]) => Promise<any>} o.execFile
- * @param {string} o.dir
+ * @param {() => string|null} [o.folder] - where the file goes; %ProgramData%, asked from Windows itself (tests)
  * @param {string|null} [o.userId]
  * @param {string} [o.description]
  * @param {object} [o.fs] - node:fs (tests)
@@ -197,11 +197,13 @@ async function registerAutostartTask(o) {
   for (const userId of attempts) {
     let dir = null;
     try {
-      dir = fs.mkdtempSync(path.join(o.dir, 'gc-autostart-'));
+      const root = (o.folder || programData)(); // asked from Windows; no other folder instead of it
+      if (!root) throw new Error('no folder');
+      dir = fs.mkdtempSync(path.join(root, 'gc-autostart-'));
       const file = path.join(dir, 'task.xml');
       const xml = buildAutostartTaskXml({ command: o.command, args: o.args, userId, description: o.description });
       fs.writeFileSync(file, encodeTaskXml(xml), { flag: 'wx' });
-      await o.execFile('schtasks', schtasksXmlArgs(o.taskName, file));
+      await o.execFile(systemExe('schtasks'), schtasksXmlArgs(o.taskName, file));
       return userId ? 'xml' : 'xml-any-user';
     } catch (err) {
       log?.warn(`Autostart task from XML failed${userId ? '' : ' (any user)'}: ${err && err.message}`);
@@ -213,9 +215,24 @@ async function registerAutostartTask(o) {
   }
 
   // Last resort: the old registration, so the app still starts with Windows.
-  await o.execFile('schtasks', schtasksLegacyArgs(o.taskName, o.command));
+  await o.execFile(systemExe('schtasks'), schtasksLegacyArgs(o.taskName, o.command));
   log?.warn('Autostart task registered with the Task Scheduler defaults (3-day limit, not on battery)');
   return 'legacy';
+}
+
+/**
+ * The portable app has no autostart: removes a task that an earlier version of it made. One that starts the installed app
+ * (below „Program Files“) stays; both use the same name.
+ * @returns {Promise<boolean>} removed
+ */
+async function removePortableTask({ taskName, execFile, installed = inProgramFiles }) {
+  let xml;
+  try { ({ stdout: xml } = await execFile(systemExe('schtasks'), ['/Query', '/TN', taskName, '/XML'])); } catch { return false; } // no such task
+  const m = /<Command>([^<]*)<\/Command>/.exec(String(xml || '').replace(/\0/g, ''));
+  const command = m ? m[1].replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/^"|"$/g, '') : '';
+  if (command && installed(command)) return false;
+  await execFile(systemExe('schtasks'), schtasksDeleteArgs(taskName));
+  return true;
 }
 
 /** schtasks arguments: remove the task. */
@@ -234,4 +251,5 @@ module.exports = {
   schtasksLegacyArgs,
   schtasksDeleteArgs,
   registerAutostartTask,
+  removePortableTask,
 };

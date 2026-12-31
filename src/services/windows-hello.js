@@ -57,6 +57,8 @@
  * window.
  */
 
+const { systemDll } = require('../utils/windows-paths');
+
 // ── Windows constants ──────────────────────────────────────
 
 const CO_E_NOTINITIALIZED = 0x800401F0 | 0;
@@ -193,9 +195,9 @@ function protos(koffi) {
 
 /** The Win32 functions (koffi bindings of combase / ole32 / user32). */
 function loadApi(koffi) {
-  const combase = koffi.load('combase.dll');
-  const ole32 = koffi.load('ole32.dll');
-  const user32 = koffi.load('user32.dll');
+  const combase = koffi.load(systemDll('combase.dll'));
+  const ole32 = koffi.load(systemDll('ole32.dll'));
+  const user32 = koffi.load(systemDll('user32.dll'));
   return {
     RoInitialize: combase.func('int32_t __stdcall RoInitialize(int32_t initType)'),
     RoGetActivationFactory: combase.func('int32_t __stdcall RoGetActivationFactory(void *activatableClassId, const uint8_t *iid, _Out_ void **factory)'),

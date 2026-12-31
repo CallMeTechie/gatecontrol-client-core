@@ -22,6 +22,8 @@
  * button held 15 s without any input is let go. No input, no text and no coordinate is ever logged.
  */
 
+const { systemDll } = require('../utils/windows-paths');
+
 const INPUT_MOUSE = 0;
 const INPUT_KEYBOARD = 1;
 
@@ -335,7 +337,7 @@ function createWin32Backend(koffiIn = null) {
     const koffi = koffiIn || require('koffi');
     api = APIS.get(koffi) || null;
     if (api) return api;
-    const user32 = koffi.load('user32.dll');
+    const user32 = koffi.load(systemDll('user32.dll'));
     const MOUSEINPUT = koffi.struct('GC_MOUSEINPUT', { dx: 'int32_t', dy: 'int32_t', mouseData: 'uint32_t', dwFlags: 'uint32_t', time: 'uint32_t', dwExtraInfo: 'uintptr_t' });
     const KEYBDINPUT = koffi.struct('GC_KEYBDINPUT', { wVk: 'uint16_t', wScan: 'uint16_t', dwFlags: 'uint32_t', time: 'uint32_t', dwExtraInfo: 'uintptr_t' });
     const HARDWAREINPUT = koffi.struct('GC_HARDWAREINPUT', { uMsg: 'uint32_t', wParamL: 'uint16_t', wParamH: 'uint16_t' });

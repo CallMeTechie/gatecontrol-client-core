@@ -26,7 +26,7 @@
  * logged "kein geprüftes Update bereit" and did nothing.
  *
  * Result: { ok: true, via } | { ok: false, code, message?, vpnRestored? }
- * (code: not_ready | busy | verify_failed | launch_failed | exited).
+ * (code: not_ready | no_folder | busy | verify_failed | launch_failed | exited).
  */
 
 function noopLog() { return { info() {}, warn() {}, error() {}, debug() {} }; }
@@ -78,7 +78,7 @@ function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, recon
     const updater = getUpdater();
     if (!updater || !(await ensureReady(updater))) {
       L.warn('Update-Installation angefordert, aber kein geprüftes Update verfügbar');
-      return { ok: false, code: 'not_ready' };
+      return { ok: false, code: updater && updater.problem === 'no_folder' ? 'no_folder' : 'not_ready' };
     }
     L.info('Update-Installation gestartet ...');
 
@@ -142,7 +142,7 @@ function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, recon
   };
 }
 
-const INSTALL_ERROR_CODES = Object.freeze(['not_ready', 'busy', 'verify_failed', 'launch_failed', 'exited']);
+const INSTALL_ERROR_CODES = Object.freeze(['not_ready', 'no_folder', 'busy', 'verify_failed', 'launch_failed', 'exited']);
 
 /**
  * Text for a failed install (notification from the tray / toast button):

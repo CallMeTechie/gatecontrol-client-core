@@ -22,6 +22,8 @@ const { execFile } = require('child_process');
 const { promisify } = require('util');
 const { IPV4_RE } = require('../utils/validation');
 
+const { systemExe, powershellEnv, PS_MODULES } = require('../utils/windows-paths');
+
 const execFileAsync = promisify(execFile);
 
 const RULE_PREFIX = 'GateControl RDP ';
@@ -43,11 +45,11 @@ $r = @(Get-NetFirewallRule -Group '@FirewallAPI.dll,-28752' -Direction Inbound -
 `;
 
 function defaultNetsh(args) {
-  return execFileAsync('netsh', args, { windowsHide: true, timeout: 15000 });
+  return execFileAsync(systemExe('netsh'), args, { windowsHide: true, timeout: 15000 });
 }
 
 function defaultPowerShell(script) {
-  return execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { windowsHide: true, timeout: 20000 });
+  return execFileAsync(systemExe('powershell'), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_MODULES + script], { windowsHide: true, timeout: 20000, env: powershellEnv() });
 }
 
 class RdpSessionFirewall {

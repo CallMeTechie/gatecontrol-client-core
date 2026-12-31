@@ -38,6 +38,7 @@
  */
 
 const fs = require('fs');
+const { systemDll } = require('./windows-paths');
 const os = require('os');
 const path = require('path');
 const { runAs: defaultRunAs, sessionAccount: defaultSessionAccount } = require('./session-user');
@@ -135,7 +136,7 @@ function loadWinApi(koffi = null) {
   let api = null;
   try {
     const k = koffi || require('koffi');
-    const adv = k.load('advapi32.dll');
+    const adv = k.load(systemDll('advapi32.dll'));
     const lookup = adv.func('bool __stdcall LookupAccountNameW(const char16_t *lpSystemName, const char16_t *lpAccountName, void *Sid, _Inout_ uint32_t *cbSid, void *ReferencedDomainName, _Inout_ uint32_t *cchReferencedDomainName, _Out_ int *peUse)');
     const getValue = adv.func('long __stdcall RegGetValueW(intptr_t hkey, const char16_t *lpSubKey, const char16_t *lpValue, uint32_t dwFlags, _Out_ uint32_t *pdwType, void *pvData, _Inout_ uint32_t *pcbData)');
     const enumKey = adv.func('long __stdcall RegEnumKeyExW(intptr_t hKey, uint32_t dwIndex, void *lpName, _Inout_ uint32_t *lpcchName, void *lpReserved, void *lpClass, void *lpcchClass, void *lpftLastWriteTime)');

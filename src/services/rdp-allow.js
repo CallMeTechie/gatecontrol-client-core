@@ -19,6 +19,7 @@
 'use strict';
 
 const { execFile } = require('child_process');
+const { systemExe } = require('../utils/windows-paths');
 const { promisify } = require('util');
 const fs = require('fs').promises;
 
@@ -30,7 +31,7 @@ const editions = require('./editions');
 const LEGACY_RULE_NAME = editions.LEGACY_RDP_ALLOW_RULE_NAME;
 
 function defaultNetsh(args) {
-  return execFileAsync('netsh', args, { windowsHide: true });
+  return execFileAsync(systemExe('netsh'), args, { windowsHide: true });
 }
 
 class RdpAllow {

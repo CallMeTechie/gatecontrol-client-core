@@ -1,6 +1,7 @@
 'use strict';
 
 const { execFile } = require('node:child_process');
+const { systemExe, powershellEnv, PS_MODULES } = require('../utils/windows-paths');
 
 /**
  * DnsPolicy — Windows NRPT (Name Resolution Policy Table) helper.
@@ -101,12 +102,12 @@ class DnsPolicy {
 
   _runPs(script, timeoutMs = 8000) {
     return new Promise((resolve) => {
-      execFile('powershell.exe', [
+      execFile(systemExe('powershell'), [
         '-NoProfile',
         '-NonInteractive',
         '-ExecutionPolicy', 'Bypass',
-        '-Command', script,
-      ], { timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
+        '-Command', PS_MODULES + script,
+      ], { timeout: timeoutMs, windowsHide: true, env: powershellEnv() }, (err, stdout, stderr) => {
         resolve({ err, stdout: String(stdout || '').trim(), stderr: String(stderr || '').trim() });
       });
     });
