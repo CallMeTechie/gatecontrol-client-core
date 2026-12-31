@@ -19,6 +19,7 @@ Module._resolveFilename = function (request, ...rest) {
 };
 
 const KillSwitch = require('../src/services/killswitch');
+const { systemExe } = require('../src/utils/windows-paths');
 
 const PROFILE_LABEL = { domain: 'Domain', private: 'Private', public: 'Public' };
 const pretty = (v) => v.split(',').map(s => s
@@ -517,7 +518,7 @@ describe('editions.isEditionPresent', () => {
     assert.equal(await editions.isEditionPresent(community, { platform: 'linux' }), false);
     assert.equal(await editions.isEditionPresent(community, {
       platform: 'win32', env, exists: () => false,
-      execFile: async (cmd) => { if (cmd === 'reg') throw notFound(); return { stdout: 'INFO: No tasks are running which match the specified criteria.\r\n' }; },
+      execFile: async (cmd) => { if (cmd === systemExe('reg')) throw notFound(); return { stdout: 'INFO: No tasks are running which match the specified criteria.\r\n' }; },
     }), false);
   });
 
@@ -538,7 +539,7 @@ describe('editions.isEditionPresent', () => {
     }), true);
     assert.equal(await editions.isEditionPresent(community, {
       platform: 'win32', env, exists: () => false,
-      execFile: async (cmd) => { if (cmd === 'reg') throw notFound(); return { stdout: '"GateControl Community Client.exe","1234","Console","1","90,000 K"\r\n' }; },
+      execFile: async (cmd) => { if (cmd === systemExe('reg')) throw notFound(); return { stdout: '"GateControl Community Client.exe","1234","Console","1","90,000 K"\r\n' }; },
     }), true);
   });
 
@@ -553,7 +554,7 @@ describe('editions.isEditionPresent', () => {
     const seen = [];
     await editions.isOtherEditionPresent('pro', {
       platform: 'win32', env, exists: (p) => { seen.push(p); return false; },
-      execFile: async (cmd) => { if (cmd === 'reg') throw notFound(); return { stdout: '' }; },
+      execFile: async (cmd) => { if (cmd === systemExe('reg')) throw notFound(); return { stdout: '' }; },
     });
     assert.ok(seen.length > 0 && seen.every(p => p.includes('GateControl Community Client')));
   });

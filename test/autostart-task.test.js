@@ -26,6 +26,7 @@ function tag(xml, name) {
 }
 
 const { removePortableTask } = require('../src/utils/autostart-task');
+const { systemExe } = require('../src/utils/windows-paths');
 
 describe('buildAutostartTaskXml', () => {
   const xml = buildAutostartTaskXml({ command: EXE, userId: 'PC01\\maria', description: 'GateControl Pro autostart' });
@@ -137,7 +138,7 @@ describe('registerAutostartTask', () => {
     });
     assert.equal(res, 'xml');
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].file, 'schtasks');
+    assert.equal(calls[0].file, systemExe('schtasks'));
     assert.deepEqual(calls[0].args.slice(0, 5), ['/Create', '/F', '/TN', 'GateControlProAutostart', '/XML']);
     assert.deepEqual(calls[0].bom, [0xff, 0xfe]);
     assert.equal(tag(calls[0].xml, 'ExecutionTimeLimit'), 'PT0S');

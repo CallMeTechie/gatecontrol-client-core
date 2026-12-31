@@ -54,7 +54,8 @@ describe('Updater on Windows', { skip: process.platform !== 'win32' }, () => {
   });
   after(async () => {
     axios.get = realGet;
-    await Promise.all(children.map((c) => (c.exitCode === null ? new Promise((ok) => { c.once('exit', ok); c.kill(); }) : null)));
+    // the updater lets go of the program it started (unref), so that the app can end; here its end is waited for
+    await Promise.all(children.map((c) => (c.exitCode === null ? new Promise((ok) => { c.ref(); c.once('exit', ok); c.kill(); }) : null)));
     if (folder) fs.rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
