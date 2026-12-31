@@ -6,7 +6,7 @@
 //
 // The tests say what has to be so. What is only to be found out is printed as „RESULT …“.
 
-const { describe, it, before, after } = require('node:test');
+const { describe, it, before, beforeEach, after } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const dns = require('node:dns').promises;
@@ -65,6 +65,7 @@ async function echoes(host, withinMs = 20000) {
 describe('service for the VPN (trial)', { skip }, () => {
   let tmp;
   let peerProc;
+  let peerExe;
   let tunnelAddress;
   let outside;
   const password = `${crypto.randomBytes(12).toString('hex')}aA1!`;
@@ -131,6 +132,7 @@ describe('service for the VPN (trial)', { skip }, () => {
   }
   /** Everything the service is for, once: where it stops, or 'ok'. */
   async function cycle() {
+    await newPeer();
     const why = await start();
     if (why) return why;
     const say = (what, a) => `${what}: ${a.step} ${a.code}${a.log?.length ? ` [${a.log.slice(-4).join(' | ')}]` : ''}`;
@@ -156,11 +158,31 @@ describe('service for the VPN (trial)', { skip }, () => {
     }
   }
 
+  /** Another other end with new keys, and the configuration for it in the folder of the service. */
+  async function newPeer() {
+    const [server, client] = [keyPair(), keyPair()];
+    const psk = crypto.randomBytes(32).toString('base64');
+    tunnelAddress = '10.98.7.1';
+    peerProc?.kill();
+    const proc = spawn(peerExe, [], { stdio: ['pipe', 'pipe', 'inherit'] });
+    peerProc = proc;
+    const port = await new Promise((resolve, reject) => {
+      let out = '';
+      proc.once('error', reject).once('exit', (code) => reject(new Error(`peer ended: ${code}`)));
+      proc.stdout.on('data', (d) => { out += d; if (out.includes('\n')) resolve(JSON.parse(out).port); });
+      proc.stdin.write(`${JSON.stringify({ privateKey: hex(server.privateKey), clientPublicKey: hex(client.publicKey), presharedKey: hex(psk), address: tunnelAddress, clientAddress: '10.98.7.2' })}\n`);
+    });
+    fs.writeFileSync(path.join(DATA, 'tunnel.conf'), [
+      '[Interface]', `PrivateKey = ${client.privateKey}`, 'Address = 10.98.7.2/24', `DNS = ${tunnelAddress}`, '',
+      '[Peer]', `PublicKey = ${server.publicKey}`, `PresharedKey = ${psk}`, 'AllowedIPs = 10.98.7.0/24', `Endpoint = 127.0.0.1:${port}`, 'PersistentKeepalive = 25', '',
+    ].join('\n'));
+  }
+
   before(async () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gc-vpn-'));
     outside = (await dns.lookup('github.com', { family: 4 })).address;
     assert.equal(await reach(), 'open', 'this machine has a network');
-    const peerExe = path.join(tmp, 'wg-peer.exe');
+    peerExe = path.join(tmp, 'wg-peer.exe');
     run('go', ['build', '-o', peerExe, '.'], { cwd: path.join(__dirname, 'fixtures', 'wg-peer') });
 
     fs.mkdirSync(DATA, { recursive: true });
@@ -168,25 +190,18 @@ describe('service for the VPN (trial)', { skip }, () => {
     fs.copyFileSync(path.join(__dirname, '..', 'resources', 'bin', 'wireguard.dll'), DLL);
     run('icacls', [DATA, '/inheritance:r', '/grant', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F']);
 
-    const [server, client] = [keyPair(), keyPair()];
-    const psk = crypto.randomBytes(32).toString('base64');
-    tunnelAddress = '10.98.7.1';
-    peerProc = spawn(peerExe, [], { stdio: ['pipe', 'pipe', 'inherit'] });
-    const port = await new Promise((resolve, reject) => {
-      let out = '';
-      peerProc.once('error', reject).once('exit', (code) => reject(new Error(`peer ended: ${code}`)));
-      peerProc.stdout.on('data', (d) => { out += d; if (out.includes('\n')) resolve(JSON.parse(out).port); });
-      peerProc.stdin.write(`${JSON.stringify({ privateKey: hex(server.privateKey), clientPublicKey: hex(client.publicKey), presharedKey: hex(psk), address: tunnelAddress, clientAddress: '10.98.7.2' })}\n`);
-    });
-    fs.writeFileSync(path.join(DATA, 'tunnel.conf'), [
-      '[Interface]', `PrivateKey = ${client.privateKey}`, 'Address = 10.98.7.2/24', `DNS = ${tunnelAddress}`, '',
-      '[Peer]', `PublicKey = ${server.publicKey}`, `PresharedKey = ${psk}`, 'AllowedIPs = 10.98.7.0/24', `Endpoint = 127.0.0.1:${port}`, 'PersistentKeepalive = 25', '',
-    ].join('\n'));
+    await newPeer();
 
     powershell(`New-LocalUser -Name '${PERSON}' -Password (ConvertTo-SecureString $env:GC_PW -AsPlainText -Force) | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member '${PERSON}'`, { GC_PW: password });
     const c = sc('create', SERVICE, 'binPath=', `"${EXE}"`, 'start=', 'demand', 'obj=', 'LocalSystem');
     assert.equal(c.status, 0, c.stdout);
     await withoutDriver();
+  });
+
+  beforeEach(async () => {
+    await stop();
+    clean();
+    await newPeer();
   });
 
   after(async () => {
@@ -218,6 +233,8 @@ describe('service for the VPN (trial)', { skip }, () => {
   it('kill switch: nothing but the tunnel gets out, off again as before', async () => {
     const firewall = () => powershell('Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction | ConvertTo-Json -Compress; (Get-NetFirewallRule).Count');
     const was = firewall();
+    assert.equal(await start(), null);
+    assert.ok(order({ order: 'connect' }).ok);
     try {
       assert.ok(order({ order: 'killswitch', on: true }).ok);
       assert.equal(await reach(), 'EACCES');
@@ -235,6 +252,7 @@ describe('service for the VPN (trial)', { skip }, () => {
 
   it('crash: stays blocked, the service comes back with tunnel and kill switch', async () => {
     assert.equal(sc('failure', SERVICE, 'reset=', '60', 'actions=', 'restart/1000/restart/1000/restart/1000').status, 0);
+    assert.equal(await start(), null);
     order({ order: 'connect' });
     assert.ok(order({ order: 'killswitch', on: true }).ok);
     try {
@@ -264,6 +282,24 @@ describe('service for the VPN (trial)', { skip }, () => {
       clean();
     }
     sc('failure', SERVICE, 'reset=', '0', 'actions=', '');
+  });
+
+  it('the other end of the test after a tunnel that ended without a word', async () => {
+    assert.equal(await start(), null);
+    assert.ok(order({ order: 'connect' }).ok);
+    assert.equal(await echoes(tunnelAddress), true);
+    await stop();
+    await sleep(25000);
+    assert.equal(await start(), null);
+    const again = order({ order: 'status' });
+    assert.ok(again.tunnel, 'remembered');
+    result('same other end, 25 s later', await echoes(tunnelAddress));
+    const s = order({ order: 'status' });
+    result('… sent, received, handshake', [s.tx, s.rx, s.handshake]);
+    await stop();
+    await newPeer();
+    assert.equal(await start(), null);
+    assert.equal(await echoes(tunnelAddress), true, 'a new one');
   });
 
   it('orders: only the known ones, no more than fits, nobody holds the pipe for long', async () => {
