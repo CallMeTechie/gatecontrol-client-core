@@ -88,6 +88,7 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
     // ── Autostart ────────────────────────────────────────
     autostart: {
       set: (enabled) => ipcRenderer.invoke('autostart:set', enabled),
+      state: () => ipcRenderer.invoke('autostart:state'),
     },
 
     // ── Logs ─────────────────────────────────────────────

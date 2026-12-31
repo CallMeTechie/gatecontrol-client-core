@@ -23,6 +23,7 @@
  */
 
 const fs = require('fs');
+const { systemDll } = require('../utils/windows-paths');
 const nodePath = require('path');
 const { Readable } = require('stream');
 const MA = require('../utils/media-address');
@@ -63,7 +64,7 @@ function loadWnet(koffi = null) {
   try {
     if (process.platform !== 'win32' && !koffi) throw new Error('not Windows');
     const k = koffi || require('koffi');
-    const mpr = k.load('mpr.dll');
+    const mpr = k.load(systemDll('mpr.dll'));
     const NR = k.struct('GC_MEDIA_NETRESOURCEW', {
       dwScope: 'uint32_t', dwType: 'uint32_t', dwDisplayType: 'uint32_t', dwUsage: 'uint32_t',
       lpLocalName: 'char16_t *', lpRemoteName: 'char16_t *', lpComment: 'char16_t *', lpProvider: 'char16_t *',

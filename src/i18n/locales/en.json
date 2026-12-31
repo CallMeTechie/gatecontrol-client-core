@@ -109,6 +109,7 @@
     "installFailed": "The update could not be installed",
     "installVpnRestored": "The VPN connection was restored.",
     "installError": {
+      "no_folder": "The folder for the update below “Program Files” cannot be created. Restart the PC and try again, or install the new version yourself.",
       "not_ready": "The update is no longer ready. Please check for updates again.",
       "verify_failed": "The downloaded file is damaged or was changed. It is downloaded again.",
       "launch_failed": "The installer could not be started.",

@@ -35,7 +35,6 @@ describe('autostart task on Windows (schtasks)', { skip: win ? false : 'Windows 
       command: process.execPath,
       userId: currentUserId(),
       description: 'GateControl core test (removed after the test)',
-      dir: process.env.ProgramData || os.tmpdir(),
       execFile: (f, a) => run(f, a, { windowsHide: true }),
       log,
     };

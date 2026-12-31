@@ -37,6 +37,8 @@ const fs = require('fs').promises;
 const os = require('os');
 const path = require('path');
 
+const { systemExe } = require('../utils/windows-paths');
+
 const execFileAsync = promisify(execFile);
 
 const dns = require('dns').promises;
@@ -64,7 +66,7 @@ const NETSH_MAX_BUFFER = 64 * 1024 * 1024;
  */
 async function runNetsh(args) {
   try {
-    return await execFileAsync('netsh', args, { windowsHide: true, maxBuffer: NETSH_MAX_BUFFER });
+    return await execFileAsync(systemExe('netsh'), args, { windowsHide: true, maxBuffer: NETSH_MAX_BUFFER });
   } catch (err) {
     const output = `${err.stdout || ''} ${err.stderr || ''}`.replace(/\s+/g, ' ').trim();
     const wrapped = new Error(

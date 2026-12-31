@@ -21,6 +21,7 @@ const { execFile } = require('child_process');
 const { promisify } = require('util');
 const HC = require('../utils/home-cache');
 const L = require('../utils/media-lan');
+const { systemExe, systemDll } = require('../utils/windows-paths');
 
 const execFileAsync = promisify(execFile);
 
@@ -59,7 +60,7 @@ function loadIphlp(koffi = null) {
   try {
     if (process.platform !== 'win32' && !koffi) throw new Error('not Windows');
     const k = koffi || require('koffi');
-    const lib = k.load('iphlpapi.dll');
+    const lib = k.load(systemDll('iphlpapi.dll'));
     const getBestRoute2 = lib.func('GetBestRoute2', 'uint32_t', ['void *', 'uint32_t', 'void *', 'void *', 'uint32_t', 'void *', 'void *']);
     api = {
       bestRoute(dest, source = null) {
@@ -128,7 +129,7 @@ class MediaLanRoute {
     const nextHop = d.bound.nextHop && d.bound.nextHop !== '0.0.0.0' && HC.isPrivateV4(d.bound.nextHop) ? d.bound.nextHop : '0.0.0.0';
     if (!Number.isInteger(ifIndex) || ifIndex <= 0) return { ok: false, code: 'no_lan_route', diagnosis: d };
     try {
-      await this.run('netsh', ['interface', 'ipv4', 'add', 'route', `${nas}/32`, `interface=${ifIndex}`, `nexthop=${nextHop}`, 'metric=1', 'store=active']);
+      await this.run(systemExe('netsh'), ['interface', 'ipv4', 'add', 'route', `${nas}/32`, `interface=${ifIndex}`, `nexthop=${nextHop}`, 'metric=1', 'store=active']);
     } catch (err) {
       const out = `${(err && err.stdout) || ''}`;
       // already there (an earlier start of the app): it is ours to remove as well
@@ -148,7 +149,7 @@ class MediaLanRoute {
     if (!r) return { ok: true, removed: false };
     this._routes.delete(nas);
     try {
-      await this.run('netsh', ['interface', 'ipv4', 'delete', 'route', `${nas}/32`, `interface=${r.ifIndex}`, `nexthop=${r.nextHop}`, 'store=active']);
+      await this.run(systemExe('netsh'), ['interface', 'ipv4', 'delete', 'route', `${nas}/32`, `interface=${r.ifIndex}`, `nexthop=${r.nextHop}`, 'store=active']);
     } catch { /* gone already */ }
     return { ok: true, removed: true };
   }

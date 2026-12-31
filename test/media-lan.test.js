@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 
 const L = require('../src/utils/media-lan');
 const MediaLanRoute = require('../src/services/media-lan-route');
+const { systemExe } = require('../src/utils/windows-paths');
 
 const ifaces = {
   Ethernet: [{ address: '192.168.1.37', netmask: '255.255.255.0', family: 'IPv4', internal: false, cidr: '192.168.1.37/24' }],
@@ -71,11 +72,11 @@ describe('MediaLanRoute (Plan B: a host route for the NAS through the LAN)', () 
     const r = await route.ensureHostRoute('192.168.1.20', '192.168.1.37');
     assert.equal(r.ok, true);
     assert.equal(r.added, true);
-    assert.deepEqual(state.calls[0], ['netsh', 'interface', 'ipv4', 'add', 'route', '192.168.1.20/32', 'interface=12', 'nexthop=0.0.0.0', 'metric=1', 'store=active']);
+    assert.deepEqual(state.calls[0], [systemExe('netsh'), 'interface', 'ipv4', 'add', 'route', '192.168.1.20/32', 'interface=12', 'nexthop=0.0.0.0', 'metric=1', 'store=active']);
     assert.equal(r.diagnosis.tunnel, false);
     assert.deepEqual(route.routes(), ['192.168.1.20']);
     await route.removeHostRoutes();
-    assert.deepEqual(state.calls[1].slice(0, 6), ['netsh', 'interface', 'ipv4', 'delete', 'route', '192.168.1.20/32']);
+    assert.deepEqual(state.calls[1].slice(0, 6), [systemExe('netsh'), 'interface', 'ipv4', 'delete', 'route', '192.168.1.20/32']);
     assert.deepEqual(route.routes(), []);
   });
 

@@ -17,13 +17,15 @@ const os = require('os');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 
+const { systemExe } = require('../utils/windows-paths');
+
 const execFileAsync = promisify(execFile);
 
 const VERSION_KEY = 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion';
 const TS_KEY = 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server';
 
 function defaultReg(args) {
-  return execFileAsync('reg', args, { windowsHide: true, timeout: 10000 });
+  return execFileAsync(systemExe('reg'), args, { windowsHide: true, timeout: 10000 });
 }
 
 /** "    EditionID    REG_SZ    Professional" → 'Professional' */

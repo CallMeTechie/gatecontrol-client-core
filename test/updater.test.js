@@ -424,6 +424,59 @@ describe('Updater: one download at a time (race of two checks)', () => {
 });
 
 describe('Updater: starting the installer', () => {
+  it('the file is held from the check until it runs, and let go again; one that cannot be held is not started', async () => {
+    const { u } = makeUpdater();
+    await u.check();
+    const steps = [];
+    const verify = u._verifyInstaller.bind(u);
+    u._verifyInstaller = async () => { steps.push('check'); return verify(); };
+    u._hold = (f) => { steps.push(`hold ${path.basename(f)}`); return () => steps.push('release'); };
+    const spawnIt = u._spawn;
+    u._spawn = (...x) => { steps.push('start'); return spawnIt(...x); };
+    assert.equal((await u.launchInstaller()).ok, true);
+    assert.deepEqual(steps, [`hold ${FILE}`, 'check', 'start', 'release']);
+    spawned = [];
+    u._hold = () => { throw new Error('in use'); };
+    assert.equal((await u.launchInstaller()).code, 'verify_failed');
+    assert.equal(spawned.length, 0);
+  });
+
+  it('it does not start while the file is held: let go and started once more, no lost update', async () => {
+    let n = 0;
+    const steps = [];
+    const { u } = makeUpdater({ spawn: (...x) => { steps.push('start'); return fakeSpawn(n++ ? 'ok' : 'error')(...x); } });
+    await u.check();
+    u._hold = () => { steps.push('hold'); return () => steps.push('release'); };
+    assert.deepEqual(await u.launchInstaller(), { ok: true, via: 'spawn' });
+    assert.deepEqual(steps, ['hold', 'start', 'release', 'start']);
+    assert.deepEqual(electron.__state.opened, []);
+  });
+
+  it('its own folder is tidied up: installers of earlier versions go, a folder given to it stays as it is', async () => {
+    const old = path.join(tmp, 'GateControl.Pro.Client.Setup.1.0.5.exe');
+    fs.writeFileSync(old, 'x');
+    const { u } = makeUpdater();
+    await u.check();
+    assert.ok(fs.existsSync(old));
+    u._ownDir = true;
+    u._removeOldInstallers(FILE);
+    assert.deepEqual(fs.readdirSync(tmp), [FILE]);
+  });
+
+  it('no folder for the update: said once to the app, gone when it works', async () => {
+    const { u } = makeUpdater({ downloadDir: undefined });
+    const said = [];
+    u.onPolicyChange = (p) => said.push(p.problem);
+    u._folder = () => { throw new Error('error 5'); };
+    assert.equal(await u.check(), null);
+    assert.equal(await u.check(), null);
+    assert.deepEqual(said, ['no_folder']);
+    assert.equal(downloads().length, 0);
+    u._folder = () => tmp;
+    assert.equal((await u.check()).version, '1.1.0');
+    assert.equal(u.getUpdatePolicy().problem, undefined);
+  });
+
   it('prepareInstall only verifies: nothing is started', async () => {
     const { u } = makeUpdater();
     await u.check();

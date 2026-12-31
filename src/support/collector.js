@@ -24,6 +24,7 @@ const os = require('os');
 const fs = require('fs');
 const dnsModule = require('dns');
 const { execFile } = require('child_process');
+const { systemExe } = require('../utils/windows-paths');
 const { redactText, redactValue, MASK } = require('./redact');
 
 const SCHEMA_VERSION = 1;
@@ -194,7 +195,7 @@ async function collectSupportBundle(ctx = {}, opts = {}) {
   const network = { interfaces: [], dnsServers: [], routes: null };
   try { network.interfaces = interfacesSummary(osM.networkInterfaces()); } catch (err) { notes.push(`interfaces: ${err.message}`); }
   try { network.dnsServers = dnsM.getServers(); } catch (err) { notes.push(`dns: ${err.message}`); }
-  const routeCmd = platform === 'win32' ? ['route', ['print', '-4']] : platform === 'darwin' ? ['netstat', ['-rn']] : ['ip', ['route']];
+  const routeCmd = platform === 'win32' ? [systemExe('route'), ['print', '-4']] : platform === 'darwin' ? ['netstat', ['-rn']] : ['ip', ['route']];
   const routes = await runCommand(execFileFn, routeCmd[0], routeCmd[1]);
   if (routes != null) network.routes = truncate(redactText(routes), MAX_TEXT);
   else notes.push('routes: unavailable');

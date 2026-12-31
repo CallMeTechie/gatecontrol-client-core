@@ -23,6 +23,8 @@ const { promisify } = require('util');
 const fs = require('fs');
 const path = require('path');
 
+const { systemExe } = require('../utils/windows-paths');
+
 const execFileAsync = promisify(execFile);
 
 const EDITIONS = Object.freeze({
@@ -101,7 +103,7 @@ async function isEditionPresent(edition, deps = {}) {
   //    reg.exe liefert Exit-Code 1, wenn der Schlüssel fehlt.
   for (const root of ['HKLM', 'HKCU']) {
     try {
-      await run('reg', ['query', `${root}\\Software\\${edition.guid}`, '/v', 'InstallLocation', '/reg:64']);
+      await run(systemExe('reg'), ['query', `${root}\\Software\\${edition.guid}`, '/v', 'InstallLocation', '/reg:64']);
       return true;
     } catch (err) {
       if (err && err.code !== 1) return true;
@@ -122,7 +124,7 @@ async function isEditionPresent(edition, deps = {}) {
 
   // 3. Läuft gerade (deckt die portable Version ab)
   try {
-    const { stdout } = await run('tasklist', ['/FI', `IMAGENAME eq ${exeName}`, '/FO', 'CSV', '/NH']);
+    const { stdout } = await run(systemExe('tasklist'), ['/FI', `IMAGENAME eq ${exeName}`, '/FO', 'CSV', '/NH']);
     return String(stdout || '').toLowerCase().includes(`"${exeName.toLowerCase()}"`);
   } catch {
     return true;

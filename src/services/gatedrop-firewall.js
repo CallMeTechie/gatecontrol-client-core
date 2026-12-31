@@ -36,6 +36,7 @@
  */
 
 const { execFile } = require('child_process');
+const { systemExe, powershellEnv, PS_MODULES } = require('../utils/windows-paths');
 const gd = require('../utils/gatedrop');
 const editions = require('./editions');
 
@@ -95,10 +96,10 @@ const CATEGORY_PROFILE = { public: 'Public', private: 'Private', domainauthentic
 
 function runPowerShell(script, env, timeoutMs) {
   return new Promise((resolve) => {
-    execFile('powershell.exe', [
+    execFile(systemExe('powershell'), [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-      '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64'),
-    ], { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, ...env } }, (err, stdout, stderr) => {
+      '-EncodedCommand', Buffer.from(PS_MODULES + script, 'utf16le').toString('base64'),
+    ], { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env: powershellEnv(env) }, (err, stdout, stderr) => {
       resolve({ err, stdout: String(stdout || '').trim(), stderr: String(stderr || '').trim() });
     });
   });
