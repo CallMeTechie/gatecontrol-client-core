@@ -12,42 +12,56 @@ const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
 const { revealItem } = require('../src/utils/reveal');
 
-const NAMES = ['a,b.txt', 'mit Leerzeichen, und Komma.txt', 'einfach.txt'];
+const NAMES = ['einfach.txt', 'a,b.txt', 'mit Leerzeichen, und Komma.txt'];
 
-/** What is selected in the open Explorer windows (paths); `close`: the windows of that folder are closed instead. */
-function explorer(close = '') {
+/** The open Explorer windows: 'selected' → paths selected in them, 'folders' → their folders, 'close' → those of `dir` close. */
+function explorer(what, dir = '') {
   const script = `$ErrorActionPreference = 'Stop'
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
     foreach ($w in @((New-Object -ComObject Shell.Application).Windows())) {
-      if ($env:GC_CLOSE) { if ($w.Document.Folder.Self.Path -eq $env:GC_CLOSE) { $w.Quit() } }
+      if ($env:GC_WHAT -eq 'folders') { [Console]::WriteLine($w.Document.Folder.Self.Path) }
+      elseif ($env:GC_WHAT -eq 'close') { if ($w.Document.Folder.Self.Path -eq $env:GC_DIR) { $w.Quit() } }
       else { foreach ($i in @($w.Document.SelectedItems())) { [Console]::WriteLine($i.Path) } }
     }`;
   // the job's shell is PowerShell 7: with its PSModulePath, Windows PowerShell does not find its own modules
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath'));
-  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...env, GC_CLOSE: close }, encoding: 'utf8', timeout: 60000 });
+  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...env, GC_WHAT: what, GC_DIR: dir }, encoding: 'utf8', timeout: 60000 });
   return out.split(/\r?\n/).filter(Boolean);
+}
+
+/** Asks the Explorer once a second until `ok` holds, 45 s at most → the last answer. */
+async function wait(what, ok) {
+  let got = [];
+  for (const end = Date.now() + 45000; !ok(got) && Date.now() < end;) {
+    await new Promise((r) => { setTimeout(r, 1000); });
+    got = explorer(what);
+  }
+  return got;
 }
 
 describe('revealItem on Windows', { skip: process.platform !== 'win32' }, () => {
   let dir;
-  before(() => {
+  let warm;
+  before(async () => {
     dir = fs.realpathSync.native(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'gc,reveal-')));
     for (const n of ['a', 'a.txt', 'b.txt', ...NAMES]) fs.writeFileSync(path.join(dir, n), '');
+    // The very first window of a fresh session came up without a selection (45 s, CI run of ec4b33b), the same call later
+    // selected the file. So one plain folder first: what is tested is the call, not the start of the Explorer.
+    warm = fs.realpathSync.native(fs.mkdtempSync(path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'gc-warm-')));
+    spawn('explorer.exe', [warm], { detached: true, stdio: 'ignore' }).unref();
+    const open = await wait('folders', (f) => f.includes(warm));
+    assert.ok(open.includes(warm), `the Explorer opens no folder at all: ${JSON.stringify(open)}`);
   });
   after(() => {
-    try { explorer(dir); } catch { /* a window left open does no harm */ }
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    try { explorer('close', warm); explorer('close', dir); } catch { /* a window left open does no harm */ }
+    for (const d of [warm, dir]) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
   });
 
   for (const name of NAMES) {
     it(`the Explorer selects „${name}“`, async () => {
       const file = path.join(dir, name);
       revealItem(null, file);
-      let got = [];
-      for (const end = Date.now() + 45000; !got.includes(file) && Date.now() < end;) {
-        await new Promise((r) => { setTimeout(r, 1000); });
-        got = explorer();
-      }
+      const got = await wait('selected', (f) => f.includes(file));
       assert.ok(got.includes(file), `selected: ${JSON.stringify(got)}`);
     });
 
