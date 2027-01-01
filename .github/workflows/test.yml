@@ -49,6 +49,24 @@ jobs:
           GC_PERSON_REAL: '1'
       - run: node --test test/reveal.win.test.js
 
+  # Files and links through the desktop of the person (utils/desktop-open.js), on a desktop like that of an ordinary PC.
+  desktop:
+    name: Desktop (Windows, Dateien und Links)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: ./test/fixtures/like-a-pc.ps1
+        shell: pwsh
+      - run: node --test --test-concurrency=1 test/desktop-open.win.test.js
+        env:
+          GC_DESKTOP_REAL: '1'
+          GC_ORDINARY: '1'
+
   # The kill switch with the real netsh on the real Windows firewall: on, off, and what the next start does after a crash.
   # It blocks the runner for some seconds; a process of its own lifts the block in any case (test/killswitch.win.test.js).
   killswitch-windows:

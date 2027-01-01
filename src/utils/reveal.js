@@ -1,77 +1,99 @@
 'use strict';
 
 /**
- * "Im Ordner anzeigen" on Windows through `explorer.exe /select,<file>`.
+ * Opening files, folders and links: the one way for both apps and every service.
  *
- * Electron's shell.showItemInFolder() asks the running Explorer over COM
- * (SHOpenFolderAndSelectItems) and reports nothing back. The apps run with
- * requireAdministrator: from the elevated process that call can do
- * nothing at all (the Explorer of the signed-in user runs without admin
- * rights, or as another Windows user) — the log export, Drive's transfer list and GateDrop's "Anzeigen"
- * showed no window. A started explorer.exe hands the folder over to the
- * running Explorer itself and selects the file; only when it cannot be
- * started, showItemInFolder() is tried.
+ * On Windows the desktop of the person signed in does it (utils/desktop-open.js), not the app itself: the app has other rights
+ * than the person's programs and may run as another Windows user. When the desktop does not do it, there is no other way
+ * instead: the caller hears of it.
  *
- *   const shell = explorerShell(require('electron').shell, { log });
- *   shell.showItemInFolder(file)   // explorer.exe /select,"file" on Windows
- *   shell.openPath(dir)            // everything else as before
+ *   const shell = explorerShell(require('electron').shell, { log, onError });
+ *   await shell.openPath(file)        → '' | the reason, as Electron's
+ *   await shell.openExternal(url)     throws; only http(s), tel and the pages of the Windows settings the apps use
+ *   shell.showItemInFolder(file)      the Explorer with the file selected
+ *   onError(err)                      for the app to say: a file could not be shown, a link not be opened, or the desktop does not
+ *                                     answer (err.code no_desktop, timeout, busy)
+ *   everything else                   Electron's own
+ *
+ * test/reveal.test.js keeps Electron's own shell out of the rest of the code.
  */
 
+const fs = require('fs');
 const path = require('path');
 const { systemExe } = require('./windows-paths');
+const { isSafeExternalUrl, isAllowedSettingsUri } = require('./external-url');
+const { openOnDesktop } = require('./desktop-open');
 
-/**
- * Shows `file` selected in its folder → true when it was handed on.
- * @param {object} shell - Electron's shell (showItemInFolder as the fallback)
- * @param {string} file - absolute path
- * @param {object} [o]
- * @param {string} [o.platform=process.platform]
- * @param {Function} [o.spawn] - child_process.spawn (tests)
- * @param {object} [o.log]
- */
-function revealItem(shell, file, { platform = process.platform, spawn = null, log = null } = {}) {
-  if (typeof file !== 'string' || !file) return false;
-  const fallback = () => {
-    if (shell && typeof shell.showItemInFolder === 'function') shell.showItemInFolder(file);
-  };
-  if (platform !== 'win32' || !path.win32.isAbsolute(file) || file.includes('"')) {
-    fallback();
-    return true;
-  }
-  const target = path.win32.normalize(file);
-  try {
-    const run = spawn || require('child_process').spawn;
-    // always in quotation marks (Node sets them for spaces only): a comma would end the path. A path cannot contain any
-    const child = run(systemExe('explorer.exe'), [`/select,"${target}"`], { detached: true, stdio: 'ignore', windowsHide: false, windowsVerbatimArguments: true });
-    if (child && typeof child.on === 'function') {
-      child.on('error', (err) => {
-        if (log) log.warn(`explorer.exe could not be started (${err.code || err.message}) – showItemInFolder instead`);
-        fallback();
-      });
-    }
-    if (child && typeof child.unref === 'function') child.unref();
-    return true;
-  } catch (err) {
-    if (log) log.warn(`explorer.exe could not be started (${err.code || err.message}) – showItemInFolder instead`);
-    fallback();
-    return true;
-  }
+const W = path.win32;
+/** The desktop itself does not answer, whatever is to be opened */
+const DESKTOP = new Set(['no_desktop', 'timeout', 'busy']);
+const TEL_RE = /^tel:\+?\d{3,40}$/;
+
+/** The link as it is handed on, or null: http(s) as the URL parser writes it, tel and the pages of the settings exactly. */
+function linkFor(raw) {
+  if (typeof raw !== 'string') return null;
+  const url = raw.trim();
+  if (isAllowedSettingsUri(url) || TEL_RE.test(url)) return url;
+  if (!isSafeExternalUrl(url)) return null;
+  const { href } = new URL(url);
+  return /["\\\s\u0000-\u0020\u007f]/.test(href) ? null : href; // eslint-disable-line no-control-regex
+}
+
+/** A full path on a drive or a share, and nothing else: no device, no stream of a file. */
+function plain(file) {
+  const full = typeof file === 'string' ? W.normalize(file) : '';
+  if (!/^(?:[A-Za-z]:\\|\\\\[^\\?.][^\\]*\\[^\\]+)[^:]*$/.test(full) || /["\u0000-\u001f]/.test(full)) throw Object.assign(new Error('not a path'), { code: 'failed' }); // eslint-disable-line no-control-regex
+  return full;
 }
 
 /**
- * Electron's shell with showItemInFolder() through revealItem(); every other
- * member is Electron's own (bound to it).
+ * What the Explorer gets for a file: it must be there. One without an ending gets a dot, which Windows drops again: it would
+ * look for the name with .exe, .com and so on first.
  */
-function explorerShell(shell, opts = {}) {
-  if (!shell) return shell;
-  const reveal = (file) => { revealItem(shell, file, opts); };
+function pathFor(file, io = fs) {
+  const full = plain(file);
+  const st = io.statSync(full);
+  return !st.isDirectory() && W.extname(full) === '' ? `${full}.` : full;
+}
+
+/** Shows `file` selected in its folder. Throws { code }. */
+async function revealItem(file, { open = openOnDesktop } = {}) {
+  const full = plain(file);
+  // always in quotation marks: a comma would end the path. A path cannot contain any
+  await open(systemExe('explorer.exe'), { args: `/select,"${full}"` });
+}
+
+/**
+ * @param {object} shell - Electron's shell
+ * @param {{ platform?: string, log?: object, onError?: (err: Error) => void, open?: Function, io?: object }} [opts] - open, io: tests
+ */
+function explorerShell(shell, { platform = process.platform, log = null, onError = null, open = openOnDesktop, io = fs } = {}) {
+  if (!shell || platform !== 'win32') return shell;
+  const said = (what, err) => log?.warn(`${what}: ${err.code || 'error'} (${err.message})`);
+  const own = {
+    async openPath(file) {
+      try { await open(pathFor(file, io)); return ''; } catch (err) {
+        said('Opening a file', err);
+        if (DESKTOP.has(err.code)) onError?.(err); // the caller only says that it did not open
+        return err.message || 'failed';
+      }
+    },
+    async openExternal(url) {
+      const link = linkFor(url);
+      if (!link) throw Object.assign(new Error('this link is not opened'), { code: 'refused' });
+      try { await open(link); } catch (err) { said('Opening a link', err); onError?.(err); throw err; }
+    },
+    showItemInFolder(file) {
+      revealItem(file, { open }).catch((err) => { said('Showing a file', err); onError?.(err); });
+    },
+  };
   return new Proxy(shell, {
     get(target, prop) {
-      if (prop === 'showItemInFolder') return reveal;
+      if (Object.hasOwn(own, prop)) return own[prop];
       const v = target[prop];
       return typeof v === 'function' ? v.bind(target) : v;
     },
   });
 }
 
-module.exports = { revealItem, explorerShell };
+module.exports = { revealItem, explorerShell, linkFor };

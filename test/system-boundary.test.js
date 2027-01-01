@@ -13,11 +13,11 @@ const SRC = path.join(__dirname, '..', 'src');
 // Start programs, but change nothing for the whole PC.
 const STAYS = {
   'services/editions.js': 'reads: is the other edition installed, does it run',
-  'services/media-external.js': 'reads where VLC is, starts it',
+  'services/media-external.js': 'reads where VLC is',
   'services/user-files.js': 'its helper runs with the rights of the person',
   'support/collector.js': 'reads for the support bundle',
   'utils/machine-id.js': 'reads',
-  'utils/reveal.js': 'the Explorer',
+  'utils/desktop-open.js': 'a process of its own that asks the Explorer',
 };
 const NAMES_ONLY = {
   'services/remote-host.js': 'a word in its report to the server',

@@ -6,7 +6,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const { systemExe, systemDir, systemDll, programFolders, programData, powershellEnv, isInstalled, guid } = require('../src/utils/windows-paths');
-const { adminDir, personDir, hold, isOurs, RIGHTS } = require('../src/utils/admin-dir');
+const { adminDir, personDir, openedDir, hold, isOurs, RIGHTS } = require('../src/utils/admin-dir');
 
 const api = { windowsDir: () => 'D:\\Windows', knownFolder: (id) => (id.startsWith('{6D80') ? 'D:\\Program Files' : 'D:\\Program Files (x86)') };
 const win = { platform: 'win32', api };
@@ -121,6 +121,17 @@ describe('a folder only administrators can change', () => {
     there[`${V}\\${sid}`].link = true;
     assert.throws(() => personDir('GateControl Pro Tresor', { ...o, sid }), /no folder for the person/);
     assert.equal(personDir('x', { platform: 'linux' }), null);
+  });
+
+  it('opened copies: the temp folder; another one only when the app runs as another Windows user', () => {
+    const sid = 'S-1-5-21-1-2-3-1001';
+    const there = {};
+    const { o, made } = dirs(there);
+    assert.equal(openedDir('GateControl Pro Dateien', 'T:\\', { ...o, sid, runAs: () => ({ differs: false }) }), 'T:\\');
+    assert.equal(openedDir('GateControl Pro Dateien', 'T:\\', { ...o, sid, runAs: () => { throw new Error('x'); } }), 'T:\\');
+    assert.deepEqual(made, []);
+    assert.equal(openedDir('GateControl Pro Dateien', 'T:\\', { ...o, sid, runAs: () => ({ differs: true }) }), `D:\\Program Files\\GateControl Pro Dateien\\${sid}`);
+    assert.equal(openedDir('GateControl Pro Dateien', 'T:\\', { ...o, sid, api: { makeDir: () => 5 }, runAs: () => ({ differs: true }) }), 'T:\\');
   });
 
   it('what counts as ours', () => {

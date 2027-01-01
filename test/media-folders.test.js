@@ -265,7 +265,7 @@ describe('MediaService: a share\'s films, series and folders', () => {
       programs: () => ['C:\\Program Files'],
       fs: { statSync: (p) => { if (vlcHere && p === 'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe') return { isFile: () => true }; throw new Error('ENOENT'); } },
       execFile: (_cmd, _args, _o, cb) => cb(new Error('no reg')),
-      spawn: (cmd, args) => { spawned.push([cmd, args]); const c = new EventEmitter(); c.unref = () => {}; return c; },
+      run: async (cmd, args) => { spawned.push([cmd, args]); },
     });
   });
   afterEach(async () => { await media.close(); fs.rmSync(dir, { recursive: true, force: true }); });

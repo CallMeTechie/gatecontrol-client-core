@@ -115,7 +115,7 @@ function portalPageUrl(portalUrl, path) {
  * @returns {{ open: (opts?: { path?: string, next?: string }) => Promise<boolean> }} open() resolves true when a URL was opened
  */
 function createPortalOpener({ apiClient, getPortalUrl, getShell, log }) {
-  const shellOf = typeof getShell === 'function' ? getShell : () => require('electron').shell;
+  const shellOf = typeof getShell === 'function' ? getShell : () => { throw new Error('portal: getShell is missing'); };
 
   /**
    * @param {object} [opts]

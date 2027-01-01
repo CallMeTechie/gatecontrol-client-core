@@ -132,6 +132,8 @@ const NOTIFY_EVENTS = {
  * @param {Electron.App} ctx.app
  * @param {Electron.Dialog} ctx.dialog
  * @param {Function} ctx.getMainWindow - Returns the BrowserWindow or null
+ * @param {object} ctx.shell - explorerShell (utils/reveal.js)
+ * @param {() => string} [ctx.openedDir] - where opened copies lie (utils/admin-dir.js openedDir); else the temp folder
  * @param {Function} [ctx.onServerChanged] - the device was set up at a server (again): the app's own part
  * @param {object} ctx.store - electron-store instance
  * @param {object} ctx.wgService - WireGuardNative instance
@@ -254,7 +256,7 @@ function registerBaseHandlers(electronIpc, ctx) {
   } = ctx;
   const getUpdater = typeof ctx.getUpdater === 'function' ? ctx.getUpdater : () => ctx.updater || null;
   const ApiClientClass = ctx.ApiClientClass || ApiClient;
-  const getShell = () => ctx.shell || require('electron').shell;
+  const getShell = () => ctx.shell; // explorerShell of the app (utils/reveal.js)
   const writableKeys = new Set([...CONFIG_WRITABLE_KEYS, ...(ctx.extraWritableKeys || [])]);
   const overrides = ctx.overrides || {};
   const skip = new Set(ctx.skip || []);
@@ -925,9 +927,9 @@ function registerBaseHandlers(electronIpc, ctx) {
       getMainWindow,
       log,
       dialog,
-      shell: ctx.shell || (() => { try { return require('electron').shell; } catch { return null; } })(),
+      shell: ctx.shell || null,
       getTempDir: () => {
-        try { return require('path').join(app.getPath('temp'), 'gatecontrol-chat'); } catch { return require('path').join(require('os').tmpdir(), 'gatecontrol-chat'); }
+        try { return require('path').join(ctx.openedDir ? ctx.openedDir() : app.getPath('temp'), 'gatecontrol-chat'); } catch { return require('path').join(require('os').tmpdir(), 'gatecontrol-chat'); }
       },
       dialogPath: folders.dialogPath,
     });
