@@ -36,7 +36,7 @@
 const { EventEmitter } = require('events');
 const { IPV4_RE } = require('../utils/validation');
 const RemoteHostApi = require('./remote-host-api');
-const RdpSessionFirewall = require('./rdp-session-firewall');
+const { SESSION_KEY_RE } = require('../utils/rdp-session');
 
 const SIGNAL_TOPIC = 'plugin:gatecontrol-remote:remote_signal';
 const HEARTBEAT_MS = 60000;
@@ -50,8 +50,8 @@ class RemoteHost extends EventEmitter {
   /**
    * @param {object} o
    * @param {object} o.api - RemoteHostApi
-   * @param {object} o.firewall - RdpSessionFirewall
-   * @param {object} o.info - WindowsRdpInfo
+   * @param {object} o.firewall - services/remote-desktop-control.js sessions
+   * @param {object} o.info - services/remote-desktop-control.js windows
    * @param {object} [o.notificationCenter] - addPushHandler(handler)
    * @param {object} [o.screenShare] - ScreenShare (stage 7; without it "Bildschirm teilen" is not offered)
    * @param {object} [o.log]
@@ -388,7 +388,7 @@ class RemoteHost extends EventEmitter {
 
   async _openRule(d) {
     const key = String(d.sessionKey || '');
-    if (!RdpSessionFirewall.SESSION_KEY_RE.test(key)) return;
+    if (!SESSION_KEY_RE.test(key)) return;
     if (typeof d.allow !== 'string' || !IPV4_RE.test(d.allow) || (d.port != null && Number(d.port) !== 3389)) {
       await this.api.firewallReport(key, 'failed', 'invalid').catch(() => {});
       return;
@@ -410,7 +410,7 @@ class RemoteHost extends EventEmitter {
   }
 
   async _closeRule(key, report) {
-    if (!RdpSessionFirewall.SESSION_KEY_RE.test(String(key || ''))) return;
+    if (!SESSION_KEY_RE.test(String(key || ''))) return;
     const r = this._rules.get(key);
     if (r && r.timer) this._clear(r.timer);
     this._rules.delete(key);

@@ -1,0 +1,59 @@
+{
+  "allow, with the old shared rule there": [
+    "netsh advfirewall firewall delete rule name=GateControl_Pro_RDP_Allow_In_3389",
+    "netsh advfirewall firewall show rule name=GateControl_RDP_Allow_In_3389",
+    "netsh advfirewall firewall delete rule name=GateControl_RDP_Allow_In_3389",
+    "netsh advfirewall firewall add rule name=GateControl_Pro_RDP_Allow_In_3389 dir=in action=allow protocol=tcp localport=3389 remoteip=10.8.0.0/24 enable=yes"
+  ],
+  "allow again": [],
+  "no longer": [
+    "netsh advfirewall firewall delete rule name=GateControl_Pro_RDP_Allow_In_3389",
+    "netsh advfirewall firewall show rule name=GateControl_RDP_Allow_In_3389"
+  ],
+  "start: left behind, not wanted": [
+    "netsh advfirewall firewall show rule name=GateControl_Pro_RDP_Allow_In_3389",
+    "netsh advfirewall firewall delete rule name=GateControl_Pro_RDP_Allow_In_3389",
+    "netsh advfirewall firewall show rule name=GateControl_RDP_Allow_In_3389",
+    "→ false"
+  ],
+  "start: there and wanted": [
+    "netsh advfirewall firewall show rule name=GateControl_Pro_RDP_Allow_In_3389",
+    "→ true"
+  ],
+  "start: wanted, not there": [
+    "netsh advfirewall firewall show rule name=GateControl_Pro_RDP_Allow_In_3389",
+    "netsh advfirewall firewall delete rule name=GateControl_Pro_RDP_Allow_In_3389",
+    "netsh advfirewall firewall show rule name=GateControl_RDP_Allow_In_3389",
+    "netsh advfirewall firewall add rule name=GateControl_Pro_RDP_Allow_In_3389 dir=in action=allow protocol=tcp localport=3389 remoteip=10.8.0.0/24 enable=yes",
+    "→ true"
+  ],
+  "start: neither": [
+    "netsh advfirewall firewall show rule name=GateControl_Pro_RDP_Allow_In_3389",
+    "netsh advfirewall firewall show rule name=GateControl_RDP_Allow_In_3389",
+    "→ false"
+  ],
+  "allow fails: no network in the configuration, netsh": [
+    "! RDP Allow: VPN-Subnetz nicht ermittelbar",
+    "netsh advfirewall firewall delete rule name=GateControl_Pro_RDP_Allow_In_3389",
+    "netsh advfirewall firewall show rule name=GateControl_RDP_Allow_In_3389",
+    "netsh advfirewall firewall add rule name=GateControl_Pro_RDP_Allow_In_3389 dir=in action=allow protocol=tcp localport=3389 remoteip=10.8.0.0/24 enable=yes",
+    "netsh advfirewall firewall delete rule name=GateControl_Pro_RDP_Allow_In_3389",
+    "netsh advfirewall firewall show rule name=GateControl_RDP_Allow_In_3389",
+    "! Command failed"
+  ],
+  "a session": [
+    "netsh advfirewall firewall delete rule name=GateControl RDP fw_Abc-123_xyz",
+    "netsh advfirewall firewall add rule name=GateControl RDP fw_Abc-123_xyz dir=in action=allow protocol=tcp localport=3389 remoteip=10.8.0.1 profile=any enable=yes",
+    "netsh advfirewall firewall delete rule name=GateControl RDP fw_Abc-123_xyz",
+    "powershell close all 208",
+    "→ 2",
+    "powershell built in 232",
+    "→ true"
+  ],
+  "Windows": [
+    "reg query HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion /v EditionID",
+    "reg query HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server /v fDenyTSConnections",
+    "→ {\"edition\":\"pro\",\"editionId\":\"Professional\",\"rdpAvailable\":true,\"rdpEnabled\":false}",
+    "reg add HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server /v fDenyTSConnections /t REG_DWORD /d 0 /f"
+  ]
+}

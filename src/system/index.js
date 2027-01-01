@@ -44,6 +44,18 @@
  *     One after the other; disconnect() ends a connect() that runs or waits: aborted.
  *     The app uses it through services/tunnel-control.js.
  *
+ *   system.remoteDesktop   Remote Desktop of this PC; rdp-allow.js, rdp-session-firewall.js, windows-rdp-info.js
+ *     windows()                     → { ok, edition, editionId, rdpAvailable, rdpEnabled }   null where it is not known
+ *     turnOn()                      → { ok }   switches it on in Windows; opens nothing
+ *     allow({ on })                 → { ok, allowed }   from the whole VPN
+ *     reconcile({ wanted })         → { ok, allowed }   what an earlier run left behind becomes what the setting says
+ *     openSession({ key, address }) → { ok }   from exactly one address, until closeSession({ key })
+ *     closeSession({ key })         → { ok }
+ *     closeSessions()               → { ok, closed }   those of earlier runs, too; null: not known
+ *     builtInOpen()                 → { ok, open }   Windows' own rules let everybody in; null: not known
+ *     codes: unsupported · invalid · source · firewall; with `detail`, a text
+ *     The app uses it through services/remote-desktop-control.js.
+ *
  * `source` is where an area gets what an order must not carry (addresses, names, configurations). One that throws: code
  * 'source', its own text stays out.
  *   names() → { internalDns, wgConfig } | null   (as utils/dns-rules.js rulesFor takes it; null: not connected)
@@ -52,6 +64,8 @@
  */
 
 const { rulesFor } = require('../utils/dns-rules');
+const { SESSION_KEY_RE } = require('../utils/rdp-session');
+const { IPV4_RE } = require('../utils/validation');
 const editions = require('../services/editions');
 const { area } = require('./area');
 const DnsPolicy = require('./dns-policy');
@@ -181,6 +195,57 @@ function tunnel(log, resourcesPath, source) {
   });
 }
 
+function remoteDesktop(log, edition, source, parts) {
+  const parted = later(() => {
+    const to = log || quiet;
+    const { platform, reg, netsh, powershell, otherEditionPresent } = parts || {};
+    return {
+      allow: new (require('./rdp-allow'))(to, { edition, netsh, otherEditionPresent }),
+      sessions: new (require('./rdp-session-firewall'))({ log: to, netsh, powershell }),
+      windows: new (require('./windows-rdp-info'))({ log: to, reg, platform }),
+      on: (platform || process.platform) === 'win32',
+    };
+  });
+  const codes = ['unsupported', 'source', 'firewall'];
+  const config = () => ask(source, 'config', log);
+  const answer = (run) => async (order) => {
+    try {
+      return { ok: true, ...(await run(parted(), order)) };
+    } catch (err) {
+      return { ok: false, code: err.reason || 'firewall', detail: err.message };
+    }
+  };
+  const invalid = async () => ({ ok: false, code: 'invalid' });
+  const open = answer(async ({ sessions }, { key, address }) => { await sessions.open(key, address); });
+  const close = answer(async ({ sessions }, { key }) => { await sessions.close(key); });
+  return area({
+    log,
+    name: 'remoteDesktop',
+    orders: {
+      windows: {
+        codes,
+        run: answer(async ({ windows }) => {
+          const { edition: kind, editionId, rdpAvailable, rdpEnabled } = await windows.detect();
+          return { edition: kind, editionId, rdpAvailable, rdpEnabled };
+        }),
+      },
+      turnOn: {
+        codes,
+        run: answer(async ({ windows, on }) => {
+          if (!on) throw Object.assign(new Error('Windows only'), { reason: 'unsupported' });
+          await windows.enable();
+        }),
+      },
+      allow: { takes: { on: 'flag' }, codes, run: answer(async ({ allow }, { on }) => { await (on ? allow.enable(config) : allow.disable()); return { allowed: allow.enabled }; }) },
+      reconcile: { takes: { wanted: 'flag' }, codes, run: answer(async ({ allow }, { wanted }) => ({ allowed: await allow.reconcile({ wanted, configPath: config }) })) },
+      openSession: { takes: { key: 'text', address: 'text' }, codes, run: (order) => (SESSION_KEY_RE.test(order.key) && IPV4_RE.test(order.address) ? open : invalid)(order) },
+      closeSession: { takes: { key: 'text' }, codes, run: (order) => (SESSION_KEY_RE.test(order.key) ? close : invalid)(order) },
+      closeSessions: { codes, run: answer(async ({ sessions }) => ({ closed: await sessions.closeAll() })) },
+      builtInOpen: { codes, run: answer(async ({ sessions }) => ({ open: await sessions.builtInOpen() })) },
+    },
+  });
+}
+
 /**
  * @param {object} o
  * @param {object} [o.log]
@@ -198,6 +263,7 @@ function createSystem({ log = null, edition, exePath = process.execPath, resourc
     names: names(log, source, parts.names),
     killSwitch: killSwitch(log, edition, source, parts.killSwitch),
     tunnel: tunnel(log, resourcesPath, source),
+    remoteDesktop: remoteDesktop(log, edition, source, parts.remoteDesktop),
   });
 }
 
