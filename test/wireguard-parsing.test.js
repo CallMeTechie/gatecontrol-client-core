@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 
 // WireGuardNative constructor requires koffi DLLs (Windows only).
 // We test the pure methods via prototype — no instantiation needed.
-const WireGuardNative = require('../src/services/wireguard-native');
+const WireGuardNative = require('../src/system/wireguard-native');
 const proto = WireGuardNative.prototype;
 
 // ── _parseConfig ─────────────────────────────────────────────

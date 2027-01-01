@@ -6,6 +6,7 @@
 // bin/wireguard.dll of WireGuardNT 1.0.
 //
 //   1. A tunnel through WireGuardNative.connect(): handshake with preshared key, data both ways, disconnect.
+//      The same through src/system, as the apps do it.
 //   2. The update from 1.0: the driver of the new DLL takes over — with the old adapter closed (the app was updated)
 //      and with it open (the other edition is connected with the old DLL; its tunnel has to come back).
 
@@ -17,6 +18,10 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, fork, spawn } = require('node:child_process');
+
+const { createSystem } = require('../src/system');
+const TunnelControl = require('../src/services/tunnel-control');
+const { waitForHandshake } = require('../src/utils/tunnel-logic');
 
 const NEW = path.join(__dirname, '..', 'resources');
 const OLD = process.env.GC_WG_OLD_RESOURCES;
@@ -153,6 +158,25 @@ describe('wireguard.dll on Windows: a tunnel, and the driver after an update', {
     assert.equal(again.handshake, true, 'handshake after a reconnect');
     await transfers(p.address);
     console.log(`reconnect, driver already there: adapter ${again.createMs} ms`);
+  });
+
+  it('through src/system, as the apps do it: connects, carries data, says nothing of the keys, disconnects', async () => {
+    const p = await peer(2);
+    const config = fs.readFileSync(p.configPath, 'utf8');
+    const wg = new TunnelControl(createSystem({ resourcesPath: NEW, source: { config: () => config } }).tunnel);
+    try {
+      assert.equal(await wg.isConnected(), false);
+      await wg.connect();
+      assert.equal(await waitForHandshake(() => wg.getStats(), { timeoutMs: 10000 }), true, 'handshake');
+      await transfers(p.address);
+      const s = await wg.getStats();
+      assert.ok(s.connected && s.rxBytes > 4 * 1024 * 1024 && s.txBytes > 4 * 1024 * 1024, JSON.stringify(s));
+      assert.equal('peers' in s, false);
+      assert.equal(await wg.isConnected(), true);
+    } finally {
+      await wg.disconnect();
+    }
+    assert.equal(await wg.isConnected(), false);
   });
 
   it('update with the old adapter closed: the new driver replaces 1.0, the tunnel works', async () => {

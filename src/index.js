@@ -9,6 +9,7 @@
 
 // ── Services ────────────────────────────────────────────────
 const WireGuardService = require('./services/wireguard-native');
+const TunnelControl = require('./services/tunnel-control');
 const ApiClient = require('./services/api-client');
 const KillSwitch = require('./services/killswitch');
 const KillSwitchControl = require('./services/killswitch-control');
@@ -142,6 +143,7 @@ const { createBridgeApi, createSubscriber, createMediaBridge } = require('./prel
 module.exports = {
   // Services
   WireGuardService,
+  TunnelControl,
   ApiClient,
   KillSwitch,
   KillSwitchControl,

@@ -1,0 +1,99 @@
+{
+ "full tunnel": [
+  "load bin/wireguard.dll",
+  "WireGuardCreateAdapter gatecontrol0 GateControl",
+  "lookup vpn.example.com",
+  "WireGuardSetConfiguration 0a000000000005050505050505050505050505050505050505050505050505050505050505050000000000000000000000000000000000000000000000000000000000000000000001000000000000002f0000000000000005050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505190000000200ca6ccb00710a00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000001700000000000000 264",
+  "WireGuardSetAdapterState 1",
+  "netsh interface ip set address gatecontrol0 static 10.8.0.5 255.255.255.0",
+  "netsh interface ip set dns gatecontrol0 static 10.8.0.1",
+  "netsh interface ip add dns gatecontrol0 10.8.0.2 index=2",
+  "ipconfig /flushdns",
+  "lookup vpn.example.com",
+  "powershell -NoProfile -NonInteractive -Command $env:PSModulePath = \"$PSHOME\\Modules\"; $r = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1; \"$($r.NextHop)|$($r.InterfaceIndex)\"",
+  "netsh interface ip add route 203.0.113.10/32 interface=12 nexthop=192.0.2.1 metric=1",
+  "netsh interface ip add route 0.0.0.0/0 gatecontrol0 10.8.0.5 metric=5"
+ ],
+ "connect again": [
+  "WireGuardCloseAdapter",
+  "WireGuardCreateAdapter gatecontrol0 GateControl",
+  "lookup vpn.example.com",
+  "WireGuardSetConfiguration 0a000000000005050505050505050505050505050505050505050505050505050505050505050000000000000000000000000000000000000000000000000000000000000000000001000000000000002f0000000000000005050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505190000000200ca6ccb00710a00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000001700000000000000 264",
+  "WireGuardSetAdapterState 1",
+  "netsh interface ip set address gatecontrol0 static 10.8.0.5 255.255.255.0",
+  "netsh interface ip set dns gatecontrol0 static 10.8.0.1",
+  "netsh interface ip add dns gatecontrol0 10.8.0.2 index=2",
+  "ipconfig /flushdns",
+  "lookup vpn.example.com",
+  "powershell -NoProfile -NonInteractive -Command $env:PSModulePath = \"$PSHOME\\Modules\"; $r = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1; \"$($r.NextHop)|$($r.InterfaceIndex)\"",
+  "netsh interface ip add route 203.0.113.10/32 interface=12 nexthop=192.0.2.1 metric=1",
+  "netsh interface ip add route 0.0.0.0/0 gatecontrol0 10.8.0.5 metric=5"
+ ],
+ "disconnect": [
+  "WireGuardSetAdapterState 0",
+  "WireGuardCloseAdapter",
+  "ipconfig /flushdns",
+  "netsh interface ip delete route 203.0.113.10/32 interface=12",
+  "netsh interface ip delete address gatecontrol0 addr=0.0.0.0 gateway=all"
+ ],
+ "split tunnel": [
+  "WireGuardCreateAdapter gatecontrol0 GateControl",
+  "WireGuardSetConfiguration 0a000000000005050505050505050505050505050505050505050505050505050505050505050000000000000000000000000000000000000000000000000000000000000000000001000000000000002f0000000000000005050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505190000000200ca6ccb00710a00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000200000000000000 240",
+  "WireGuardSetAdapterState 1",
+  "netsh interface ip set address gatecontrol0 static 10.8.0.5 255.255.255.0",
+  "netsh interface ip set dns gatecontrol0 static 10.8.0.1",
+  "ipconfig /flushdns",
+  "netsh interface ip add route 10.20.0.0/16 gatecontrol0 10.8.0.5 metric=5",
+  "netsh interface ip add route 192.0.2.7/32 gatecontrol0 10.8.0.5 metric=5",
+  "resolve4 intranet.example.com",
+  "netsh interface ip add route 198.51.100.1/32 gatecontrol0 10.8.0.5 metric=5",
+  "netsh interface ip add route 198.51.100.2/32 gatecontrol0 10.8.0.5 metric=5",
+  "resolve4 nicht.example.com",
+  "netsh interface ip add route 10.8.0.0/24 gatecontrol0 10.8.0.5 metric=5",
+  "netsh interface ip add route 203.0.113.10/32 gatecontrol0 10.8.0.5 metric=5"
+ ],
+ "disconnect, split tunnel": [
+  "WireGuardSetAdapterState 0",
+  "WireGuardCloseAdapter",
+  "netsh interface ip delete route 10.20.0.0/16 gatecontrol0",
+  "netsh interface ip delete route 192.0.2.7/32 gatecontrol0",
+  "netsh interface ip delete route 198.51.100.1/32 gatecontrol0",
+  "netsh interface ip delete route 198.51.100.2/32 gatecontrol0",
+  "netsh interface ip delete route 10.8.0.0/24 gatecontrol0",
+  "netsh interface ip delete route 203.0.113.10/32 gatecontrol0",
+  "ipconfig /flushdns",
+  "netsh interface ip delete address gatecontrol0 addr=0.0.0.0 gateway=all"
+ ],
+ "only the VPN network": [
+  "WireGuardCreateAdapter gatecontrol0 GateControl",
+  "WireGuardSetConfiguration 0a000000000005050505050505050505050505050505050505050505050505050505050505050000000000000000000000000000000000000000000000000000000000000000000001000000000000002f0000000000000005050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505190000000200ca6ccb00710a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000a0800000000000000000000000000000200180000000000 240",
+  "WireGuardSetAdapterState 1",
+  "netsh interface ip set address gatecontrol0 static 10.8.0.5 255.255.255.0",
+  "netsh interface ip set dns gatecontrol0 static 10.8.0.1",
+  "ipconfig /flushdns"
+ ],
+ "WireGuardCreateAdapter fails": [
+  "WireGuardCreateAdapter gatecontrol0 GateControl",
+  "! WireGuard-Adapter konnte nicht erstellt werden (Admin-Rechte?)"
+ ],
+ "WireGuardSetConfiguration fails": [
+  "WireGuardCreateAdapter gatecontrol0 GateControl",
+  "WireGuardSetConfiguration 0a000000000005050505050505050505050505050505050505050505050505050505050505050000000000000000000000000000000000000000000000000000000000000000000001000000000000002f0000000000000005050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505190000000200ca6ccb00710a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000a0800000000000000000000000000000200180000000000 240",
+  "WireGuardCloseAdapter",
+  "! WireGuard-Konfiguration konnte nicht gesetzt werden"
+ ],
+ "WireGuardSetAdapterState fails": [
+  "WireGuardCreateAdapter gatecontrol0 GateControl",
+  "WireGuardSetConfiguration 0a000000000005050505050505050505050505050505050505050505050505050505050505050000000000000000000000000000000000000000000000000000000000000000000001000000000000002f0000000000000005050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505190000000200ca6ccb00710a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000a0800000000000000000000000000000200180000000000 240",
+  "WireGuardSetAdapterState 1",
+  "WireGuardCloseAdapter",
+  "! WireGuard-Adapter konnte nicht aktiviert werden"
+ ],
+ "no key": [
+  "! PrivateKey fehlt in der Konfiguration"
+ ],
+ "disconnect, nothing there": [
+  "ipconfig /flushdns",
+  "netsh interface ip delete address gatecontrol0 addr=0.0.0.0 gateway=all"
+ ]
+}

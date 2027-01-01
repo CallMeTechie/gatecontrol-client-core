@@ -5,7 +5,7 @@
 // Every message { id, cmd, … } is answered with { id, result } or { id, error }; the messages of the DLL come as { log }.
 
 const koffi = require('koffi');
-const WireGuardNative = require('../../src/services/wireguard-native');
+const WireGuardNative = require('../../src/system/wireguard-native');
 const { waitForHandshake } = require('../../src/utils/tunnel-logic');
 
 const [resourcesPath, tunnelName] = process.argv.slice(2);
