@@ -932,13 +932,18 @@ class DriveService extends EventEmitter {
     });
   }
 
-  /** A new vault key (needsRotation) → { ok, vault, recoveryKey } (recoveryKey only when Drive asked for a new one) */
-  async vaultRotate(vaultId) {
+  /** A new vault key (needsRotation) → { ok, vault, recoveryKey } (drive-vault.js rotate(): 'vault_devices_check' asks first) */
+  async vaultRotate(vaultId, opts = {}) {
     return this._run(async () => {
       await this._feature('vault');
-      return { ok: true, ...(await this.vault.rotate(vaultId)) };
+      return { ok: true, ...(await this.vault.rotate(vaultId, opts)) };
     });
   }
+
+  /** A new key of the vault this PC cannot place → { ok, check: null | 'key', keyVersion, code }; `code` confirms it. */
+  async vaultKeyCheck(vaultId) { return this._run(async () => ({ ok: true, ...this.vault.keyCheck(vaultId) })); }
+
+  async vaultConfirmKey(vaultId, code, opts = {}) { return this._run(async () => ({ ok: true, ...this.vault.confirmKey(vaultId, code, opts) })); }
 
   /**
    * Drive 1.32 ('vaultLocal', „Nur auf diesem Gerät“): "Platzhalter entfernen" of a vault folder whose content lies only

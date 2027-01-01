@@ -293,7 +293,7 @@ describe('VaultService: API keys and later types', () => {
     // a later version's entry, written raw (as that version would)
     const pv = a._vault(personal(a));
     const fid = vc.newId();
-    const blob = vc.encryptItemBytes(a._keysOf(pv).get(pv.keyRev), { vaultId: pv.id, itemId: fid, rev: 1 }, new Uint8Array(Buffer.from(JSON.stringify({ v: 1, type: 'spaceship', title: 'Zukunft', fields: { warp: '9' } }))));
+    const blob = vc.encryptItemBytes(a._keysOf(pv).get(pv.keyRev)[0], { vaultId: pv.id, itemId: fid, rev: 1 }, new Uint8Array(Buffer.from(JSON.stringify({ v: 1, type: 'spaceship', title: 'Zukunft', fields: { warp: '9' } }))));
     a._setState(v.queueSave(a._state, { id: fid, vaultId: pv.id, blob, keyRev: pv.keyRev, baseRev: 0 }));
     await a.sync();
 
