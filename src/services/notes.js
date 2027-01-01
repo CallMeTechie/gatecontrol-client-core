@@ -51,7 +51,8 @@
  *   A calendar that is gone: once more without it; no event possible for good: a task with its day and time. „Mein
  *   Tag“ shows the waiting ones („wartet auf Verbindung“).
  *
- * Events: 'state' (status()), 'changed' ({ what }), 'vault' ({ vault, event }), 'vaultLock' ({ locked, reason }),
+ * Events: 'oldCopies' ({ count, dir }: once, what versions before left and nobody can assign, notes-old-copies.js),
+ * 'state' (status()), 'changed' ({ what }), 'vault' ({ vault, event }), 'vaultLock' ({ locked, reason }),
  * 'import' (the DS Note import: { state, done, total, notes, skipped, protectedSkipped, vault?, code? }).
  */
 
@@ -1332,6 +1333,7 @@ class NotesService extends EventEmitter {
   _clearOldCopies() {
     if (!this.store || this.store.get(OLD_COPIES_KEY) === true) return Promise.resolve();
     this._oldCopies = this._oldCopies || (async () => {
+      const locks = this._vaultLocks;
       const r = await clearOldCopies({
         dir: this.tempDir(),
         attachment: (id) => this.api.attachment(id),
@@ -1340,12 +1342,15 @@ class NotesService extends EventEmitter {
           for (const v of await this.api.vaults()) { await this.vault.tryOpen(v.id); out.push({ id: v.id, keys: this.vault.keysOf(v.id) }); }
           return out;
         },
+        same: () => this._vaultLocks === locks,
         decryptName: (keys, vid, cipher) => NV.decryptName(keys, vid, cipher),
         cipherSize: (size) => NV.cipherSize(size),
         fileName: (name) => safeFileName(name || 'Anhang', 'Anhang'),
       });
       if (r.removed + r.left + r.open > 0) this.log.info(`Notes, opened attachments of versions before: ${r.removed} removed, ${r.left} cannot be assigned, ${r.open} not answered yet`);
-      if (r.open === 0) this.store.set(OLD_COPIES_KEY, true);
+      if (r.open > 0) return;
+      this.store.set(OLD_COPIES_KEY, true);
+      if (r.left > 0) this.emit('oldCopies', { count: r.left, dir: this.tempDir() });
     })().finally(() => { this._oldCopies = null; });
     return this._oldCopies;
   }

@@ -14,6 +14,7 @@ const { removeTree } = require('../utils/remove-tree');
  * @param {string} o.dir - the temp folder of Notizen
  * @param {(id: number) => Promise<object>} o.attachment - as the server has it
  * @param {() => Promise<{ id: string, keys: Map|null }[]>} o.vaults - the Tresore of the person; keys null: locked
+ * @param {() => boolean} o.same - have the Tresore not been locked since this began? Else nothing more is decided
  * @param {(keys: Map, vaultId: string, cipher: string) => string} o.decryptName
  * @param {(size: number) => number} o.cipherSize - what a file of this size takes on the server
  * @param {(name: string|null) => string} o.fileName - the name the copy got
@@ -23,7 +24,7 @@ const { removeTree } = require('../utils/remove-tree');
 const NAME_RE = /^a([1-9]\d{0,14})-[0-9a-f]{8}$/;
 const SLACK_MS = 10 * 1000; // from making the file to its last byte
 
-async function clearOldCopies({ dir, attachment, vaults, decryptName, cipherSize, fileName }) {
+async function clearOldCopies({ dir, attachment, vaults, same, decryptName, cipherSize, fileName }) {
   const out = { removed: 0, left: 0, open: 0 };
   let names = [];
   try { if (fs.lstatSync(dir).isDirectory()) names = fs.readdirSync(dir).filter((n) => NAME_RE.test(n)); } catch { /* there is none */ }
@@ -46,7 +47,7 @@ async function clearOldCopies({ dir, attachment, vaults, decryptName, cipherSize
       if (!v.keys) { locked = true; continue; }
       try { shown = decryptName(v.keys, v.id, a.nameCipher); break; } catch { /* of another one */ }
     }
-    if (shown === undefined) { if (locked) out.open++; else out.left++; continue; }
+    if (shown === undefined) { if (locked || !same()) out.open++; else out.left++; continue; }
     if (fileName(shown) !== file.name) { out.left++; continue; }
     // once more: asking took a while
     const now = onlyFile(path.join(dir, name));

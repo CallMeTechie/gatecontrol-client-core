@@ -628,9 +628,28 @@ describe('NotesService: Tresor notebooks', () => {
     assert.ok([...unclear, ...stays].every((d) => fs.existsSync(d)));
     assert.equal(store.get('notesOldCopiesDone'), false);
 
+    // locked in the middle of it: what fits is not „cannot be assigned“
+    const again = left(secret, 'Beleg.txt', 'GEHEIM');
+    const said = [];
+    svc.on('oldCopies', (e) => said.push(e));
+    const list = svc.api.vaults.bind(svc.api);
     svc.api.attachment = real;
+    let locking = true;
+    const open = svc.vault.tryOpen.bind(svc.vault);
+    svc.vault.tryOpen = async (id) => { const r = await open(id); if (locking) { locking = false; setImmediate(() => svc.vaultLockNow()); } return r; };
+    svc.api.vaults = async () => { const r = await list(); return [...r, ...r]; }; // the lock comes while they are gone through
+    await svc._clearOldCopies();
+    svc.vault.tryOpen = open;
+    svc.api.vaults = list;
+    assert.equal(locking, false);
+    assert.ok(fs.existsSync(again));
+    assert.deepEqual([store.get('notesOldCopiesDone'), said], [false, []]);
+
+    await svc.vaultUnlock(vault.id);
     await svc.check();
     await until(() => store.get('notesOldCopiesDone') === true);
+    assert.equal(fs.existsSync(again), false);
+    assert.deepEqual(said, [{ count: unclear.length, dir: temp }], 'the app hears once how many are left');
     assert.ok([...unclear, ...stays].every((d) => fs.existsSync(d)));
     assert.equal(fs.readFileSync(path.join(outside, 'Beleg.txt'), 'utf8'), 'GEHEIM');
     const asked = srv.state.requests.length;
