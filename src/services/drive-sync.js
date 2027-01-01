@@ -590,14 +590,19 @@ class DriveSync extends EventEmitter {
     return this.status();
   }
 
-  /** The answer to "Viele Dateien gelöscht": 'apply' (delete in Drive too) | 'restore' (bring them back). */
-  confirmDeletes(id, decision) {
+  /**
+   * The answer to "Viele Dateien gelöscht": 'apply' (delete on the other side too) | 'restore' (bring them back).
+   * 'apply' is for what the question named (`confirm.count`, `from`), with `both` also for the other direction (`also`).
+   */
+  confirmDeletes(id, decision, { both = false } = {}) {
     const f = this._folder(id);
     const rt = f && this._rt.get(id);
     if (!f || !rt || !rt.confirm) throw new DriveError('nothing to confirm', { code: 'not_found' });
     if (decision !== 'apply' && decision !== 'restore') throw new DriveError('invalid decision', { code: 'invalid' });
+    const { count, from, also = 0 } = rt.confirm;
+    const named = { pc: 0, drive: 0, [from]: count, [from === 'pc' ? 'drive' : 'pc']: both ? also : 0 };
     rt.confirm = null;
-    rt.allowDeletes = decision === 'apply';
+    rt.allowDeletes = decision === 'apply' ? named : false;
     rt.restore = decision === 'restore';
     this._emit(true);
     this.sync(id, { full: true });
@@ -1272,7 +1277,7 @@ class DriveSync extends EventEmitter {
     rt.skipped = skipped;
     rt.files = files;
     rt.bytes = bytes;
-    return { local: out, unread: { dirs: unreadable, unsure, failed, left, skipped, named } };
+    return { local: out, unread: { dirs: unreadable, unsure, failed, left, skipped, named, here } };
   }
 
   /**
@@ -1411,23 +1416,30 @@ class DriveSync extends EventEmitter {
     for (const [k, q] of Object.entries(st.quarantine || {})) {
       if (unseen(unread, k) || unread.left.has(k)) continue; // here, only not to be looked at now
       const l = local.get(k);
-      if (!l && !st.base[k] && (unread.failed.length || unread.dirs.length)) continue; // it may be one of those that could not be looked at
+      // it may be one of those that could not be looked at, or in a folder that is left out for its name
+      if (!l && !st.base[k] && (unread.failed.length || unread.dirs.length || [...unread.here.values()].some((h) => h.dir))) continue;
       if (!l || l.dir || l.size !== q.size || l.mtime !== q.mtime || st.base[k]) { delete st.quarantine[k]; continue; }
       view.delete(k);
     }
-    ctx.rt.held = Object.keys(st.quarantine || {}).length;
+    ctx.rt.held = Object.keys(st.quarantine).filter((k) => local.has(k) || unseen(unread, k) || unread.left.has(k)).length;
     return { base, local: view, remote, keep, owed: Object.keys(st.owed).filter((k) => !st.owed[k].undo) };
   }
 
   /**
    * What the person gave a name on this PC that does not go to Drive: Drive keeps it under the old one. Noted in the state
    * (`parted`: old key → what it is now; all of them where several look the same, by size and time) when it is found
-   * unchanged, and true as long as one of them is there, also when it is changed then. Only what was not there in the run before (`outside`) can be it: a copy of long ago is not.
+   * unchanged (a folder: see sameFolder), and true as long as one of them is there, also when it is changed
+   * then. Only what was not there in the run before (`outside`) can be it: a copy of long ago is not.
    */
   async _findApart(ctx, local, here, unread) {
     const { st } = ctx;
     const next = {};
     const gone = (k) => !!st.base[k] && !local.has(k);
+    // a folder by what is in it: one file as it was, or half of the names (some may have been changed or deleted since)
+    const sameFolder = (k, mine, inside) => {
+      const pairs = mine.map((x) => [st.base[x], inside.get(x.slice(k.length + 1))]).filter(([, s]) => s);
+      return pairs.some(([b, s]) => b.size > 0 && s.size === b.size && s.mtime === b.mtime) || 2 * pairs.length >= mine.length;
+    };
     const known = new Set(Object.values(st.parted).flat().map((p) => p.key)); // by their names
     const taken = new Set(known);
     for (const [k, list] of Object.entries(st.parted)) {
@@ -1450,13 +1462,13 @@ class DriveSync extends EventEmitter {
       for (const k of missing) {
         if (Object.keys(next).some((x) => S.under(k, x))) continue;
         const b = st.base[k];
-        const mine = b.dir ? missing.filter((x) => x !== k && S.under(x, k) && !st.base[x].dir) : [];
+        const mine = b.dir ? missing.filter((x) => x !== k && S.under(x, k) && !st.base[x].dir && !st.owed[x]) : [];
         if (b.dir && !mine.length) continue;
         for (const [hk, h] of fresh) {
           if (h.dir !== b.dir) continue;
           if (h.dir && !dirs.has(hk)) dirs.set(hk, await filesIn(h.abs));
           const same = h.dir
-            ? mine.every((x) => { const s = dirs.get(hk).get(x.slice(k.length + 1)); return s && s.size === st.base[x].size && s.mtime === st.base[x].mtime; })
+            ? sameFolder(k, mine, dirs.get(hk))
             : h.size === b.size && h.mtime === b.mtime;
           // several that went, or several that came, may look the same: not sure which is which, Drive keeps them all
           if (same) (next[k] = next[k] || []).push({ key: hk, id: h.id, name: h.name });
@@ -1538,17 +1550,24 @@ class DriveSync extends EventEmitter {
     // it is the one of the last run (a state of an older version): asked however few
     const other = deletes > 0 && !!ctx.place && st.place !== ctx.place;
     // asked and not answered yet: still a question when there are fewer now
-    const open = st.asked && (deletes > 0 || driveDeletes > 0);
-    if (!rt.allowDeletes && !rt.restore && (open || massPc || other || (massDrive && !tt))) {
-      actions = actions.filter((a) => !isDelete(a) && a.op !== 'deleteLocal');
+    const open = st.asked;
+    // the answer „Löschen übertragen“ is for what the question named: not for the other direction, nor for more than that
+    const yes = rt.allowDeletes === true ? { pc: Infinity, drive: Infinity } : rt.allowDeletes || { pc: -1, drive: -1 };
+    const ask = !rt.restore && ((deletes > yes.pc && deletes > 0 && (open || massPc || other)) || (driveDeletes > yes.drive && driveDeletes > 0 && (open || (massDrive && !tt))));
+    if (ask) {
+      // what waits for the answer stays as it is on both sides, also the few of the other direction
+      const waits = { pc: deletes > yes.pc ? deletes : 0, drive: driveDeletes > yes.drive ? driveDeletes : 0 };
+      actions = actions.filter((a) => !(deletes > yes.pc && isDelete(a)) && !(driveDeletes > yes.drive && a.op === 'deleteLocal'));
       st.asked = true;
-      rt.confirm = driveDeletes > 0 && !massPc && !other && (massDrive || !deletes) ? { count: driveDeletes, total: p.files, from: 'drive' } : { count: deletes, total: p.files, from: 'pc' };
-      this.log.info(`Drive sync: ${rt.confirm.count} of ${p.files} files deleted ${rt.confirm.from === 'drive' ? 'in Drive' : 'on this PC'} at once — waiting for the person`);
+      const from = waits.drive && (!waits.pc || (massDrive && !massPc && !other)) ? 'drive' : 'pc';
+      const also = waits[from === 'pc' ? 'drive' : 'pc']; // so many in the other direction
+      rt.confirm = { count: waits[from], total: p.files, from, ...(also ? { also } : {}) };
+      this.log.info(`Drive sync: ${deletes} of ${p.files} files deleted on this PC, ${driveDeletes} in Drive — waiting for the person`);
     } else {
       rt.confirm = null;
       st.asked = false;
-      if (ctx.place) st.place = ctx.place;
     }
+    if (ctx.place && (!ask || deletes <= yes.pc)) st.place = ctx.place;
     rt.allowDeletes = false;
     if (rt.restore) {
       rt.restore = false;
@@ -1758,6 +1777,14 @@ class DriveSync extends EventEmitter {
       else if (!r.dir && !st.owed[k]) owe(k, r, l, l.path);
     }
     st.unseen = [...new Set([...st.unseen, ...unread.dirs, ...unread.failed])];
+    // and what lies in a folder that is left out for its name, in case it gets a good one: all but what is as it was
+    for (const [hk, h] of unread.here) {
+      if (!h.dir) continue;
+      const old = Object.keys(st.parted).filter((k) => st.parted[k].some((p) => p.key === hk));
+      for (const [rel, x] of await filesIn(h.abs)) {
+        if (!old.some((k) => { const b = st.base[S.joinRel(k, rel)]; return b && b.size === x.size && b.mtime === x.mtime; })) st.quarantine[S.joinRel(hk, rel)] = x;
+      }
+    }
     st.undo = false;
     try {
       await this._writeState(ctx.f.id);
@@ -1778,7 +1805,9 @@ class DriveSync extends EventEmitter {
   async _fetchUndo(ctx) {
     const { st, rt } = ctx;
     const device = this._cfg.settings.deviceName || S.deviceName(this._host());
-    const list = Object.entries(st.owed).filter(([, o]) => o.undo).sort(([, a], [, b]) => a.size - b.size);
+    // what lies in a folder that has another name here for now waits for it: the folder is not made a second time
+    const away = Object.keys(st.parted).filter((k) => st.base[k] && st.base[k].dir);
+    const list = Object.entries(st.owed).filter(([k, o]) => o.undo && !away.some((d) => S.under(k, d))).sort(([, a], [, b]) => a.size - b.size);
     // the names of the copies, noted before the first one is made
     for (const [, o] of list) {
       for (const p of new Set([o.pc, o.path])) {
