@@ -102,6 +102,7 @@ const { loadUpdatePublicKey, updatePublicKeyPaths } = require('./utils/update-pu
 const { renderTrayIcon, createTrayIcon, formatBytesShort } = require('./utils/tray-icon');
 const { updateMenuItems, mandatoryNotice, updateToast } = require('./utils/update-notice');
 const { createUpdateInstaller, installErrorText } = require('./utils/update-install');
+const afterUpdate = require('./utils/after-update');
 const clientPolicy = require('./utils/client-policy');
 const messengerUtil = require('./utils/messenger');
 const foreignFile = require('./utils/foreign-file');
@@ -265,6 +266,7 @@ module.exports = {
   updateToast,
   createUpdateInstaller,
   installErrorText,
+  afterUpdate,
   clientPolicy,
   messengerUtil,
   schoolUtil,

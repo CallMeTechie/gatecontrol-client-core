@@ -40,12 +40,16 @@ function noopLog() { return { info() {}, warn() {}, error() {}, debug() {} }; }
  * @param {() => Promise<void>} deps.reconnect - tunnel up again (after a failed start)
  * @param {() => Promise<void>} [deps.liftFirewall] - kill switch off for the installer
  * @param {() => void} deps.quit - end the app (the installer is running)
+ * @param {() => boolean} [deps.isBlocking] - does the kill switch block now?
+ * @param {() => boolean} [deps.isOffByPerson] - did the person disconnect (connection-flow offByPerson)?
+ * @param {(was: {connected: boolean, blocking: boolean, offByPerson: boolean}) => void} [deps.onStarted] - the installer runs, the
+ *   app is about to end; what was before the update took the tunnel down (for after-update.js)
  * @param {number} [deps.quitDelayMs=300]
  * @param {(state: 'downloading', info: {version: string|null}) => void} [deps.onStatus]
  *   - visible status while the update is fetched first (toast / window)
  * @returns {() => Promise<object>} installUpdate()
  */
-function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, reconnect, liftFirewall = async () => {}, quit, quitDelayMs = 300, onStatus = null }) {
+function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, reconnect, liftFirewall = async () => {}, isBlocking = () => false, isOffByPerson = () => false, quit, quitDelayMs = 300, onStatus = null, onStarted = null }) {
   const L = log || noopLog();
   let running = null;
 
@@ -98,6 +102,7 @@ function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, recon
     }
 
     const wasConnected = !!isConnected();
+    const wasBlocking = !!isBlocking();
     if (wasConnected) {
       try {
         await disconnect();
@@ -116,7 +121,8 @@ function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, recon
       L.error(`Installer nicht gestartet (${launched.code}): ${launched.message || ''}`);
       if (again(launched)) redownload(updater);
       const result = { ...launched };
-      if (wasConnected) {
+      // it blocked without a connection: connecting turns the block on again
+      if ((wasConnected || wasBlocking) && !isOffByPerson()) {
         try {
           await reconnect();
           result.vpnRestored = true;
@@ -130,6 +136,9 @@ function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, recon
     }
 
     L.info(`Installer gestartet (${launched.via}) – App wird beendet`);
+    if (typeof onStarted === 'function') {
+      try { onStarted({ connected: wasConnected, blocking: wasBlocking, offByPerson: !!isOffByPerson() }); } catch (err) { L.warn(`Zustand vor dem Update nicht gemerkt: ${err && err.message}`); }
+    }
     const tm = setTimeout(() => quit(), quitDelayMs);
     if (tm && typeof tm.unref === 'function') tm.unref();
     return { ok: true, via: launched.via };

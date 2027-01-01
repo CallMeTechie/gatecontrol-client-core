@@ -51,6 +51,21 @@ describe('connection flow', () => {
     assert.deepEqual([s.says, s.flow.busy], [['connected'], false]);
   });
 
+  it('knows that the person disconnected, until the next connect', async () => {
+    const s = setup();
+    await s.connect();
+    await s.disconnect(); // the app itself, e.g. the device was blocked
+    assert.equal(s.flow.offByPerson, false);
+    await s.connect();
+    const off = s.flow.disconnect(s.disconnectSteps, { byPerson: true });
+    assert.equal(s.flow.offByPerson, true); // at once, not only when it is done
+    await off;
+    await s.disconnect(); // an update takes down what is down already
+    assert.equal(s.flow.offByPerson, true);
+    await s.connect();
+    assert.equal(s.flow.offByPerson, false);
+  });
+
   it('a disconnect in the middle of any step: nothing is up, blocks or is said afterwards', async () => {
     for (const step of ['prepare', 'block', 'tunnel', 'verify']) {
       const s = setup({ verify: () => true });

@@ -416,7 +416,7 @@ function registerBaseHandlers(electronIpc, ctx) {
 
   // ── Tunnel ──────────────────────────────────────────────
   handle('tunnel:connect', () => connectTunnel());
-  handle('tunnel:disconnect', () => disconnectTunnel());
+  handle('tunnel:disconnect', () => disconnectTunnel({ byPerson: true }));
   // Re-establish the tunnel (e.g. after a split-tunnel change). Not blocked
   // by an always-on policy: the tunnel comes straight back up.
   handle('tunnel:reconnect', async () => {
