@@ -441,6 +441,43 @@ describe('Updater: starting the installer', () => {
     assert.equal(spawned.length, 0);
   });
 
+  it('somebody has the file open for a moment: tried again; the check comes only once it is held', async () => {
+    const { u } = makeUpdater();
+    await u.check();
+    const steps = [];
+    const verify = u._verifyInstaller.bind(u);
+    u._verifyInstaller = async () => { steps.push('check'); return verify(); };
+    const busy = () => Object.assign(new Error('file is in use'), { code: 'EBUSY' });
+    let n = 0;
+    u._hold = () => { steps.push('hold'); if (++n < 3) throw busy(); return () => steps.push('release'); };
+    assert.equal((await u.launchInstaller()).ok, true);
+    assert.deepEqual(steps, ['hold', 'hold', 'hold', 'check', 'release']);
+    // for good: nothing is checked and nothing started
+    spawned = [];
+    steps.length = 0;
+    u._holdMs = 500;
+    u._hold = () => { steps.push('hold'); throw busy(); };
+    assert.deepEqual(await u.launchInstaller(), { ok: false, code: 'verify_failed', message: 'Installer ist gerade in Benutzung' });
+    assert.ok(steps.length > 1 && steps.every((s) => s === 'hold'), steps.join());
+    // another error does not go away by waiting
+    steps.length = 0;
+    u._hold = () => { steps.push('hold'); throw Object.assign(new Error('error 5'), { code: 'EHOLD' }); };
+    assert.equal((await u.launchInstaller()).code, 'verify_failed');
+    assert.deepEqual([steps, spawned], [['hold'], []]);
+  });
+
+  it('another version is loaded while it waits: the one that is held is not started instead, nor the other', async () => {
+    const { u } = makeUpdater();
+    await u.check();
+    let letGo = 0;
+    u._hold = () => () => { letGo++; };
+    const verify = u._verifyInstaller.bind(u);
+    u._verifyInstaller = async () => { const r = await verify(); u.downloadPath = `${u.downloadPath}.other.exe`; return r; };
+    spawned = [];
+    assert.equal((await u.launchInstaller()).code, 'busy');
+    assert.deepEqual([spawned, letGo], [[], 1]);
+  });
+
   it('it does not start while the file is held: let go and started once more, no lost update', async () => {
     let n = 0;
     const steps = [];

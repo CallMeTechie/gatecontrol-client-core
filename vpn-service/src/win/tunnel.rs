@@ -1,20 +1,25 @@
 //! Der Tunnel unter Windows: wireguard.dll neben der exe; Adressen, Namensserver und Routen über iphlpapi, ohne andere Programme.
 
-use super::{failed, log, wide, Failed};
+use super::{block, failed, log, wide, Failed};
+use crate::block::Block;
 use crate::conf::{self, Conf};
+use crate::dns;
 use crate::route::{self, Ledger, Row, Want};
 use crate::tunnel::Net;
 use crate::wire::{self, Traffic};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::os::windows::ffi::OsStringExt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use windows::core::{s, w, GUID, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
-use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows::Win32::NetworkManagement::Ndis::{IF_OPER_STATUS, NET_LUID_LH};
 use windows::Win32::Networking::WinSock::*;
 use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 const NAME: &str = "gatecontrol0";
 const KIND: &str = "GateControl";
@@ -78,7 +83,7 @@ fn sockaddr(a: IpAddr) -> SOCKADDR_INET {
     SocketAddr::new(a, 0).into()
 }
 
-fn address(a: &SOCKADDR_INET) -> Option<IpAddr> {
+pub fn address(a: &SOCKADDR_INET) -> Option<IpAddr> {
     // SAFETY: Die Familie sagt, welche Form gilt
     unsafe {
         match a.si_family {
@@ -333,10 +338,60 @@ fn flush() {
     }
 }
 
+/// So lange darf die eigene Namensabfrage dauern
+const NAMES: Duration = Duration::from_secs(4);
+
+/// Nach einem Namen fragen, solange die Sperre steht: ohne den Dienst von Windows, aber in derselben Reihenfolge.
+pub fn look_up(name: &str) -> Vec<IpAddr> {
+    let mut dir = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut dir)) } as usize;
+    let file = dir.get(..n).filter(|d| !d.is_empty()).map(|d| std::path::PathBuf::from(std::ffi::OsString::from_wide(d)).join(r"drivers\etc\hosts"));
+    let here = file.and_then(|f| std::fs::read(f).ok()).map(|t| dns::hosts(&String::from_utf8_lossy(&t), name)).unwrap_or_default();
+    if here.is_empty() {
+        dns::lookup(name, &name_servers(), NAMES)
+    } else {
+        here
+    }
+}
+
+/// Die Namensserver aller Adapter, die gerade etwas mit dem Netz zu tun haben, auch der des Tunnels
+fn name_servers() -> Vec<SocketAddr> {
+    let mut b = vec![0u64; 8 * 1024];
+    let mut size = (b.len() * 8) as u32;
+    let first = b.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    if unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC.0), flags, None, Some(first), &mut size) } != 0 {
+        return Vec::new();
+    }
+    let mut all = Vec::new();
+    let mut a: *const IP_ADAPTER_ADDRESSES_LH = first;
+    // SAFETY: Die Listen liegen in `b`, Windows beendet sie mit null
+    while let Some(adapter) = unsafe { a.as_ref() } {
+        a = adapter.Next;
+        if adapter.OperStatus != IF_OPER_STATUS(1) {
+            continue;
+        }
+        let mut s: *const IP_ADAPTER_DNS_SERVER_ADDRESS_XP = adapter.FirstDnsServerAddress;
+        while let Some(server) = unsafe { s.as_ref() } {
+            s = server.Next;
+            let Some(ip) = (unsafe { server.Address.lpSockaddr.cast::<SOCKADDR_INET>().as_ref() }).and_then(address) else { continue };
+            // fec0::/10 trägt Windows selbst ein, wenn es keinen gibt
+            let placeholder = matches!(ip, IpAddr::V6(v) if v.segments()[0] & 0xffc0 == 0xfec0);
+            let at = SocketAddr::new(ip, 53);
+            if !placeholder && !all.contains(&at) {
+                all.push(at);
+            }
+        }
+    }
+    all
+}
+
 #[derive(Default)]
 pub struct Wg {
     dll: Mutex<Option<Dll>>,
     up: Mutex<Option<Up>>,
+    /// Woran die Sperre zuletzt scheiterte
+    block: AtomicU32,
     ledger: Arc<Ledger>,
 }
 
@@ -371,7 +426,10 @@ impl Net for Wg {
     fn begin(&self) {
         forget(&self.ledger);
     }
-    fn resolve(&self, name: &str) -> Vec<IpAddr> {
+    fn resolve(&self, name: &str, shut: bool) -> Vec<IpAddr> {
+        if shut {
+            return look_up(name);
+        }
         (name, 0u16).to_socket_addrs().map(|all| all.map(|a| a.ip()).collect()).unwrap_or_default()
     }
     fn up(&self, c: &Conf, to: SocketAddr) -> Result<(), &'static str> {
@@ -395,5 +453,29 @@ impl Net for Wg {
     }
     fn down(&self) {
         drop(lock(&self.up).take());
+    }
+    fn luid(&self) -> Option<u64> {
+        lock(&self.up).as_ref().map(|u| unsafe { u.luid.Value })
+    }
+    fn own(&self) -> Vec<conf::Net> {
+        block::own_nets(self.luid()).unwrap_or_default()
+    }
+    fn blocked(&self) -> Option<bool> {
+        block::is_on().ok()
+    }
+    fn block(&self, b: Option<&Block>) -> Result<(), &'static str> {
+        let r = match b {
+            Some(b) => block::on(b),
+            None => block::off(),
+        };
+        // einmal je Grund, nicht bei jedem Versuch
+        let code = r.err().map_or(0, |f| f.1.max(1));
+        if let Err(f) = r {
+            if self.block.load(Ordering::SeqCst) != code {
+                log::warn("Die Internetsperre ließ sich nicht ändern", f);
+            }
+        }
+        self.block.store(code, Ordering::SeqCst);
+        r.map_err(|_| "windows")
     }
 }
