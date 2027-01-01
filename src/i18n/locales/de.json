@@ -572,6 +572,9 @@
       "actionRun": "{{name}}: „{{label}}“ ausgelöst",
       "actionRunAs": "{{name}}: „{{label}}“ ausgelöst (freigegeben von {{as}})",
       "actionDenied": "{{name}} hat „{{label}}“ abgelehnt",
+      "grantOff": "„{{label}}“ wurde am Ende des Teilens ausgeschaltet",
+      "grantOffPending": "„{{label}}“ wird am Ende des Teilens ausgeschaltet",
+      "grantOffFailed": "„{{label}}“ konnte am Ende des Teilens nicht ausgeschaltet werden",
       "unknown": "Hinweis",
       "disOnNet": "In {{network}} geändert: Nachrichten verschwinden nach {{time}}",
       "disOffNet": "In {{network}} geändert: Nachrichten verschwinden nicht mehr"

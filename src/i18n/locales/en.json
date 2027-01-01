@@ -572,6 +572,9 @@
       "actionRun": "{{name}}: “{{label}}” triggered",
       "actionRunAs": "{{name}}: “{{label}}” triggered (shared by {{as}})",
       "actionDenied": "{{name}} declined “{{label}}”",
+      "grantOff": "“{{label}}” was switched off at the end of sharing",
+      "grantOffPending": "“{{label}}” is being switched off at the end of sharing",
+      "grantOffFailed": "“{{label}}” could not be switched off at the end of sharing",
       "unknown": "Notice",
       "disOnNet": "Changed in {{network}}: messages disappear after {{time}}",
       "disOffNet": "Changed in {{network}}: messages no longer disappear"
