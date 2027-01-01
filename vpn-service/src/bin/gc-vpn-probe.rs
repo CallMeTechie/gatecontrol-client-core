@@ -78,7 +78,7 @@ mod win {
             code(std::fs::read_dir(dir)),
             code(std::fs::read(format!(r"{dir}\state.json"))),
             code(std::fs::write(format!(r"{dir}\state.json"), "{}")),
-            code(std::fs::write(format!(r"{dir}\state.new"), "{}")),
+            code(std::fs::write(format!(r"{dir}\state.json.new"), "{}")),
             code(std::fs::rename(dir, format!("{dir}.x"))),
             code(std::fs::remove_dir_all(dir)),
         ];

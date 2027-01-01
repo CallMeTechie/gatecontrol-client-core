@@ -1,12 +1,13 @@
 //! Was der Dienst sich merkt: eine Datei in seinem geschützten Ordner (`win/folder.rs`).
 
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "state.json";
-const NEXT: &str = "state.new";
+const MEMORY: &str = "tunnel.json";
 const LARGEST: u64 = 256 * 1024;
 
 /// Ein Zugangsschlüssel, der nie in einer Ausgabe steht
@@ -95,6 +96,18 @@ pub fn any_name() -> String {
     format!("{:016x}", RandomState::new().hash_one(std::process::id()))
 }
 
+/// Was der Tunnel sich merkt. Eine eigene Datei: Ein Abruf, der noch läuft, hält weder Verbinden noch Trennen auf.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Memory {
+    /// Jemand hat verbunden und seitdem nicht getrennt. Das Ende der App, ein Neustart oder ein Update zählen nicht als Trennen.
+    pub on: bool,
+    /// Unter dieser Adresse hat der Server zuletzt geantwortet
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered: Option<(String, IpAddr)>,
+}
+
+#[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
 }
@@ -106,9 +119,22 @@ impl Store {
 
     /// Keine Datei heißt: noch nichts eingerichtet. Eine beschädigte ist etwas anderes.
     pub fn load(&self) -> Result<Kept, Broken> {
-        let f = match std::fs::File::open(self.dir.join(FILE)) {
+        self.read(FILE)
+    }
+
+    /// Nicht zu lesen heißt: nichts gemerkt
+    pub fn memory(&self) -> Memory {
+        self.read(MEMORY).unwrap_or_default()
+    }
+
+    pub fn remember(&self, m: &Memory) -> std::io::Result<()> {
+        self.write(MEMORY, m)
+    }
+
+    fn read<T: Default + DeserializeOwned>(&self, name: &str) -> Result<T, Broken> {
+        let f = match std::fs::File::open(self.dir.join(name)) {
             Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Kept::default()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(T::default()),
             Err(_) => return Err(Broken::Unreadable),
         };
         let mut b = Vec::new();
@@ -124,18 +150,22 @@ impl Store {
         std::fs::rename(self.dir.join(FILE), self.dir.join(format!("state.broken-{}", any_name())))
     }
 
-    /// Erst vollständig daneben, dann an die Stelle der alten: Zu jeder Zeit ist eine ganze Datei da.
     pub fn save(&self, k: &Kept) -> std::io::Result<()> {
+        self.write(FILE, k)
+    }
+
+    /// Erst vollständig daneben, dann an die Stelle der alten: Zu jeder Zeit ist eine ganze Datei da.
+    fn write(&self, name: &str, k: &impl Serialize) -> std::io::Result<()> {
         let all = serde_json::to_vec(k)?;
         if all.len() as u64 > LARGEST {
             return Err(ErrorKind::InvalidData.into()); // `load` nähme es nicht mehr
         }
-        let next = self.dir.join(NEXT);
+        let next = self.dir.join(format!("{name}.new"));
         let mut f = std::fs::File::create(&next)?;
         f.write_all(&all)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(next, self.dir.join(FILE))
+        std::fs::rename(next, self.dir.join(name))
     }
 }
 
@@ -168,12 +198,12 @@ mod tests {
         assert_eq!(s.load(), Ok(Kept::default()));
         s.save(&kept()).unwrap();
         // ein Rest von einem Abbruch beim Schreiben stört nicht, und er zählt nie
-        std::fs::write(d.0.join(NEXT), b"{\"server\":\"htt").unwrap();
+        std::fs::write(d.0.join("state.json.new"), b"{\"server\":\"htt").unwrap();
         assert_eq!(s.load(), Ok(kept()));
         let other = Kept { config: Some(Secret("[Interface]".into())), ..kept() };
         s.save(&other).unwrap();
         assert_eq!(s.load(), Ok(other));
-        assert!(!d.0.join(NEXT).exists());
+        assert!(!d.0.join("state.json.new").exists());
     }
 
     #[test]
@@ -219,7 +249,7 @@ mod tests {
         s.save(&kept()).unwrap();
         let large = Kept { config: Some(Secret("x".repeat(LARGEST as usize))), ..kept() };
         assert!(s.save(&large).is_err());
-        assert_eq!((s.load(), d.0.join(NEXT).exists()), (Ok(kept()), false));
+        assert_eq!((s.load(), d.0.join("state.json.new").exists()), (Ok(kept()), false));
     }
 
     #[test]
