@@ -141,6 +141,38 @@ describe('"Wiederherstellen" that ends halfway', () => {
     }
   });
 
+  it('renamed in Drive meanwhile to what does not come here: off the list, and never deleted there', async () => {
+    const env = await setup();
+    await askedAfterDeleting(env);
+    const mend = env.breakAfter(0, { code: 'network' });
+    env.sync.confirmDeletes(env.id, 'restore');
+    await env.sync.idle();
+    const { id } = env.node('g1.txt');
+    env.srv.mutate.place(id, { name: 'Was?.txt' });
+    mend();
+    await env.run({});
+    assert.deepEqual([env.owed(), env.here()], [[], 11]);
+    env.srv.mutate.place(id, { name: 'g1.txt' });
+    assert.deepEqual(await env.run({}), ['idle', null]);
+    assert.deepEqual([env.here(), env.inDrive()], [12, 12]);
+  });
+
+  it('not answered yet: asked also when there are fewer meanwhile, and after a restart', async () => {
+    const env = await setup();
+    await askedAfterDeleting(env);
+    for (const n of NAMES.slice(0, 6)) env.srv.mutate.remove(env.node(n).id);
+    assert.deepEqual(await env.run({}), ['confirm', 'mass_delete']);
+    await env.again();
+    assert.deepEqual(await env.run({}), ['confirm', 'mass_delete']);
+    assert.deepEqual([env.inDrive(), env.sync.status().folders[0].confirm], [6, { count: 6, total: env.sync.status().folders[0].confirm.total, from: 'pc' }]);
+    // all there again: no question
+    for (const n of NAMES.slice(6)) write(env.root, n, 'wieder da');
+    assert.deepEqual(await env.run({}), ['idle', null]);
+    fs.rmSync(path.join(env.root, 'g7.txt'));
+    assert.deepEqual(await env.run({}), ['idle', null]);
+    assert.equal(env.inDrive(), 5);
+  });
+
   it('a delete Drive waits for is called off', async () => {
     const env = await setup({ mode: 'backup', features: ['deleteAfter'] });
     fs.rmSync(path.join(env.root, 'g0.txt'));
@@ -263,6 +295,69 @@ describe('held back after "Rückgängig machen"', () => {
     await env.again();
     await env.run({});
     assert.deepEqual([env.sync.status().folders[0].held, bad(env)], [1, 0]);
+  });
+
+  it('the folder above is renamed or moved: held back there, also when it cannot be read at first', async () => {
+    for (const to of ['Neu', 'Andere/Ordner']) for (const blind of [false, true]) {
+      const env = await setup({ dir: 'Ordner/' });
+      write(env.root, 'Ordner/g1.txt', 'schlecht');
+      write(env.root, 'Ordner/neu.txt', 'schlecht neu');
+      env.sync._onGuard({ locked: false, decided: 'undo' });
+      await env.sync.idle();
+      assert.equal(env.sync.status().folders[0].held, 2);
+      fs.mkdirSync(path.dirname(path.join(env.root, to)), { recursive: true });
+      fs.renameSync(path.join(env.root, 'Ordner'), path.join(env.root, to));
+      if (blind) await unreadable(/Konflikt|^neu|^g2/, () => env.run({}));
+      for (let i = 0; i < 2; i++) await env.run({});
+      assert.deepEqual([env.sync.status().folders[0].held, bad(env), env.node('neu.txt'), env.inDrive()], [2, 0, null, 12], `${to} ${blind}`);
+    }
+  });
+
+  it('the folder above is renamed before the files are back: what is to be replaced does not go up', async () => {
+    const env = await setup({ dir: 'Ordner/' });
+    for (const n of NAMES.slice(0, 3)) write(env.root, `Ordner/${n}`, `schlecht ${n}`);
+    const mend = env.breakAfter(0, { code: 'network' });
+    env.sync._onGuard({ locked: false, decided: 'undo' });
+    await env.sync.idle();
+    fs.renameSync(path.join(env.root, 'Ordner'), path.join(env.root, 'Neu'));
+    mend();
+    for (let i = 0; i < 3; i++) await env.run({});
+    assert.deepEqual([bad(env), env.inDrive()], [0, 12]);
+  });
+
+  it('the app ended before it noted that a folder was renamed: Drive has the good ones under the new name', async () => {
+    for (const mode of ['sync', 'backup']) {
+      const env = await setup({ mode, dir: 'Ordner/' });
+      fs.renameSync(path.join(env.root, 'Ordner'), path.join(env.root, 'Neu'));
+      const save = DriveSync.prototype._writeState;
+      env.sync._writeState = async () => {};
+      await env.run({});
+      assert.ok(env.node('Neu'));
+      await env.again();
+      assert.equal(env.sync._writeState, save);
+      write(env.root, 'Neu/g1.txt', 'schlecht');
+      env.sync._onGuard({ locked: false, decided: 'undo' });
+      await env.sync.idle();
+      await env.run({});
+      assert.deepEqual([bad(env), read(env.root, 'Neu/g1.txt'), env.inDrive(), env.sync.status().folders[0].held], [0, 'gut x', 12, 1]);
+    }
+  });
+
+  it('a state that cannot be written, and then the app ends: it is done all the same', async () => {
+    const env = await setup();
+    write(env.root, 'g1.txt', 'schlecht');
+    env.sync._writeState = async () => { throw Object.assign(new Error('full'), { code: 'ENOSPC' }); };
+    env.sync._onGuard({ locked: false, decided: 'undo' });
+    await env.sync.idle();
+    assert.deepEqual(env.view(), ['waiting', 'disk_full']);
+    await env.again();
+    assert.deepEqual(await env.run({}), ['idle', null]);
+    assert.deepEqual([read(env.root, 'g1.txt'), bad(env)], ['gut x', 0]);
+    // once: what is changed afterwards goes up
+    write(env.root, 'g1.txt', 'spaeter geaendert');
+    await env.again();
+    await env.run({});
+    assert.equal(String(env.srv.state.media.get(env.node('g1.txt').mediaId).data), 'spaeter geaendert');
   });
 
   it('a file that could not be read when it was noted is held back later', async () => {
