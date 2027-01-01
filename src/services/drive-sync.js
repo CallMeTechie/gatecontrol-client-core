@@ -119,7 +119,7 @@ const { guessMime } = require('../utils/gatedrop');
 const { openFolder } = require('../utils/foreign-file');
 const SC = require('../utils/scan');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
-const { accountJob, serverKey, ownerOf, whose } = require('../utils/account-job');
+const { accountJob, serverKey, ownerOf, whose, whyUnsure } = require('../utils/account-job');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -292,7 +292,7 @@ class DriveSync extends EventEmitter {
    */
   _belongs(f) {
     const scope = this._scopeKey();
-    if (!f.scope || f.scope === scope) return { ok: true };
+    if (!f.scope || f.scope === scope) return f.moved ? { reason: 'moved_area' } : { ok: true };
     const server = this._serverKey();
     if (!server) return { ask: true };
     if (f.owner && f.owner.server !== server) return { reason: 'other_server' };
@@ -313,16 +313,61 @@ class DriveSync extends EventEmitter {
     return this.api.isPlace(nodeId, { name, areaId, area: f.target.area || names[0] });
   }
 
-  /** Renamed in Drive: what its folder and its area are called now, to find it again with another access (_targetStands). */
-  _noteTarget(f, n, areas) {
+  /**
+   * Its folder in Drive as it is now. Renamed or moved in its area: what it is called and where it lies is noted, to show it
+   * and to find it again with another access (_targetStands). In another area others may see it: it stands still and asks.
+   */
+  async _noteTarget(f, { node: n, above }, areas) {
     const t = f.target;
+    const other = t.areaId ? n.areaId !== t.areaId : !(await this._areaFits(f, n.areaId));
+    if (other) {
+      const a = (await this.api.areas()).areas.find((x) => x.id === n.areaId);
+      f.moved = { areaId: n.areaId, area: a ? a.label : n.areaId };
+      this._save();
+      this._tellStopped(f, 'moved_area');
+      throw new SyncStop('moved_area');
+    }
     const a = (areas || []).find((x) => x.id === n.areaId);
-    const next = { name: n.parentId === null ? '' : n.name, area: a ? a.label : t.area, areaId: n.areaId };
-    if (next.name === t.name && next.area === t.area && next.areaId === t.areaId) return;
-    let label = String(t.label || '');
-    const was = t.name !== null ? t.name : label.split(' › ').pop();
-    if (next.name && was && label.endsWith(` › ${was}`)) label = `${label.slice(0, -was.length)}${next.name}`.slice(0, 600);
-    f.target = { ...t, ...next, label };
+    const next = { ...t, name: n.parentId === null ? '' : n.name, area: a ? a.label : t.area, areaId: n.areaId };
+    if (above && (n.parentId === null ? next.area : n.name)) next.label = [next.area || String(t.label || '').split(' › ')[0], ...above, ...(next.name ? [next.name] : [])].join(' › ').slice(0, 600);
+    if (JSON.stringify(next) === JSON.stringify(t)) return;
+    f.target = next;
+    this._save();
+  }
+
+  /** Its area was never noted: does what is known of its place fit this one? */
+  async _areaFits(f, areaId) {
+    const a = (await this.api.areas()).areas.find((x) => x.id === areaId);
+    return !!a && (f.mode === 'backup' ? a.kind === 'mine' : a.label === String(f.target.label || '').split(' › ')[0]);
+  }
+
+  /**
+   * A new access of the same person, and only the area of its folder in Drive is another one: it is theirs from now on, and
+   * stands still with the question about the area. → was it so?
+   */
+  async _askMoved(f) {
+    const t = f.target;
+    if (!t.nodeId || !t.areaId || !this._person || this._person.scope !== this._scopeKey()) return false;
+    let n;
+    try { n = await this.api.node(t.nodeId); } catch (err) { if (err && (err.status === 404 || err.status === 403)) return false; throw err; }
+    const a = (await this.api.areas()).areas.find((x) => x.id === n.areaId);
+    // the own files of another number are another person's
+    if (a && a.kind === 'mine') return false;
+    const name = t.name !== null ? t.name : f.mode === 'backup' ? f.remoteName : String(t.label || '').split(' › ').slice(1).pop();
+    if (!a || a.id === t.areaId || !n.isDir || n.deleted || n.encrypted || n.parentId === null || !name || S.keyOf(n.name) !== S.keyOf(name)) return false;
+    await this._beginAnew(f, { ...this._person, doubt: null });
+    f.moved = { areaId: a.id, area: a.label };
+    this._save();
+    return true;
+  }
+
+  /** It stood still because of another area: is that still so? Back in its own, or gone: the run decides as ever. */
+  async _lookMoved(f) {
+    let n = null;
+    try { n = await this.api.node(f.target.nodeId); } catch (err) { if (!err || err.status !== 404) throw err; }
+    if (n && n.areaId === f.moved.areaId) return;
+    f.moved = null;
+    f.told = null;
     this._save();
   }
 
@@ -333,37 +378,68 @@ class DriveSync extends EventEmitter {
    */
   async _adopt(f) {
     const { scope, owner } = this._person;
+    await this._beginAnew(f, { scope, owner, doubt: null });
+    this.log.info('Drive sync: a folder goes on with the new access of its person');
+  }
+
+  async _beginAnew(f, more) {
     await this._state(f).catch(() => null);
-    this._states.set(f.id, freshState(scope));
+    this._states.set(f.id, freshState(more.scope || f.scope));
     await this._writeState(f.id);
-    Object.assign(f, { scope, owner, doubt: null, told: null, adopted: true });
+    Object.assign(f, { ...more, moved: null, told: null, adopted: true });
     Object.assign(this._runtime(f.id), { confirm: null, suspect: null, allowDeletes: false, allowSuspect: false, dirty: true });
     this._save();
-    this.log.info('Drive sync: a folder goes on with the new access of its person');
   }
 
   /** It stands still: said once for this access ('stopped' { reason, name, person }). */
   _tellStopped(f, reason) {
-    const scope = this._scopeKey();
+    const scope = reason === 'moved_area' ? hash16(`${this._scopeKey()} ${f.moved.areaId}`) : this._scopeKey();
     if (f.told === scope || f.paused || this._cfg.settings.paused) return;
     f.told = scope;
     this._save();
-    this.emit('stopped', { id: f.id, reason, name: path.win32.basename(f.path) || f.path, person: reason === 'other_person' && this._person ? this._person.owner.name : null });
+    this.emit('stopped', { id: f.id, reason, name: path.win32.basename(f.path) || f.path, person: reason === 'other_person' && this._person ? this._person.owner.name : null, area: reason === 'moved_area' ? f.moved.area : null });
+  }
+
+  /** "Weiter sichern" into the area its folder lies in now. `area`: the one the question named; another one or none → { ok: false, code: 'changed' }. */
+  _continueMoved(f, area) {
+    return accountJob(this.api, async () => {
+      const { node, above } = await this.api.nodeAbove(f.target.nodeId);
+      const a = (await this.api.areas()).areas.find((x) => x.id === node.areaId);
+      if (!a || !node.isDir || node.deleted || node.encrypted) return { ok: false, code: 'target_other', error: 'its folder in Drive cannot be used' };
+      if (node.areaId !== f.moved.areaId || area !== node.areaId) {
+        f.moved = node.areaId === f.target.areaId ? null : { areaId: node.areaId, area: a.label };
+        this._save();
+        this._emit(true);
+        return { ok: false, code: 'changed', error: 'it lies in another area again' };
+      }
+      // the same files are there: both sides are compared afresh, nothing is deleted
+      f.target = { ...f.target, areaId: a.id, area: null };
+      await this._noteTarget(f, { node, above }, [a]);
+      await this._beginAnew(f, {});
+      this._emit(true);
+      this.sync(f.id, { full: true });
+      return { ok: true };
+    }, { anew: true });
   }
 
   /**
    * "Weiter sichern" for a folder nobody knows the person of ('unsure') → { ok } | { ok: false, code: 'target_other' }: its
    * folder in Drive must be there for the access of now, under its name.
    */
-  async continueFolder(id) {
+  async continueFolder(id, { area = null } = {}) {
     const f = this._folder(id);
     if (!f) throw new DriveError('no such folder', { code: 'not_found' });
+    if (this._belongs(f).reason === 'moved_area') return this._continueMoved(f, area);
     if (this._belongs(f).reason !== 'unsure') throw new DriveError('nothing to confirm', { code: 'invalid' });
     return accountJob(this.api, async () => {
       const { owner } = await this._who();
       // asked before it was known who is there now
       if (f.owner && !['same', 'unsure'].includes(whose(f.owner, owner))) { this._emit(true); throw new DriveError('of somebody else', { code: 'invalid' }); }
-      if (!(await this._targetStands(f))) return { ok: false, code: 'target_other', error: 'its folder in Drive is another one' };
+      if (!(await this._targetStands(f))) {
+        if (!(await this._askMoved(f))) return { ok: false, code: 'target_other', error: 'its folder in Drive is another one' };
+        this._emit(true);
+        return { ok: false, code: 'changed', error: 'its folder lies in another area' };
+      }
       await this._adopt(f);
       this._emit(true);
       this.sync(f.id, { full: true });
@@ -526,7 +602,11 @@ class DriveSync extends EventEmitter {
       lastSyncAt: f.lastSyncAt,
       // 'other_person': who is signed in now (from the server); 'unsure': continueFolder() is offered
       person: reason === 'other_person' && this._person ? this._person.owner.name : null,
-      canContinue: reason === 'unsure',
+      // 'moved_area': the area its Drive folder lies in now → continueFolder(id, { area: areaId })
+      // why 'unsure': whyUnsure, 'target': its Drive folder was not found again
+      why: reason !== 'unsure' ? null : f.doubt === this._scopeKey() ? 'target' : whyUnsure(f.owner, this._person && this._person.scope === this._scopeKey() ? this._person.owner : null),
+      moved: reason === 'moved_area' ? { ...f.moved } : null,
+      canContinue: reason === 'unsure' || reason === 'moved_area',
     };
   }
 
@@ -1040,10 +1120,11 @@ class DriveSync extends EventEmitter {
     const rt = this._runtime(f.id);
     if (!this._belongs(f).ok) {
       try {
+        if (f.moved && this._belongs(f).reason === 'moved_area') await this._lookMoved(f);
         if (this._belongs(f).ask) await this._who();
         if (this._belongs(f).adopt) {
           if (await this._targetStands(f)) await this._adopt(f);
-          else { f.doubt = this._scopeKey(); this._save(); }
+          else if (!(await this._askMoved(f))) { f.doubt = this._scopeKey(); this._save(); }
         }
       } catch (err) {
         this.log.info(`Drive sync: whose folder it is could not be asked (${codeOf(err)})`);
@@ -1061,7 +1142,7 @@ class DriveSync extends EventEmitter {
       return;
     }
     const st = await this._state(f);
-    const ctx = { f, st, rt, root: f.path, actions: 0, me: null, deferred: 0, uploaded: new Set(), entropy: new Map(), started: this.now() };
+    const ctx = { f, st, rt, root: f.path, into: new Map(), actions: 0, me: null, deferred: 0, uploaded: new Set(), entropy: new Map(), started: this.now() };
     rt.state = 'syncing';
     rt.reason = 'checking';
     rt.total = 0;
@@ -1107,7 +1188,13 @@ class DriveSync extends EventEmitter {
       rt.state = ctx.noRoom ? 'waiting' : rt.failed ? 'error' : ctx.deferred ? 'syncing' : 'idle';
       rt.reason = ctx.noRoom ? 'disk_full' : rt.failed ? 'some_failed' : ctx.deferred ? 'settling' : null;
     } catch (err) {
-      if (err instanceof SyncStop || (err && err.code === 'server_changed')) {
+      // moved to another area while this ran: the folder asks; only one below it: both sides are looked at again
+      if (ctx.movedAway) { rt.dirty = true; await this.api.nodeAbove(f.target.nodeId).then((at) => this._noteTarget(f, at)).catch(() => {}); }
+      if (ctx.movedAway && !f.moved) {
+        rt.state = 'syncing';
+        rt.reason = 'settling';
+        this._retryLater();
+      } else if (err instanceof SyncStop || (err && err.code === 'server_changed')) {
         const b = this._blocked(f) || { state: 'waiting', reason: err.message };
         rt.state = b.state;
         rt.reason = b.reason;
@@ -1249,7 +1336,7 @@ class DriveSync extends EventEmitter {
     if (f.mode === 'sync') {
       if (st.rootId !== f.target.nodeId) Object.assign(st, freshState(st.scope), { rootId: f.target.nodeId });
       try {
-        this._noteTarget(f, await this.api.node(f.target.nodeId), ctx.me && ctx.me.areas);
+        await this._noteTarget(f, await this.api.nodeAbove(f.target.nodeId), ctx.me && ctx.me.areas);
       } catch (err) {
         if (err && err.status === 404) throw new DriveError('Drive folder gone', { code: 'target_gone' });
         throw err;
@@ -1258,10 +1345,11 @@ class DriveSync extends EventEmitter {
     }
     if (f.target.nodeId) {
       try {
-        const n = await this.api.node(f.target.nodeId);
+        const at = await this.api.nodeAbove(f.target.nodeId);
+        const n = at.node;
         if (n.isDir && !n.deleted) {
           if (st.rootId !== n.id) Object.assign(st, freshState(st.scope), { rootId: n.id });
-          this._noteTarget(f, n, ctx.me && ctx.me.areas);
+          await this._noteTarget(f, at, ctx.me && ctx.me.areas);
           return;
         }
       } catch (err) {
@@ -2082,7 +2170,27 @@ class DriveSync extends EventEmitter {
     for (const k of Object.keys(ctx.st.pending)) if (S.under(k, key)) delete ctx.st.pending[k];
   }
 
+  /**
+   * A commit, only while the folder it goes to lies in the area it was: others may see it in another one. Looked at again at
+   * most every 3 seconds for each folder, so many small files cost hardly more requests.
+   */
+  async _commit(ctx, body) {
+    const seen = ctx.into.get(body.parentId);
+    if (!seen || this.now() - seen > 3000) {
+      this._sameArea(ctx, await this.api.node(body.parentId).catch((err) => { if (err && err.status === 404) return null; throw err; }));
+      ctx.into.set(body.parentId, this.now());
+    }
+    return this.api.commit(body);
+  }
+
+  _sameArea(ctx, node) {
+    if (!node || !node.areaId || !ctx.f.target.areaId || node.areaId === ctx.f.target.areaId) return;
+    ctx.movedAway = true;
+    throw new SyncStop('moved_area');
+  }
+
   _tree(ctx, node) {
+    this._sameArea(ctx, node);
     if (!ctx.st.tree || !node || node.encrypted) return;
     ctx.st.tree[node.id] = S.slimNode(node);
   }
@@ -2251,7 +2359,7 @@ class DriveSync extends EventEmitter {
       : { onConflict: null, baseRev: a.nodeId ? a.baseRev : null };
     let res;
     try {
-      res = await this.api.commit({ mediaId: up.mediaId, empty: !!up.empty, parentId, name, mtime, ...opts, ...extra.send });
+      res = await this._commit(ctx, { mediaId: up.mediaId, empty: !!up.empty, parentId, name, mtime, ...opts, ...extra.send });
     } catch (err) {
       if (err && err.status === 409 && err.code === 'conflict') {
         const cur = drive.normalizeNode(err.body && err.body.current);
@@ -2309,7 +2417,7 @@ class DriveSync extends EventEmitter {
     await fs.promises.rename(from, to);
     let res;
     try {
-      res = await this.api.commit({ mediaId, empty, parentId, name: cname, mtime, onConflict: 'rename', ...(extra ? extra.send : {}) });
+      res = await this._commit(ctx, { mediaId, empty, parentId, name: cname, mtime, onConflict: 'rename', ...(extra ? extra.send : {}) });
     } catch (err) {
       await fs.promises.rename(to, from).catch(() => {});
       throw err;
@@ -2352,7 +2460,7 @@ class DriveSync extends EventEmitter {
       // After a new access, and newer in Drive than here: that one stays, this PC's goes beside it under a name of its own
       // (as a conflict of "Abgleichen"). Nothing moves on this PC, its next change is backed up into the file as ever.
       const copy = S.conflictName(name, this._cfg.settings.deviceName || S.deviceName(this._host()), this.now());
-      const res = await this.api.commit({ mediaId: up.mediaId, empty: !!up.empty, parentId, name: copy, mtime, onConflict: 'rename', ...extra.send });
+      const res = await this._commit(ctx, { mediaId: up.mediaId, empty: !!up.empty, parentId, name: copy, mtime, onConflict: 'rename', ...extra.send });
       this._tree(ctx, res.node);
       this._record(ctx, a.key, { path: a.path, dir: false, size: s.size, mtime, sha256: sha, nodeId: a.nodeId, rev: a.rev, ent: extra.ent });
       ctx.rt.conflicts++;
@@ -2361,7 +2469,7 @@ class DriveSync extends EventEmitter {
     }
     if (f.mode === 'backup') {
       // "Nur sichern": the PC's file is the new version (Drive keeps the old one as a version)
-      const res = await this.api.commit({ mediaId: up.mediaId, empty: !!up.empty, parentId, name, mtime, onConflict: 'version', ...extra.send });
+      const res = await this._commit(ctx, { mediaId: up.mediaId, empty: !!up.empty, parentId, name, mtime, onConflict: 'version', ...extra.send });
       this._tree(ctx, res.node);
       this._record(ctx, a.key, { path: a.path, dir: false, size: s.size, mtime, sha256: sha || res.node.sha256, nodeId: res.node.id, rev: res.node.rev, ent: extra.ent });
       if (ctx.uploaded) ctx.uploaded.add(a.key);

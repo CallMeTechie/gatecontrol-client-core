@@ -76,7 +76,7 @@ const { OpenedCopies, vaultPlace, tempDirs } = require('../utils/opened-copies')
 const { clearOldCopies } = require('./notes-old-copies');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
-const { accountJob, accountChanged, sharedCheck, ownerOf, storedOwner, whose } = require('../utils/account-job');
+const { accountJob, accountChanged, sharedCheck, ownerOf, storedOwner, whose, whyUnsure } = require('../utils/account-job');
 
 const { MessengerError: NotesError } = MessengerApi;
 const NV = NotesVault.crypto;
@@ -649,7 +649,7 @@ class NotesService extends EventEmitter {
 
   /**
    * The person is known: what waited goes on when it is theirs, and is told as not sent ('dropped') when it is somebody
-   * else's. When that is not certain it waits for an answer: 'ask' ({ count, was, now }: the names) → answerLeft(). `answer`:
+   * else's. When that is not certain it waits for an answer: 'ask' ({ count, was, now, why }: the names, whyUnsure) → answerLeft(). `answer`:
    * theirs (true) or not (false).
    */
   _takeQueues(answer = null) {
@@ -680,7 +680,7 @@ class NotesService extends EventEmitter {
     const scope = this._scopeNow();
     if (stay.length && this._askedFor !== scope) {
       this._askedFor = scope;
-      this.emit('ask', { count: stay.reduce((n, g) => n + g.shop.length + g.events.length, 0), was: (stay.find((g) => g.owner) || { owner: { name: '' } }).owner.name, now: now ? now.name : '' });
+      this.emit('ask', { count: stay.reduce((n, g) => n + g.shop.length + g.events.length, 0), was: (stay.find((g) => g.owner) || { owner: { name: '' } }).owner.name, now: now ? now.name : '', why: whyUnsure((stay.find((g) => g.owner) || {}).owner, now) });
     }
   }
 

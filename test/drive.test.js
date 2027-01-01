@@ -442,7 +442,10 @@ describe('DriveService', () => {
   for (const [who, change, goes, answer] of [
     ['the same person with a new access', () => {}, true],
     ['another person', (srv) => { srv.state.meId = 3; }, false],
-    ['another installation, the same number and name', (srv, api) => { api.installation = 'd'.repeat(32); }, false],
+    ['another installation, the same number and name, and it is them', (srv, api) => { api.installation = 'd'.repeat(32); }, true, true],
+    ['another installation, the same number, another name', (srv, api) => { srv.state.meName = 'Anna'; api.installation = 'd'.repeat(32); }, false, false],
+    ['the same installation and name, another number, and it is them', (srv, api) => { srv.state.meId = 3; api.installation = 'c'.repeat(32); }, true, true],
+    ['another installation, number and name', (srv, api) => { srv.state.meId = 3; srv.state.meName = 'Anna'; api.installation = 'd'.repeat(32); }, false],
     ['the same number with another name, and it is them', (srv) => { srv.state.meName = 'Anna'; }, true, true],
     ['the same number with another name, and it is not', (srv) => { srv.state.meName = 'Anna'; }, false, false],
     ['the same person, the number is another folder now', (srv) => { srv.state.nodes.get(10).name = 'Gemeinsame Fotos'; }, false],
@@ -474,7 +477,7 @@ describe('DriveService', () => {
       await reset;
       if (answer !== undefined) {
         await until(() => asks.length);
-        assert.deepEqual([asks, svc.unsent(), dropped, ups], [[{ count: 2, was: 'Marc', now: 'Anna' }], 2, [], 1]);
+        assert.deepEqual([asks, svc.unsent(), dropped, ups], [[{ count: 2, was: 'Marc', now: srv.state.meName || 'Marc', why: srv.state.meName ? 'name' : 'installation' }], 2, [], 1]);
         await svc.answerHeld(answer);
       }
       const states = () => q.queued.map((id) => svc.transfers().find((t) => t.id === id).state);

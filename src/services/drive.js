@@ -181,7 +181,7 @@ const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 const { buildSearchablePdf, pagesText } = require('../utils/searchable-pdf');
-const { accountJob, sharedCheck, serverKey, ownerOf, whose } = require('../utils/account-job');
+const { accountJob, sharedCheck, serverKey, ownerOf, whose, whyUnsure } = require('../utils/account-job');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -270,6 +270,7 @@ class DriveService extends EventEmitter {
     this.readPdfText = typeof readPdfText === 'function' ? readPdfText : (file, o) => pdfText(file, { ...o, log: this.log });
     this._person = null;           // whose Drive it is (account-job.js ownerOf), from the last GET me
     this._places = new Map();      // folder → its place (DriveApi.placeOf), of files on their way
+    this._placing = new Map();
     this._held = null;             // { jobs, asked }: files that waited when another server or token was set up
     this._meCache = null;          // { links, guard, incidents, features, at } of the last GET me
     this._guardKey = '';
@@ -2590,11 +2591,14 @@ class DriveService extends EventEmitter {
 
   /** Where files on their way go, to find it again should another access be set up meanwhile. */
   _notePlace(folderId) {
-    if (this._places.has(folderId) || typeof this.api.placeOf !== 'function') return null;
+    if (typeof this.api.placeOf !== 'function') return null;
+    if (this._places.has(folderId)) return this._placing.get(folderId); // also one that is being asked for
     if (this._places.size > 20000) this._places.clear();
     this._places.set(folderId, null);
     const places = this._places;
-    return accountJob(this.api, () => this.api.placeOf(folderId), { anew: true }).then((p) => { if (places.has(folderId)) places.set(folderId, p); }, () => { places.delete(folderId); });
+    const asked = accountJob(this.api, () => this.api.placeOf(folderId), { anew: true }).then((p) => { if (places.has(folderId)) places.set(folderId, p); }, () => { places.delete(folderId); }).finally(() => { if (this._placing.get(folderId) === asked) this._placing.delete(folderId); });
+    this._placing.set(folderId, asked);
+    return asked;
   }
 
   /** … of a folder just made in `parentId`, known without asking. */
@@ -2605,7 +2609,7 @@ class DriveService extends EventEmitter {
 
   /**
    * The files that waited at a change go on for the same person, into the same folder; those of somebody else are told as not
-   * sent ('dropped'). When it is not certain that it is the same person, they wait for an answer: 'ask' ({ count, was, now }:
+   * sent ('dropped'). When it is not certain that it is the same person, they wait for an answer: 'ask' ({ count, was, now, why }:
    * the names) → answerHeld(). `sure`: they said so.
    */
   async _settleHeld({ sure = false } = {}) {
@@ -2631,7 +2635,7 @@ class DriveService extends EventEmitter {
     if (!held.jobs.length) this._held = null;
     else if (!held.asked) {
       held.asked = true;
-      this.emit('ask', { count: held.jobs.length, was: held.jobs[0].owner ? held.jobs[0].owner.name : '', now: this._person ? this._person.name : '' });
+      this.emit('ask', { count: held.jobs.length, was: held.jobs[0].owner ? held.jobs[0].owner.name : '', now: this._person ? this._person.name : '', why: whyUnsure(held.jobs[0].owner, this._person) });
     }
     this._pump();
   }
