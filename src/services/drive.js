@@ -844,13 +844,17 @@ class DriveService extends EventEmitter {
     for (const t of this._vaultOpened.values()) clearTimeout(t);
     this._vaultOpened.clear();
     this._vaultOpenedIn.clear();
+    // at once, not beside it: the app may be ending, the PC going to sleep
     const dir = path.join(this.tempDir(), 'vault');
-    fs.promises.readdir(dir).then((names) => {
-      for (const n of names) {
-        const d = path.join(dir, n);
-        fs.promises.rm(d, { recursive: true, force: true }).catch(() => this._forgetOpened(d, VAULT_OPEN_RETRY_MS));
-      }
-    }).catch(() => {});
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch { /* none was opened yet */ }
+    for (const n of names) {
+      const d = path.join(dir, n);
+      try {
+        for (const f of fs.readdirSync(d)) fs.unlinkSync(path.join(d, f));
+        fs.rmdirSync(d);
+      } catch { this._forgetOpened(d, VAULT_OPEN_RETRY_MS); }
+    }
     this.emit('vaultLock', { locked: true, reason });
   }
 
@@ -2831,6 +2835,7 @@ class DriveService extends EventEmitter {
         const row = this._downloadRow(name, node.size);
         try {
           await this._vaultFetchTo(node, null, file, row);
+          this.vault.keys(node.vaultId); // locked meanwhile: no copy
           this._set(row.id, { state: 'done', sent: row.total });
         } catch (err) {
           this._set(row.id, { state: 'failed', code: drive.errorCode(err) });
@@ -2888,6 +2893,7 @@ class DriveService extends EventEmitter {
     const row = this._downloadRow(name, node.size);
     try {
       await this._vaultFetchTo(node, versionId, file, row);
+      this.vault.keys(node.vaultId); // locked meanwhile: no copy
       this._set(row.id, { state: 'done', sent: row.total });
     } catch (err) {
       this._set(row.id, { state: 'failed', code: drive.errorCode(err) });

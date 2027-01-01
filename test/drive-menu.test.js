@@ -247,8 +247,59 @@ describe('Drive 1.11: the vault lock (Windows Hello)', () => {
     svc.vaultLockNow();
     assert.throws(() => svc.vault.encryptName(vid, 'x', cur), (e) => e.code === 'vault_locked');
     assert.ok(cur.tk.every((b) => b === 0), 'the key bytes are wiped');
-    await until(() => !fs.existsSync(o.path));
-    assert.deepEqual(fs.readdirSync(path.join(tmp, 'vault')), []);
+    assert.deepEqual(fs.readdirSync(path.join(tmp, 'vault')), [], 'the copy is gone at once');
+  });
+
+  it('locked, asleep or stopped while a file is being opened or open: it is not opened, no copy stays', async () => {
+    const consent = fakeConsent();
+    const pm = new EventEmitter();
+    const { svc, tmp, opened } = await setup(APART, { consent, powerMonitor: pm });
+    const made = await svc.vaultCreate(null, 'Steuer', { areaId: 'mine:2' });
+    const src = tmpDir('dm-src-');
+    fs.writeFileSync(path.join(src, 'Beleg.txt'), 'GEHEIM');
+    await svc.upload(made.node.id, [path.join(src, 'Beleg.txt')]);
+    await until(() => svc.transfers().some((t) => t.state === 'done'));
+    const file = (await svc.folder(made.node.id)).items[0];
+    const copies = () => fs.readdirSync(path.join(tmp, 'vault'));
+    const fetch = svc._vaultFetch.bind(svc);
+    svc._vaultFetch = async (...args) => {
+      const r = await fetch(...args); // decrypted, not opened yet
+      assert.equal(copies().length, 1);
+      svc.vaultLockNow();
+      assert.deepEqual(copies(), []);
+      return r;
+    };
+    await assert.rejects(svc.open(file.id), (e) => e.code === 'vault_locked');
+    await svc.vaultUnlock();
+    await assert.rejects(svc.fileCopy(file.id), (e) => e.code === 'vault_locked');
+    assert.deepEqual([opened.length, copies()], [0, []]);
+
+    svc._vaultFetch = fetch;
+    for (const end of [() => pm.emit('suspend'), () => svc.stop()]) {
+      await svc.vaultUnlock();
+      const o = await svc.open(file.id);
+      assert.ok(fs.existsSync(o.path));
+      end();
+      assert.equal(fs.existsSync(o.path), false, 'gone before anything else happens');
+    }
+  });
+
+  it('a program holds the copy: locking and stopping do not wait for it', async (t) => {
+    const consent = fakeConsent();
+    const { svc, tmp } = await setup(APART, { consent });
+    const made = await svc.vaultCreate(null, 'Steuer', { areaId: 'mine:2' });
+    const src = tmpDir('dm-src-');
+    fs.writeFileSync(path.join(src, 'Beleg.txt'), 'GEHEIM');
+    await svc.upload(made.node.id, [path.join(src, 'Beleg.txt')]);
+    await until(() => svc.transfers().some((x) => x.state === 'done'));
+    const o = await svc.open((await svc.folder(made.node.id)).items[0].id);
+    const held = t.mock.method(fs, 'unlinkSync', () => { throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); });
+    svc.vaultLockNow();
+    assert.ok(fs.existsSync(o.path));
+    assert.equal(svc._vaultOpened.size, 1, 'tried again later');
+    svc.stop();
+    held.mock.restore();
+    await until(() => !fs.existsSync(path.join(tmp, 'vault')));
   });
 
   it('refused, not set up, policy: the reason, no keys; remote / no provider: unavailable', async () => {
