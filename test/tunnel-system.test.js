@@ -17,7 +17,7 @@ const TunnelControl = require('../src/services/tunnel-control');
 const { waitForHandshake } = require('../src/utils/tunnel-logic');
 
 const CONFIG = fake.config('203.0.113.10:51820', '10.8.0.0/24');
-const make = (source) => createSystem({ resourcesPath: '/x/resources', source }).tunnel;
+const make = (source) => createSystem({ edition: 'pro', resourcesPath: '/x/resources', source }).tunnel;
 
 describe('tunnel through src/system', () => {
   beforeEach(() => { fake.log.length = 0; });
@@ -44,6 +44,11 @@ describe('tunnel through src/system', () => {
       assert.deepEqual([a.ok, a.code, typeof a.detail], [false, code, 'string'], String(bad));
     }
     assert.equal((await make({}).connect()).code, 'off');
+    for (const source of [{ config: () => { throw new Error('C:\\Users\\a'); } }, { config: () => CONFIG, split: () => { throw new Error('C:\\Users\\a'); } }]) {
+      const a = await make(source).connect();
+      assert.equal(a.code, 'source');
+      assert.doesNotMatch(JSON.stringify(a), /Users/);
+    }
     assert.deepEqual(await t.connect({ config: CONFIG }), { ok: false, code: 'invalid' });
     fake.fails.add('load');
     assert.equal((await make({ config: () => CONFIG }).connect()).code, 'dll');

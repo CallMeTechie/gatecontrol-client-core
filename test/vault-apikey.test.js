@@ -22,7 +22,7 @@ Module._resolveFilename = function (request, ...rest) {
 const v = require('../src/utils/vault');
 const vc = require('../src/utils/vault-crypto');
 const VaultService = require('../src/services/vault');
-const { registerBaseHandlers } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers } = require('./fixtures/ipc');
 const { vaultServer } = require('./fixtures/vault-server');
 
 // ── dummies, made at run time ──

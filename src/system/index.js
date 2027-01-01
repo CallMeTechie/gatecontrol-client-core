@@ -22,7 +22,7 @@
  *   system.names      the names inside the VPN through its own name server (NRPT); dns-policy.js
  *     update({ force })             → { ok, zones: ['.zone'] }   the rules become what source.names() says; zones: with a rule now
  *     clear()                       → { ok }
- *     codes: off (the source has nothing) · failed
+ *     codes: off (the source has nothing) · source · failed
  *
  *   system.killSwitch   nothing but the tunnel and the home network gets out; killswitch.js
  *     enable()                      → { ok, enabled }
@@ -30,7 +30,8 @@
  *     recover({ keep })             → { ok, enabled, result: 'none' | 'kept' | 'cleaned' }   what an earlier run left behind;
  *                                     keep: take it over instead (the setting is on and the tunnel is up)
  *     state()                       → { ok, enabled, active }   active: also left from an earlier run
- *     codes: off (no configuration) · bad_config · endpoint (its name cannot be resolved) · firewall; with `detail`, a text
+ *     codes: off (no configuration) · source · bad_config · endpoint (its name cannot be resolved) · firewall; with `detail`, a text
+ *     enabled: the firewall blocks because of it, also after an order that failed.
  *     The app uses it through services/killswitch-control.js.
  *
  *   system.tunnel       the WireGuard tunnel: adapter, address, DNS, routes; wireguard-native.js
@@ -39,20 +40,36 @@
  *     state()                       → { ok, up }
  *     stats()                       → { ok, stats: { connected, endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } | null }
  *                                     no keys
- *     codes: off (no configuration) · bad_config · dll (not there) · adapter; with `detail`, a text
+ *     codes: off (no configuration) · source · bad_config · dll (not there) · adapter; with `detail`, a text
  *     The app uses it through services/tunnel-control.js.
  *
- * `source` is where an area gets what an order must not carry (addresses, names, configurations):
+ * `source` is where an area gets what an order must not carry (addresses, names, configurations). One that throws: code
+ * 'source', its own text stays out.
  *   names() → { internalDns, wgConfig } | null   (as utils/dns-rules.js rulesFor takes it; null: not connected)
  *   config() → the text of the WireGuard configuration | null
  *   split()  → networks and names for the tunnel, one in each line | null (what the configuration says)
  */
 
 const { rulesFor } = require('../utils/dns-rules');
+const editions = require('../services/editions');
 const { area } = require('./area');
 const DnsPolicy = require('./dns-policy');
 const GateDropFirewall = require('./gatedrop-firewall');
 const LanRoute = require('./lan-route');
+
+/**
+ * What the source says; null when it has nothing. An error of it gets a code of its own; its text (it may name a path) goes
+ * neither into the answer nor into the log.
+ */
+async function ask(source, what, log) {
+  if (!source[what]) return null;
+  try {
+    return await source[what]();
+  } catch (err) {
+    log?.warn(`source.${what} failed (${(err && err.code) || (err && err.name) || 'error'})`);
+    throw Object.assign(new Error('Die Angaben der App konnten nicht gelesen werden'), { reason: 'source' });
+  }
+}
 
 function lanRoute(log, parts) {
   const route = new LanRoute({ log, ...parts });
@@ -89,9 +106,10 @@ function names(log, source, parts) {
     orders: {
       update: {
         takes: { force: 'flag' },
-        codes: ['off'],
+        codes: ['off', 'source'],
         async run({ force }) {
-          const now = source.names ? await source.names() : null;
+          let now;
+          try { now = await ask(source, 'names', log); } catch (err) { return { ok: false, code: err.reason, detail: err.message }; }
           return now ? { ok: true, zones: await policy.sync(rulesFor(now), { force }) } : { ok: false, code: 'off' };
         },
       },
@@ -110,11 +128,11 @@ function later(make) {
 
 function killSwitch(log, edition, source, parts) {
   const service = later(() => new (require('./killswitch'))(log || quiet, { edition, ...parts }));
-  const codes = ['off', 'bad_config', 'endpoint', 'firewall'];
-  const answer = (run) => async (ask) => {
+  const codes = ['off', 'source', 'bad_config', 'endpoint', 'firewall'];
+  const answer = (run) => async (order) => {
     const ks = service();
     try {
-      const more = await run(ks, ask);
+      const more = await run(ks, order);
       return { ok: true, enabled: ks.enabled, ...more };
     } catch (err) {
       return { ok: false, code: err.reason || 'firewall', detail: err.message, enabled: ks.enabled };
@@ -124,7 +142,7 @@ function killSwitch(log, edition, source, parts) {
     log,
     name: 'killSwitch',
     orders: {
-      enable: { codes, run: answer((ks) => ks.enable(async () => (source.config ? source.config() : null))) },
+      enable: { codes, run: answer((ks) => ks.enable(() => ask(source, 'config', log))) },
       disable: { codes, run: answer((ks) => ks.disable()) },
       recover: { takes: { keep: 'flag' }, codes, run: answer(async (ks, { keep }) => ({ result: await ks.recoverStaleState({ keepActive: keep }) })) },
       state: { codes, run: answer(async (ks) => ({ active: await ks.isActive() })) },
@@ -134,7 +152,7 @@ function killSwitch(log, edition, source, parts) {
 
 function tunnel(log, resourcesPath, source) {
   const service = later(() => new (require('./wireguard-native'))(log || quiet, { resourcesPath }));
-  const codes = ['off', 'bad_config', 'dll', 'adapter'];
+  const codes = ['off', 'source', 'bad_config', 'dll', 'adapter'];
   const answer = (run) => async () => {
     try {
       return { ok: true, ...(await run(service())) };
@@ -142,13 +160,11 @@ function tunnel(log, resourcesPath, source) {
       return { ok: false, code: err.reason || 'adapter', detail: err.message };
     }
   };
-  const config = async () => (source.config ? source.config() : null);
-  const split = async () => (source.split ? source.split() : null);
   return area({
     log,
     name: 'tunnel',
     orders: {
-      connect: { codes, run: answer(async (wg) => { await wg.connect(config, await split()); }) },
+      connect: { codes, run: answer(async (wg) => { await wg.connect(() => ask(source, 'config', log), await ask(source, 'split', log)); }) },
       disconnect: { codes, run: answer(async (wg) => { await wg.disconnect(); }) },
       state: { codes, run: answer(async (wg) => ({ up: await wg.isConnected() })) },
       stats: {
@@ -165,15 +181,16 @@ function tunnel(log, resourcesPath, source) {
 }
 
 /**
- * @param {object} [o]
+ * @param {object} o
  * @param {object} [o.log]
- * @param {'pro'|'community'} [o.edition] - whose rules (services/editions.js)
+ * @param {'pro'|'community'} o.edition - whose rules (services/editions.js); without it this throws
  * @param {string} [o.exePath] - the exe the rules are for (the app's own)
  * @param {string} [o.resourcesPath] - the folder with bin/wireguard.dll
  * @param {object} [o.source] - see above
  * @param {object} [o.parts] - tests: what an area gets instead of Windows, e.g. { lanRoute: { api, run } }
  */
-function createSystem({ log = null, edition = 'pro', exePath = process.execPath, resourcesPath, source = {}, parts = {} } = {}) {
+function createSystem({ log = null, edition, exePath = process.execPath, resourcesPath, source = {}, parts = {} } = {}) {
+  editions.getEdition(edition);
   return Object.freeze({
     lanRoute: lanRoute(log, parts.lanRoute),
     gatedrop: gatedrop(log, edition, exePath, parts.gatedrop),
@@ -183,4 +200,7 @@ function createSystem({ log = null, edition = 'pro', exePath = process.execPath,
   });
 }
 
-module.exports = { createSystem };
+/** The area lanRoute alone: it has nothing of an edition (Medien without createSystem). */
+const createLanRoute = ({ log = null, parts } = {}) => lanRoute(log, parts);
+
+module.exports = { createSystem, createLanRoute };

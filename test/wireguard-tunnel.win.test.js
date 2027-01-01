@@ -163,7 +163,7 @@ describe('wireguard.dll on Windows: a tunnel, and the driver after an update', {
   it('through src/system, as the apps do it: connects, carries data, says nothing of the keys, disconnects', async () => {
     const p = await peer(2);
     const config = fs.readFileSync(p.configPath, 'utf8');
-    const wg = new TunnelControl(createSystem({ resourcesPath: NEW, source: { config: () => config } }).tunnel);
+    const wg = new TunnelControl(createSystem({ edition: 'pro', resourcesPath: NEW, source: { config: () => config } }).tunnel);
     try {
       assert.equal(await wg.isConnected(), false);
       await wg.connect();

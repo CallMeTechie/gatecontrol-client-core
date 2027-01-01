@@ -355,7 +355,6 @@ impl Files {
         Err("local_denied")
     }
 
-    /// Abgebrochen: nichts bleibt.
     /// Der Stand der eben fertigen Datei. Erst nach dem Schließen steht ihre Zeit fest; gemerkt wird nur die, die es wirklich ist.
     fn stamp(path: &Path, own: (FileId, u64)) -> Option<Chosen> {
         let f = sys::open(path, true).ok()?;
@@ -395,6 +394,7 @@ impl Files {
         self.saved.get(&n).map(|s| sys::show(&s.path)).ok_or("invalid")
     }
 
+    /// Der Client ist weg: nichts Angefangenes bleibt.
     pub fn end(&mut self) {
         for n in self.outs.keys().copied().collect::<Vec<_>>() {
             self.drop_out(n);

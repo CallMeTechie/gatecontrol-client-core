@@ -24,7 +24,7 @@ Module._resolveFilename = function (request, ...rest) {
 const VaultService = require('../src/services/vault');
 const vc = require('../src/utils/vault-crypto');
 const vh = require('../src/utils/vault-hello');
-const { registerBaseHandlers } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers } = require('./fixtures/ipc');
 const { vaultServer } = require('./fixtures/vault-server');
 
 const log = { info() {}, warn() {}, debug() {}, error() {} };
@@ -119,6 +119,15 @@ async function setUp(s, password = PW) {
   await s.confirmSetup();
   await s.sync();
   return recoveryKey;
+}
+
+/** Waits for what runs beside the call, as long as it takes (at most 10 s). */
+async function until(done, what) {
+  const end = Date.now() + 10000;
+  while (!done()) {
+    assert.ok(Date.now() < end, what);
+    await new Promise((r) => setTimeout(r, 5));
+  }
 }
 
 const helloFile = (dir) => fs.readdirSync(dir).find((f) => f.startsWith('hello-'));
@@ -391,9 +400,12 @@ describe('VaultService: Windows Hello', () => {
     await setUp(b.s);
     await b.s.setHello({ on: true, password: PW });
     srv.accounts.delete(3);
+    // Windows takes its time to remove the key: refreshAccount() does not wait for it, hello is true until it is done
+    const remove = b.hello.remove;
+    b.hello.remove = async (...args) => { await new Promise((r) => setTimeout(r, 60)); return remove(...args); };
     await b.s.refreshAccount();
-    await new Promise((r) => setTimeout(r, 20));
     assert.equal(b.s.status().account, 'none');
+    await until(() => !b.s.status().hello, 'Windows Hello is off');
     assert.equal(b.s.status().hello, false);
     assert.equal(helloFile(b.dir), undefined);
     assert.equal(b.hello.keys.size, 0);

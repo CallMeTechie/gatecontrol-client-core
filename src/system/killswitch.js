@@ -58,6 +58,8 @@ const POLICY_RE = /\b(BlockInboundAlways|BlockInbound|AllowInbound|NotConfigured
 const STATE_FILE_NAME = 'killswitch-state.json';
 const STATE_VERSION = 1;
 const NETSH_MAX_BUFFER = 64 * 1024 * 1024;
+// Ein hängender Aufruf darf die Aufträge danach nicht aufhalten. Alle Regeln aufzulisten dauert auf langsamen PCs Sekunden.
+const NETSH_TIMEOUT_MS = 60000;
 
 /** Fehler mit fester Kennung für die Schnittstelle (index.js): off, bad_config, endpoint; ohne sie: firewall. */
 const fail = (reason, message) => Object.assign(new Error(message), { reason });
@@ -69,15 +71,16 @@ const fail = (reason, message) => Object.assign(new Error(message), { reason });
  */
 async function runNetsh(args) {
   try {
-    return await execFileAsync(systemExe('netsh'), args, { windowsHide: true, maxBuffer: NETSH_MAX_BUFFER });
+    return await execFileAsync(systemExe('netsh'), args, { windowsHide: true, maxBuffer: NETSH_MAX_BUFFER, timeout: NETSH_TIMEOUT_MS });
   } catch (err) {
     const output = `${err.stdout || ''} ${err.stderr || ''}`.replace(/\s+/g, ' ').trim();
     const wrapped = new Error(
       `netsh ${args.slice(0, 4).join(' ')} fehlgeschlagen: ` +
-      (output ? output.slice(0, 500) : err.message)
+      (err.killed ? 'keine Antwort (Zeitlimit)' : output ? output.slice(0, 500) : err.message)
     );
     wrapped.cause = err;
     wrapped.code = err.code;
+    wrapped.killed = err.killed === true; // vielleicht hat es trotzdem gewirkt
     throw wrapped;
   }
 }
@@ -110,6 +113,32 @@ function validatePortStrict(val) {
   const n = Number(s);
   if (n < 1 || n > 65535) throw new Error(`Port außerhalb des Bereichs: ${val}`);
   return String(n);
+}
+
+const blocksOut = (value) => value.endsWith(',blockoutbound');
+
+/** Woran eine Regel wiedererkannt wird, die wir gesetzt haben: alles, was netsh von ihr bekommen hat. */
+const specOf = (rule) => JSON.stringify(rule);
+
+// „Nein“ in der Ausgabe von netsh: Die Beschriftungen und Ja/Nein sind übersetzt.
+const NO_RE = /^(?:no|nein|non|nee|nej|nei|ei|não|nie|ne|nem|nu|hayır|нет|ні|όχι|否|いいえ|아니요)\.?$/iu;
+
+/**
+ * Ausgabe von "show rule name=all" → Map Name → eingeschaltet? für die Regeln, auf die `nameRe` passt. Der erste Wert nach der
+ * Trennlinie ist "Enabled". Nicht erkannt: gilt als eingeschaltet.
+ */
+function parseRules(stdout, nameRe) {
+  const out = new Map();
+  const parts = String(stdout || '').split(/\r?\n-{5,}\r?\n/);
+  for (let i = 1; i < parts.length; i++) {
+    const head = parts[i - 1].slice(parts[i - 1].lastIndexOf('\n') + 1);
+    const name = (head.match(ANY_KS_RULE_SCAN_RE) || [])[0];
+    if (!name || !nameRe.test(name)) continue;
+    const first = parts[i].split(/\r?\n/, 1)[0];
+    const on = !NO_RE.test(first.slice(first.indexOf(':') + 1).trim());
+    out.set(name, on && out.get(name) !== false);
+  }
+  return out;
 }
 
 /** Regex für genau die Regelnamen "<prefix>_<Name>" */
@@ -152,10 +181,9 @@ class KillSwitch {
     this._legacyRuleNameRe = ruleNameRe(LEGACY_RULE_PREFIX);
     this._otherEditionPresent = options.otherEditionPresent ||
       (() => editions.isOtherEditionPresent(this.edition));
-    this.enabled = false;
-    this._savedPolicy = null;
-    this._localSubnetRuleNames = [];
-    this._createdRules = [];
+    this._savedPolicy = null;      // die Grundeinstellung der Person, solange unsere Sperre gilt
+    this._blocked = new Set();     // die Profile, die jetzt wegen uns sperren
+    this._applied = new Map();     // Regelname → specOf(), was wir gesetzt haben
     this._netsh = options.netsh || runNetsh;
     this._dnsLookup = options.dnsLookup || ((host, opts) => dns.lookup(host, opts));
     this._networkInterfaces = options.networkInterfaces || (() => os.networkInterfaces());
@@ -164,6 +192,9 @@ class KillSwitch {
   }
 
   // ── Öffentliche API ─────────────────────────────────────────
+
+  /** Sperrt die Firewall jetzt wegen uns? Nach einem gescheiterten Auftrag auch, wenn es nur noch ein Profil ist. */
+  get enabled() { return this._blocked.size > 0; }
 
   /**
    * Kill-Switch aktivieren
@@ -190,12 +221,15 @@ class KillSwitch {
    * @param {object} [opts]
    * @param {boolean} [opts.keepActive=false] - true nur wenn die Einstellung
    *   an ist UND der Tunnel tatsächlich läuft; dann wird der Zustand
-   *   übernommen statt aufgeräumt.
+   *   übernommen statt aufgeräumt — wenn noch alles gilt, was er sagt.
    * @returns {Promise<'none'|'kept'|'cleaned'>}
    */
   recoverStaleState({ keepActive = false } = {}) {
     return this._serialize(async () => {
-      if (this.enabled) return 'kept';
+      if (this.enabled) {
+        try { await this._look(); } catch { /* im Zweifel gilt es noch */ }
+        if (this._blocked.size === PROFILES.length) return 'kept';
+      }
 
       const state = await this._loadState();
       let leftovers = [];
@@ -207,10 +241,10 @@ class KillSwitch {
 
       if (!state && leftovers.length === 0) return 'none';
 
-      if (keepActive && state && state.savedPolicy) {
+      if (keepActive && state && await this._stillStands(state)) {
         this._savedPolicy = state.savedPolicy;
-        this._createdRules = state.rules || [];
-        this.enabled = true;
+        this._applied = new Map(state.rules.map(n => [n, state.specs[n] || '']));
+        this._blocked = new Set(PROFILES);
         this.log.info('Kill-switch state from previous session adopted (tunnel is up)');
         return 'kept';
       }
@@ -246,11 +280,40 @@ class KillSwitch {
   }
 
   async _enable(from) {
-    if (this.enabled) {
-      this.log.debug('Kill-switch already active');
-      return;
+    // Erst nachsehen, was noch gilt: Auch andere können die Firewall ändern.
+    let current = null;
+    const state = await this._loadState();
+    if (this._blocked.size > 0) {
+      try { current = await this._look(); } catch (err) {
+        this.log.warn('Kill-switch: firewall policy could not be read:', err.message);
+      }
+    } else if (state && state.blocking !== false) {
+      current = await this._look(state);
     }
 
+    const wanted = await this._plan(from);
+    if (this._blocked.size > 0) await this._complete(wanted, current);
+    else await this._engage(wanted, current, state);
+  }
+
+  /**
+   * Grundeinstellung lesen und `_blocked` danach richten. Mit `state` (Zustand eines früheren Laufs) zählt ein gesperrtes
+   * Profil als unseres, wenn es vorher nicht gesperrt war.
+   */
+  async _look(state = null) {
+    const current = await this._getCurrentPolicy();
+    if (state) {
+      if (state.savedPolicy) this._savedPolicy = state.savedPolicy;
+      for (const p of PROFILES) if (blocksOut(current[p]) && !(state.savedPolicy && blocksOut(state.savedPolicy[p]))) this._blocked.add(p);
+      if (this._blocked.size > 0) this._applied = new Map(state.rules.map(n => [n, state.specs[n] || '']));
+    } else {
+      for (const p of PROFILES) if (!blocksOut(current[p])) this._blocked.delete(p);
+    }
+    return current;
+  }
+
+  /** Aus der Konfiguration: alle Regeln, die gelten sollen, in der Reihenfolge, in der sie angelegt werden. */
+  async _plan(from) {
     this.log.info('Enabling kill-switch...');
 
     const config = typeof from === 'function' ? await from() : await fs.readFile(from, 'utf-8');
@@ -284,150 +347,86 @@ class KillSwitch {
       throw fail('bad_config', 'Kill-Switch: WireGuard-Endpoint nicht gefunden');
     }
 
-    let endpointPort;
-    let endpointIps;
+    let port;
+    let server;
     try {
-      endpointPort = validatePortStrict(endpoint.port);
-      endpointIps = await this._resolveEndpoint(endpoint);
+      port = validatePortStrict(endpoint.port);
+      server = (await this._resolveEndpoint(endpoint)).join(',');
     } catch (err) {
       if (!err.reason) err.reason = 'bad_config';
       throw err;
     }
-    const endpointRemote = endpointIps.join(',');
 
-    // Gesicherte Policy bestimmen. Liegt noch ein Zustand aus einer
-    // abgestürzten Sitzung vor, ist die aktuelle Policy bereits
-    // "blockoutbound" — dann gilt die damals gesicherte Policy.
-    const staleState = await this._loadState();
-    let savedPolicy = staleState && staleState.savedPolicy;
-    if (!savedPolicy) {
-      savedPolicy = await this._getCurrentPolicy();
-      savedPolicy = await this._repairPolicyIfLeftover(savedPolicy);
+    const rules = [];
+    const allow = (name, dir, more) => rules.push({ name: `${this.rulePrefix}_Allow_${name}`, dir, action: 'allow', ...more });
+    const suffix = (subnet) => subnet.replace(/[./]/g, '_');
+
+    // 1. WireGuard Endpoint (UDP zum VPN-Server, Antworten zurück) — ZUERST!
+    allow('WG_Endpoint', 'out', { protocol: 'udp', remoteip: server, remoteport: port });
+    allow('WG_Endpoint_In', 'in', { protocol: 'udp', remoteip: server, remoteport: port });
+    // 2. GateControl API (TCP/HTTPS zum Server)
+    allow('API', 'out', { protocol: 'tcp', remoteip: server, remoteport: '443' });
+    // 3. Aller ausgehende Traffic von der lokalen VPN-IP (Internet durch den Tunnel)
+    if (vpnLocalIp) allow('VPN_Out', 'out', { localip: vpnLocalIp });
+    if (vpnSubnet) {
+      // 4.–6. VPN-Subnetz, DNS über VPN, eingehend vom VPN-Subnetz
+      allow('VPN_Subnet', 'out', { remoteip: vpnSubnet });
+      allow('VPN_DNS', 'out', { protocol: 'udp', remoteip: vpnSubnet, remoteport: '53' });
+      allow('VPN_DNS_TCP', 'out', { protocol: 'tcp', remoteip: vpnSubnet, remoteport: '53' });
+      allow('VPN_In', 'in', { remoteip: vpnSubnet });
     }
-    this._savedPolicy = savedPolicy;
+    // 7. Loopback
+    allow('Loopback', 'out', { remoteip: '127.0.0.0/8' });
+    allow('Loopback_In', 'in', { remoteip: '127.0.0.0/8' });
+    // 8. Lokales Netzwerk (private Subnetze)
+    for (const subnet of ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']) {
+      allow(`LAN_${suffix(subnet)}`, 'out', { remoteip: subnet });
+      allow(`LAN_In_${suffix(subnet)}`, 'in', { remoteip: subnet });
+    }
+    // 9. Physisches Netzwerk-Subnetz (z.B. andere VMs auf OVH)
+    for (const subnet of this._getLocalSubnets(vpnLocalIp)) {
+      allow(`PhysNet_${suffix(subnet)}`, 'out', { remoteip: subnet });
+      allow(`PhysNet_In_${suffix(subnet)}`, 'in', { remoteip: subnet });
+      this.log.info(`Physical subnet allowed: ${subnet}`);
+    }
+    // 10. DHCP (Anfrage raus, Antwort rein)
+    allow('DHCP', 'out', { protocol: 'udp', localport: '68', remoteport: '67' });
+    allow('DHCP_In', 'in', { protocol: 'udp', localport: '68', remoteport: '67' });
+    return rules;
+  }
+
+  /** Von „offen“ nach „gesperrt“. Scheitert ein Schritt, wird alles zurückgenommen. */
+  async _engage(wanted, current, state) {
+    let policy = current || await this._getCurrentPolicy();
+    // Ohne Zustand eines früheren Laufs oder mit einem, der nicht gesperrt hat: Eine Sperre ist die der Person oder der
+    // anderen Edition.
+    if (!state || state.blocking === false) policy = await this._repairPolicyIfLeftover(policy, { own: !state });
+    else policy = this._userPolicy(policy, state.savedPolicy);
+    this._savedPolicy = policy;
 
     try {
-      await this._removeAllRules(staleState);
-
-      this._createdRules = [];
+      await this._removeAllRules(state);
+      this._applied.clear();
       // Zustand VOR jeder Firewall-Änderung persistieren
-      await this._writeState({ savedPolicy, rules: [] });
+      await this._writeState({ blocking: false });
 
       // WICHTIG: Alle Allow-Regeln ZUERST erstellen, DANN Block-Policy setzen.
       // Verhindert Race Condition: Ohne Regeln würde Block-Policy den
       // WireGuard-Tunnel sofort unterbrechen (Keepalives geblockt → Tunnel stirbt).
-
-      // 1. ALLOW: WireGuard Endpoint (UDP zum VPN-Server) — ZUERST!
-      await this._addRule({
-        name: `${this.rulePrefix}_Allow_WG_Endpoint`,
-        dir: 'out', action: 'allow', protocol: 'udp',
-        remoteip: endpointRemote, remoteport: endpointPort,
-      });
-
-      // 1b. ALLOW: Eingehend vom WireGuard Endpoint (UDP-Antworten)
-      await this._addRule({
-        name: `${this.rulePrefix}_Allow_WG_Endpoint_In`,
-        dir: 'in', action: 'allow', protocol: 'udp',
-        remoteip: endpointRemote, remoteport: endpointPort,
-      });
-
-      // 2. ALLOW: GateControl API (TCP/HTTPS zum Server)
-      await this._addRule({
-        name: `${this.rulePrefix}_Allow_API`,
-        dir: 'out', action: 'allow', protocol: 'tcp',
-        remoteip: endpointRemote, remoteport: '443',
-      });
-
-      // 3. ALLOW: Allen ausgehenden Traffic von der lokalen VPN-IP
-      //     (erlaubt Internet-Traffic durch den WireGuard-Tunnel)
-      if (vpnLocalIp) {
-        await this._addRule({
-          name: `${this.rulePrefix}_Allow_VPN_Out`,
-          dir: 'out', action: 'allow', localip: vpnLocalIp,
-        });
-      }
-
-      if (vpnSubnet) {
-        // 4. ALLOW: VPN-Subnetz
-        await this._addRule({
-          name: `${this.rulePrefix}_Allow_VPN_Subnet`,
-          dir: 'out', action: 'allow', remoteip: vpnSubnet,
-        });
-        // 5. ALLOW: DNS über VPN (UDP/TCP Port 53 im VPN-Subnetz)
-        await this._addRule({
-          name: `${this.rulePrefix}_Allow_VPN_DNS`,
-          dir: 'out', action: 'allow', protocol: 'udp', remoteip: vpnSubnet, remoteport: '53',
-        });
-        await this._addRule({
-          name: `${this.rulePrefix}_Allow_VPN_DNS_TCP`,
-          dir: 'out', action: 'allow', protocol: 'tcp', remoteip: vpnSubnet, remoteport: '53',
-        });
-        // 6. ALLOW: Eingehender Traffic vom VPN-Subnetz
-        await this._addRule({
-          name: `${this.rulePrefix}_Allow_VPN_In`,
-          dir: 'in', action: 'allow', remoteip: vpnSubnet,
-        });
-      }
-
-      // 7. ALLOW: Loopback
-      await this._addRule({
-        name: `${this.rulePrefix}_Allow_Loopback`,
-        dir: 'out', action: 'allow', remoteip: '127.0.0.0/8',
-      });
-      await this._addRule({
-        name: `${this.rulePrefix}_Allow_Loopback_In`,
-        dir: 'in', action: 'allow', remoteip: '127.0.0.0/8',
-      });
-
-      // 8. ALLOW: Lokales Netzwerk (private Subnetze)
-      for (const subnet of ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']) {
-        const suffix = subnet.replace(/[./]/g, '_');
-        await this._addRule({
-          name: `${this.rulePrefix}_Allow_LAN_${suffix}`,
-          dir: 'out', action: 'allow', remoteip: subnet,
-        });
-        await this._addRule({
-          name: `${this.rulePrefix}_Allow_LAN_In_${suffix}`,
-          dir: 'in', action: 'allow', remoteip: subnet,
-        });
-      }
-
-      // 9. ALLOW: Physisches Netzwerk-Subnetz (z.B. andere VMs auf OVH)
-      const localSubnets = this._getLocalSubnets(vpnLocalIp);
-      this._localSubnetRuleNames = [];
-      for (const subnet of localSubnets) {
-        const ruleSuffix = subnet.replace(/[./]/g, '_');
-        const outName = `${this.rulePrefix}_Allow_PhysNet_${ruleSuffix}`;
-        const inName = `${this.rulePrefix}_Allow_PhysNet_In_${ruleSuffix}`;
-        this._localSubnetRuleNames.push(outName, inName);
-        await this._addRule({ name: outName, dir: 'out', action: 'allow', remoteip: subnet });
-        await this._addRule({ name: inName, dir: 'in', action: 'allow', remoteip: subnet });
-        this.log.info(`Physical subnet allowed: ${subnet}`);
-      }
-
-      // 10. ALLOW: DHCP (Anfrage raus, Antwort rein)
-      await this._addRule({
-        name: `${this.rulePrefix}_Allow_DHCP`,
-        dir: 'out', action: 'allow', protocol: 'udp', localport: '68', remoteport: '67',
-      });
-      await this._addRule({
-        name: `${this.rulePrefix}_Allow_DHCP_In`,
-        dir: 'in', action: 'allow', protocol: 'udp', localport: '68', remoteport: '67',
-      });
+      for (const rule of wanted) await this._addRule(rule);
 
       // Regelliste persistieren, bevor die Block-Policy greift
-      await this._writeState({ savedPolicy, rules: this._createdRules });
+      await this._writeState({ blocking: true });
 
       // JETZT Block-Policy setzen — alle Regeln sind bereits aktiv
-      await this._setPolicy(this._blockPolicyFor(savedPolicy));
+      await this._setPolicy(this._blockPolicyFor(policy), { block: true });
       this.log.info('Firewall default policy set to block');
-
-      this.enabled = true;
+      await this._writeState({ blocking: true, complete: true });
       this.log.info('Kill-switch enabled');
     } catch (err) {
       this.log.error('Kill-switch activation failed:', err.message);
       try {
-        await this._disable({ force: true });
+        await this._disable({ force: true, rollback: true });
       } catch (rollbackErr) {
         this.log.error('Kill-switch rollback failed:', rollbackErr.message);
         err.message += ` (Rollback fehlgeschlagen: ${rollbackErr.message})`;
@@ -436,9 +435,80 @@ class KillSwitch {
     }
   }
 
-  async _disable({ force = false } = {}) {
+  /**
+   * Er sperrt schon: nur ergänzen, was fehlt oder nicht stimmt. Die Sperre wird dabei nie geöffnet, auch nicht, wenn ein Schritt
+   * scheitert. Die Regeln für den Server kommen zuletzt dran, damit der Tunnel nicht verstummt.
+   */
+  async _complete(wanted, current) {
+    const policy = current || await this._look();
+    const there = await this._ownRules();
+    const names = new Set(wanted.map(r => r.name));
+    const isServer = (r) => /_Allow_(?:WG_Endpoint|WG_Endpoint_In|API)$/.test(r.name);
+    const wrong = wanted.filter(r => there.get(r.name) !== true || this._applied.get(r.name) !== specOf(r));
+    const extra = [...there.keys()].filter(n => !names.has(n));
+    const open = PROFILES.filter(p => !blocksOut(policy[p]));
+    if (wrong.length + extra.length + open.length === 0) {
+      this.log.debug('Kill-switch already active');
+      return;
+    }
+
+    this.log.warn(`Kill-switch is active, but ${wrong.length} rules are missing or wrong, ${extra.length} too many, ${open.length} profiles open — completing`);
+    this._savedPolicy = this._userPolicy(policy, this._savedPolicy);
+    await this._writeState({ blocking: true });
+    try {
+      for (const rule of [...wrong.filter(r => !isServer(r)), ...wrong.filter(isServer)]) {
+        if (there.has(rule.name)) await this._deleteRule(rule.name);
+        await this._addRule(rule);
+      }
+      if (open.length > 0) await this._setPolicy(this._blockPolicyFor(this._savedPolicy), { block: true, profiles: open });
+    } catch (err) {
+      this.log.error('Kill-switch could not be completed, the block stays:', err.message);
+      await this._writeState({ blocking: true }).catch(() => {});
+      throw err;
+    }
+    for (const name of extra) {
+      try { await this._deleteRule(name); } catch (err) {
+        this.log.warn(`Kill-switch: rule ${name} could not be deleted:`, err.message);
+        if (err.killed) break;
+      }
+    }
+    await this._writeState({ blocking: true, complete: true });
+    this.log.info('Kill-switch completed');
+  }
+
+  /**
+   * Die Grundeinstellung der Person aus der jetzigen: Was unserer Sperre entspricht, stand vorher in `earlier`; alles andere hat
+   * jemand seitdem geändert.
+   */
+  _userPolicy(current, earlier) {
+    if (!earlier) return Object.fromEntries(PROFILES.map(p => [p, blocksOut(current[p]) ? `${current[p].split(',')[0]},allowoutbound` : current[p]]));
+    const ours = this._blockPolicyFor(earlier);
+    return Object.fromEntries(PROFILES.map(p => {
+      const [inNow, outNow] = current[p].split(',');
+      const [inBefore, outBefore] = earlier[p].split(',');
+      return [p, `${inNow === ours[p].split(',')[0] ? inBefore : inNow},${outNow === 'blockoutbound' ? outBefore : outNow}`];
+    }));
+  }
+
+  /** Gilt noch alles, was die Zustandsdatei eines früheren Laufs sagt: überall gesperrt, jede Regel da und eingeschaltet? */
+  async _stillStands(state) {
+    if (!state.savedPolicy || state.blocking === false || state.complete === false || state.rules.length === 0) return false;
+    try {
+      const policy = await this._getCurrentPolicy();
+      const there = await this._ownRules();
+      return PROFILES.every(p => blocksOut(policy[p])) && state.rules.every(n => there.get(n) === true);
+    } catch (err) {
+      this.log.warn('Kill-switch: state of the firewall could not be read:', err.message);
+      return false;
+    }
+  }
+
+  /** `rollback`: aus diesem Lauf heraus, `_blocked` ist genau. */
+  async _disable({ force = false, rollback = false } = {}) {
     const state = await this._loadState();
     const savedPolicy = this._savedPolicy || (state && state.savedPolicy) || null;
+    // Hat der frühere Lauf noch nicht oder nicht mehr gesperrt, gehört die Grundeinstellung der Person.
+    const untouched = !this.enabled && !!state && state.blocking === false;
 
     if (!force && !this.enabled && !state) {
       // Nichts von uns aktiv — nur evtl. verwaiste Regeln entfernen,
@@ -455,9 +525,12 @@ class KillSwitch {
 
     this.log.info('Disabling kill-switch...');
     const errors = [];
+    let restored = true;
 
     try {
-      if (savedPolicy) {
+      if (untouched) {
+        this.log.debug('Firewall default policy was not changed');
+      } else if (savedPolicy) {
         await this._setPolicy(savedPolicy);
         this.log.info('Firewall default policy restored');
       } else {
@@ -472,27 +545,48 @@ class KillSwitch {
         }
       }
     } catch (err) {
+      restored = false;
+      if (state && !this.enabled && !rollback) await this._claim(state);
       errors.push(err);
     }
 
-    try {
-      await this._removeAllRules(state);
-    } catch (err) {
-      errors.push(err);
+    // Sperrt es noch, bleiben auch die Regeln: Ohne sie käme nicht einmal der Tunnel durch.
+    if (restored) {
+      try {
+        await this._removeAllRules(state);
+      } catch (err) {
+        errors.push(err);
+      }
     }
 
     if (errors.length > 0) {
       const msg = errors.map(e => e.message).join('; ');
       this.log.error('Kill-switch could not be fully disabled:', msg);
+      if (restored) {
+        // Es sperrt nichts mehr von uns. Gemerkt bleibt nur, dass noch Regeln wegzuräumen sind.
+        await this._writeState({ blocking: false }).catch(() => {});
+        this._savedPolicy = null;
+      }
       throw new Error(`Kill-Switch konnte nicht vollständig deaktiviert werden: ${msg}`);
     }
 
     await this._clearState();
-    this.enabled = false;
+    this._blocked.clear();
     this._savedPolicy = null;
-    this._createdRules = [];
-    this._localSubnetRuleNames = [];
+    this._applied.clear();
     this.log.info('Kill-switch disabled');
+  }
+
+  /** Aufräumen eines früheren Laufs ist gescheitert: Welche Profile sperren noch wegen ihm? Im Zweifel alle. */
+  async _claim(state) {
+    // Auch nach dem Aufräumen gebraucht: Beim nächsten Ausschalten kommt zurück, was vorher galt.
+    if (state.savedPolicy) this._savedPolicy = state.savedPolicy;
+    try {
+      const current = await this._getCurrentPolicy();
+      for (const p of PROFILES) if (blocksOut(current[p]) && !(state.savedPolicy && blocksOut(state.savedPolicy[p]))) this._blocked.add(p);
+    } catch {
+      if (state.blocking === true || state.rules.length > 0) for (const p of PROFILES) this._blocked.add(p);
+    }
   }
 
   async _resolveEndpoint(endpoint) {
@@ -509,7 +603,7 @@ class KillSwitch {
     } else {
       ips = [endpoint.host];
     }
-    ips = [...new Set(ips)];
+    ips = [...new Set(ips)].sort(); // DNS nennt sie jedes Mal in anderer Reihenfolge
     if (ips.length === 0) throw new Error(`Kill-Switch: Endpoint ${endpoint.host} ohne IPv4-Adresse`);
     for (const ip of ips) {
       validateIp(ip);
@@ -543,15 +637,17 @@ class KillSwitch {
    * Policy pro Profil setzen. Versucht alle Profile und wirft danach
    * gesammelt, damit ein fehlschlagendes Profil die anderen nicht blockiert.
    */
-  async _setPolicy(policy) {
+  async _setPolicy(policy, { block = false, profiles = PROFILES } = {}) {
     if (!isValidPolicyMap(policy)) {
       throw new Error('Kill-Switch: ungültige Firewall-Policy');
     }
     const errors = [];
-    for (const profile of PROFILES) {
+    for (const profile of profiles) {
       try {
         await this._netsh(['advfirewall', 'set', `${profile}profile`, 'firewallpolicy', policy[profile]]);
+        if (block) this._blocked.add(profile); else this._blocked.delete(profile);
       } catch (err) {
+        if (block && err.killed) this._blocked.add(profile);
         errors.push(`${profile}: ${err.message}`);
       }
     }
@@ -578,14 +674,16 @@ class KillSwitch {
    * JEDER Edition und die Altregeln: Ist z.B. der Kill-Switch der anderen
    * Edition aktiv, darf dessen "blockoutbound" nicht als Policy des
    * Benutzers gesichert werden (sonst bliebe der PC nach dem Deaktivieren
-   * beider Kill-Switches offline).
+   * beider Kill-Switches offline). `own: false`: eigene Regeln zählen nicht
+   * (der Zustand sagt, dass wir nicht gesperrt haben).
    */
-  async _repairPolicyIfLeftover(policy, { assumeLeftover = false } = {}) {
+  async _repairPolicyIfLeftover(policy, { assumeLeftover = false, own = true } = {}) {
     if (!PROFILES.some(p => policy[p].endsWith(',blockoutbound'))) return policy;
     let leftover = assumeLeftover;
     if (!leftover) {
       try {
-        leftover = (await this._scanRuleNames()).all.length > 0;
+        const scan = await this._scanRuleNames();
+        leftover = scan.all.some(n => own || !scan.own.includes(n));
       } catch {
         leftover = false;
       }
@@ -605,7 +703,8 @@ class KillSwitch {
   /**
    * Firewall-Regel hinzufügen (alle Werte validiert)
    */
-  async _addRule({ name, dir, action, protocol, remoteip, remoteport, localip, localport }) {
+  async _addRule(rule) {
+    const { name, dir, action, protocol, remoteip, remoteport, localip, localport } = rule;
     if (!this._ruleNameRe.test(name)) throw new Error(`Ungültiger Regelname: ${name}`);
     if (!['in', 'out'].includes(dir)) throw new Error(`Ungültige Richtung: ${dir}`);
     if (action !== 'allow') throw new Error(`Ungültige Aktion: ${action}`);
@@ -641,7 +740,19 @@ class KillSwitch {
 
     this.log.debug(`Firewall rule: netsh ${args.join(' ')}`);
     await this._netsh(args);
-    if (!this._createdRules.includes(name)) this._createdRules.push(name);
+    this._applied.set(name, specOf(rule));
+  }
+
+  /** Eine eigene Regel löschen; gibt es den Namen mehrmals, alle. */
+  async _deleteRule(name) {
+    await this._netsh(['advfirewall', 'firewall', 'delete', 'rule', `name=${name}`]);
+    this._applied.delete(name);
+  }
+
+  /** Die vorhandenen Regeln dieser Edition: Map Name → eingeschaltet? */
+  async _ownRules() {
+    const { stdout } = await this._netsh(['advfirewall', 'firewall', 'show', 'rule', 'name=all']);
+    return parseRules(stdout, this._ruleNameRe);
   }
 
   /**
@@ -734,8 +845,7 @@ class KillSwitch {
     } else {
       names = [...new Set([
         ...this._knownRuleNames(),
-        ...(this._localSubnetRuleNames || []),
-        ...(this._createdRules || []),
+        ...this._applied.keys(),
         ...((state && state.rules) || []),
       ])];
     }
@@ -746,8 +856,10 @@ class KillSwitch {
     const failures = [];
     for (const name of names) {
       try {
-        await this._netsh(['advfirewall', 'firewall', 'delete', 'rule', `name=${name}`]);
+        await this._deleteRule(name);
       } catch (err) {
+        // netsh antwortet nicht: nicht auf jede weitere Regel genauso lange warten
+        if (err.killed) throw new Error(`Firewall-Regeln konnten nicht entfernt werden: ${err.message}`, { cause: err });
         failures.push({ name, err });
       }
     }
@@ -755,6 +867,9 @@ class KillSwitch {
     if (!listed) {
       // Ohne Liste ist "Regel nicht vorhanden" nicht von echten Fehlern zu
       // unterscheiden — nur protokollieren.
+      // Haben wir welche angelegt oder ein früherer Lauf vielleicht, bleibt das gemerkt: Sie können noch da sein.
+      const ours = failures.filter(f => state || this._applied.has(f.name));
+      if (ours.length > 0) throw new Error(`Firewall-Regeln konnten nicht entfernt werden: ${ours.map(f => f.name).join(', ')} (${ours[0].err.message})`);
       if (failures.length > 0) {
         this.log.debug(`Kill-switch: ${failures.length} rule deletions reported errors (rules may not exist)`);
       }
@@ -767,6 +882,7 @@ class KillSwitch {
       remaining = removingLegacy ? [...scan.own, ...scan.legacy] : scan.own;
     } catch (err) {
       this.log.error('Kill-switch: rule removal could not be verified:', err.message);
+      if (failures.length > 0) throw new Error(`Firewall-Regeln konnten nicht entfernt werden: ${failures.map(f => f.name).join(', ')} (${failures[0].err.message})`, { cause: err });
       return;
     }
     if (remaining.length > 0) {
@@ -783,7 +899,7 @@ class KillSwitch {
   }
 
   /**
-   * @returns {Promise<null|{savedPolicy: object|null, rules: string[]}>}
+   * @returns {Promise<null|{savedPolicy: object|null, rules: string[], specs: object, blocking?: boolean, complete?: boolean}>}
    *   null = keine Zustandsdatei; eine unlesbare Datei gilt als "aktiv,
    *   Policy unbekannt", damit trotzdem aufgeräumt wird.
    */
@@ -796,7 +912,7 @@ class KillSwitch {
     } catch (err) {
       if (err.code === 'ENOENT') return null;
       this.log.error('Kill-switch state file could not be read:', err.message);
-      return { savedPolicy: null, rules: [] };
+      return { savedPolicy: null, rules: [], specs: {} };
     }
     try {
       const data = JSON.parse(raw);
@@ -805,21 +921,30 @@ class KillSwitch {
         rules: Array.isArray(data && data.rules)
           ? data.rules.filter(n => typeof n === 'string' && this._ruleNameRe.test(n))
           : [],
+        // nur zum Vergleichen, nie für einen Aufruf
+        specs: data && data.specs && typeof data.specs === 'object' ? data.specs : {},
+        // fehlen in Dateien älterer Versionen
+        ...(typeof (data && data.blocking) === 'boolean' ? { blocking: data.blocking } : {}),
+        ...(typeof (data && data.complete) === 'boolean' ? { complete: data.complete } : {}),
       };
     } catch (err) {
       this.log.error('Kill-switch state file is corrupt:', err.message);
-      return { savedPolicy: null, rules: [] };
+      return { savedPolicy: null, rules: [], specs: {} };
     }
   }
 
-  async _writeState({ savedPolicy, rules }) {
+  /** `blocking`: die Sperre gilt oder kommt gleich; `complete`: alles ist gesetzt. */
+  async _writeState({ blocking, complete = false }) {
     const file = this._stateFilePath();
     if (!file) return;
     const data = {
       version: STATE_VERSION,
       engaged: true,
-      savedPolicy,
-      rules: [...rules],
+      savedPolicy: this._savedPolicy,
+      rules: [...this._applied.keys()],
+      specs: Object.fromEntries(this._applied),
+      blocking,
+      complete,
       updatedAt: new Date().toISOString(),
     };
     await fs.mkdir(path.dirname(file), { recursive: true });
@@ -958,6 +1083,7 @@ class KillSwitch {
 }
 
 KillSwitch.parsePolicyOutput = parsePolicyOutput;
+KillSwitch.parseRules = parseRules;
 KillSwitch.STATE_FILE_NAME = STATE_FILE_NAME;
 KillSwitch.LEGACY_RULE_PREFIX = LEGACY_RULE_PREFIX;
 KillSwitch.rulePrefixFor = editions.killSwitchRulePrefix;

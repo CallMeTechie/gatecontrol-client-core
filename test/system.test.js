@@ -6,7 +6,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 
-const { createSystem } = require('../src/system');
+const { createSystem, createLanRoute } = require('../src/system');
 const { area, TEXT_MAX } = require('../src/system/area');
 const GateDropService = require('../src/services/gatedrop');
 const { covers } = require('../src/utils/dns-rules');
@@ -44,6 +44,14 @@ describe('area: plain data in, plain data out', () => {
   });
 });
 
+describe('createSystem', () => {
+  it('only for an edition it knows; Medien gets the route without one', () => {
+    for (const o of [undefined, {}, { edition: null }, { edition: 'x' }]) assert.throws(() => createSystem(o), /Edition/);
+    for (const edition of ['pro', 'community']) assert.ok(Object.isFrozen(createSystem({ edition })));
+    assert.deepEqual(Object.keys(createLanRoute()).sort(), ['clear', 'ensure', 'state']);
+  });
+});
+
 describe('lanRoute', () => {
   const ask = { nas: '192.168.1.20', lanAddress: '192.168.1.37' };
 
@@ -53,7 +61,7 @@ describe('lanRoute', () => {
     const lan = { error: 0, ifIndex: 12, nextHop, metric: 25, source: '192.168.1.37' };
     const api = { bestRoute: (dest, source) => (source || there ? lan : { error: 0, ifIndex: 40, nextHop: '0.0.0.0', metric: 5, source: '10.8.0.2' }) };
     const run = async (file, args) => { calls.push([file, args]); if (args[2] === 'add') { if (add) throw add; there = true; } return { stdout: '' }; };
-    return { calls, route: createSystem({ parts: { lanRoute: { api, run } } }).lanRoute };
+    return { calls, route: createSystem({ edition: 'pro', parts: { lanRoute: { api, run } } }).lanRoute };
   }
 
   it('the same netsh calls as ever, in the same order', async () => {
@@ -79,7 +87,7 @@ describe('lanRoute', () => {
       assert.deepEqual(await route.ensure(bad), { ok: false, code: 'invalid' });
     }
     assert.deepEqual(calls, []);
-    const none = createSystem({ parts: { lanRoute: { api: null } } }).lanRoute;
+    const none = createSystem({ edition: 'pro', parts: { lanRoute: { api: null } } }).lanRoute;
     assert.deepEqual(await none.state(ask), { ok: false, code: 'unsupported' });
     assert.deepEqual(await none.ensure(ask), { ok: false, code: 'unsupported' });
     assert.equal((await setup({ add: Object.assign(new Error('x'), { code: 1, stdout: 'Access denied' }) }).route.ensure(ask)).code, 'failed');
@@ -130,7 +138,7 @@ describe('gatedrop', () => {
     assert.equal(fine.calls.length, 1);
     const none = await setup([Object.assign(new Error('x'), { code: 'ENOENT' })]).gatedrop.ensure();
     assert.deepEqual(none.issues, [{ code: 'firewall_unknown', detail: 'ENOENT' }]);
-    assert.deepEqual(await createSystem({ parts: { gatedrop: { platform: 'linux' } } }).gatedrop.ensure(), { ok: true, checked: false, issues: [], repaired: [] });
+    assert.deepEqual(await createSystem({ edition: 'pro', parts: { gatedrop: { platform: 'linux' } } }).gatedrop.ensure(), { ok: true, checked: false, issues: [], repaired: [] });
     assert.deepEqual(await fine.gatedrop.ensure({ exe: 'C:\\x.exe' }), { ok: false, code: 'invalid' });
   });
 });
@@ -156,7 +164,7 @@ describe('names', () => {
     const calls = [];
     const at = { now: first };
     const execFile = (file, args, opts, done) => { calls.push([file, args, opts.timeout, opts.windowsHide]); done(null, '', ''); };
-    const system = createSystem({ source: { names: async () => { if (at.now instanceof Error) throw at.now; return at.now; } }, parts: { names: { execFile } } });
+    const system = createSystem({ edition: 'pro', source: { names: async () => { if (at.now instanceof Error) throw at.now; return at.now; } }, parts: { names: { execFile } } });
     return { at, calls, names: system.names };
   }
   const call = (script) => [systemExe('powershell'), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_MODULES + script], 8000, true];
@@ -182,10 +190,12 @@ describe('names', () => {
   it('nothing from the source: nothing done; an order carries no names', async () => {
     const { at, calls, names } = setup(null);
     assert.deepEqual(await names.update({ force: true }), { ok: false, code: 'off' });
-    at.now = new Error('no');
-    assert.deepEqual(await names.update({ force: true }), { ok: false, code: 'failed' });
+    at.now = new Error('C:\\Users\\a\\x.conf');
+    const no = await names.update({ force: true });
+    assert.equal(no.code, 'source');
+    assert.doesNotMatch(JSON.stringify(no), /Users/);
     assert.deepEqual(await names.update({ force: true, nameServer: '192.0.2.1' }), { ok: false, code: 'invalid' });
-    assert.deepEqual(await createSystem().names.update({ force: true }), { ok: false, code: 'off' });
+    assert.deepEqual(await createSystem({ edition: 'pro' }).names.update({ force: true }), { ok: false, code: 'off' });
     assert.deepEqual(calls, []);
   });
 });
