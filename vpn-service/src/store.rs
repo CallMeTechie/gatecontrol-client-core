@@ -1,5 +1,6 @@
 //! Was der Dienst sich merkt: eine Datei in seinem geschützten Ordner (`win/folder.rs`).
 
+use crate::route::Beside;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
@@ -115,6 +116,9 @@ pub struct Memory {
     /// Der Notausgang hat sie ausgesetzt
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub suspended: bool,
+    /// Die Route zum Server, die der Dienst gesetzt hat
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<Beside>,
 }
 
 #[derive(Clone)]

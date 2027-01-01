@@ -381,6 +381,21 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       await sleep(1500);
       assert.equal((await one('disconnect')).ok, true);
       assert.deepEqual([await vpn(), adapter(), beside()], [{ state: 'off' }, '', '']);
+      // somebody else's route to the server, set on purpose: used, and never taken away
+      powershell(`New-NetRoute -DestinationPrefix 192.0.2.77/32 -NextHop ${router} -InterfaceIndex (Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).InterfaceIndex -PolicyStore ActiveStore | Out-Null`);
+      try {
+        assert.equal(beside(), router);
+        const connecting = one('connect');
+        await wait('connecting');
+        await sleep(3000);
+        assert.equal(beside(), router);
+        assert.equal((await one('disconnect')).ok, true);
+        assert.deepEqual(await connecting, refused('ended'));
+        assert.deepEqual([adapter(), beside()], ['', router]);
+        await stop();
+        await start();
+        assert.equal(beside(), router);
+      } finally { powershell('Remove-NetRoute -DestinationPrefix 192.0.2.77/32 -Confirm:$false'); }
     } finally {
       peer.kill();
       if (state() === 'RUNNING') await stop();
@@ -420,6 +435,20 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.deepEqual(await vpn(), { state: 'connected', kill_switch: true, blocked: true });
       assert.deepEqual([await reach(), await echo()], ['EACCES', 'x']);
       assert.equal((await one('look')).ok, true, 'the service reaches its server');
+      // a new configuration: the tunnel goes and comes, and nothing slips out in between
+      let going = true;
+      const seen = new Map();
+      const watching = Array.from({ length: 4 }, async () => { while (going) { const r = await reach(); seen.set(r, (seen.get(r) || 0) + 1); await sleep(5); } });
+      for (const more of ['', ', 10.98.8.0/24', '']) {
+        srv.config = () => wg({ allowed: `10.98.7.0/24${more}` });
+        assert.equal((await one('look')).ok, true);
+        await sleep(300);
+        for (let i = 0; i < 60 && (await vpn()).state !== 'connected'; i++) await sleep(100);
+      }
+      going = false;
+      await Promise.all(watching);
+      console.log(`while the tunnel was made anew: ${JSON.stringify([...seen])}`);
+      assert.deepEqual([...seen.keys()], ['EACCES']);
       // without the service: shut all the same, and it goes on where it was
       spawnSync('taskkill', ['/f', '/im', 'gc-vpn-service.exe']);
       await until('STOPPED');

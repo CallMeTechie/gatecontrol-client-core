@@ -15,6 +15,7 @@ mod service {
     use gc_vpn::device::Device;
     use gc_vpn::hub::Hub;
     use gc_vpn::reach::Reach;
+    use gc_vpn::route::Ledger;
     use gc_vpn::store::{Kept, Store};
     use gc_vpn::win::http::Web;
     use gc_vpn::win::tunnel::Wg;
@@ -98,7 +99,8 @@ mod service {
         let Ok(stop) = Owned::event().map(Arc::new) else { return };
         let reach = Arc::new(Reach::default());
         let r = reach.clone();
-        let hub = Arc::new(Hub::new(Device::new(Box::new(move |anew| open(anew, &r)), Wg::default(), reach)));
+        let ledger = Arc::new(Ledger::default());
+        let hub = Arc::new(Hub::new(Device::new(Box::new(move |anew| open(anew, &r)), Wg::new(ledger.clone()), reach, ledger)));
         let _ = STOP.set((hub.clone(), stop.clone()));
         let Ok(handle) = (unsafe { RegisterServiceCtrlHandlerExW(PCWSTR(name.as_ptr()), Some(handler), None) }) else { return };
         STATUS.store(handle.0, Ordering::SeqCst);

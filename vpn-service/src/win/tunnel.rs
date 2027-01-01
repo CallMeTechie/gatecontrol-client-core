@@ -4,13 +4,14 @@ use super::{block, failed, log, wide, Failed};
 use crate::block::Block;
 use crate::conf::{self, Conf};
 use crate::dns;
+use crate::route::{self, Ledger, Row, Want};
 use crate::tunnel::Net;
 use crate::wire::{self, Traffic};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::os::windows::ffi::OsStringExt;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use windows::core::{s, w, GUID, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -121,11 +122,32 @@ fn metric(luid: NET_LUID_LH, family: ADDRESS_FAMILY) -> Option<u32> {
     (unsafe { GetIpInterfaceEntry(&mut i) } == NO_ERROR && i.Connected).then_some(i.Metric)
 }
 
-/// Eine Route nur zu diesem einen Rechner, die jemand gesetzt hat (nicht Windows selbst für eine eigene Adresse)
-fn is_host_route(r: &MIB_IPFORWARD_ROW2, to: IpAddr) -> bool {
-    r.DestinationPrefix.PrefixLength == if to.is_ipv4() { 32 } else { 128 }
-        && r.Protocol == MIB_IPPROTO_NETMGMT
-        && address(&r.DestinationPrefix.Prefix) == Some(to)
+fn row(r: &MIB_IPFORWARD_ROW2) -> Option<Row> {
+    Some(Row {
+        to: (address(&r.DestinationPrefix.Prefix)?, r.DestinationPrefix.PrefixLength),
+        via: address(&r.NextHop)?,
+        interface: unsafe { r.InterfaceLuid.Value },
+        metric: metric(r.InterfaceLuid, r.DestinationPrefix.Prefix.family()).map(|m| m.saturating_add(r.Metric)),
+        set: r.Protocol == MIB_IPPROTO_NETMGMT,
+    })
+}
+
+trait Family {
+    fn family(&self) -> ADDRESS_FAMILY;
+}
+impl Family for SOCKADDR_INET {
+    fn family(&self) -> ADDRESS_FAMILY {
+        unsafe { self.si_family }
+    }
+}
+
+/// Löscht die Route, die der Dienst gesetzt hat, und nur sie.
+fn forget(ledger: &Ledger) {
+    let Some(mine) = ledger.mine() else { return };
+    for r in routes(if mine.to.is_ipv4() { AF_INET } else { AF_INET6 }).iter().filter(|r| row(r).is_some_and(|r| r.is(&mine))) {
+        let _ = unsafe { DeleteIpForwardEntry2(r) };
+    }
+    ledger.is(None);
 }
 
 struct Up {
@@ -133,15 +155,14 @@ struct Up {
     adapter: *mut c_void,
     luid: NET_LUID_LH,
     allowed: Vec<conf::Net>,
-    /// Der Weg zum Server am Tunnel vorbei
-    beside: Option<MIB_IPFORWARD_ROW2>,
+    ledger: Arc<Ledger>,
 }
 
 // SAFETY: Der Adapter gehört nur diesem Wert, benutzt wird er unter der Sperre von `Wg`.
 unsafe impl Send for Up {}
 
 impl Up {
-    fn new(dll: Dll, c: &Conf, to: SocketAddr) -> Result<Up, Failed> {
+    fn new(dll: Dll, ledger: Arc<Ledger>, c: &Conf, to: SocketAddr) -> Result<Up, Failed> {
         let (name, kind) = (wide(NAME), wide(KIND));
         let adapter = unsafe { (dll.create)(PCWSTR(name.as_ptr()), PCWSTR(kind.as_ptr()), &ADAPTER) };
         if adapter.is_null() {
@@ -150,7 +171,7 @@ impl Up {
         let mut luid = NET_LUID_LH::default();
         unsafe { (dll.luid)(adapter, &mut luid) };
         // ab hier räumt Drop auf, auch wenn ein Schritt scheitert
-        let mut up = Up { dll, adapter, luid, allowed: c.allowed.clone(), beside: None };
+        let up = Up { dll, adapter, luid, allowed: c.allowed.clone(), ledger };
         up.configure(c, to)?;
         for v6 in [false, true] {
             if !c.addresses.iter().any(|(a, _)| a.is_ipv6() == v6) {
@@ -264,34 +285,25 @@ impl Up {
     }
 
     /// Führt eine Route den Weg zum Server in den Tunnel, bekommt er eine eigene daran vorbei, so wie Windows sonst ginge.
-    fn tend(&mut self, to: IpAddr) {
-        let family = if to.is_ipv4() { AF_INET } else { AF_INET6 };
-        let own = unsafe { self.luid.Value };
-        let all = routes(family);
-        let best = all
-            .iter()
-            .filter(|r| unsafe { r.InterfaceLuid.Value } != own && !is_host_route(r, to))
-            .filter(|r| address(&r.DestinationPrefix.Prefix).is_some_and(|p| conf::inside(&to, &(p, r.DestinationPrefix.PrefixLength))))
-            .filter_map(|r| Some((r, std::cmp::Reverse(r.DestinationPrefix.PrefixLength), metric(r.InterfaceLuid, family)?.saturating_add(r.Metric))))
-            .min_by_key(|(_, size, metric)| (*size, *metric))
-            .map(|(r, ..)| r);
-        let want = best
-            .filter(|b| self.allowed.iter().any(|n| conf::inside(&to, n) && n.1 >= b.DestinationPrefix.PrefixLength))
-            .map(|b| route(b.InterfaceLuid, to, if to.is_ipv4() { 32 } else { 128 }, b.NextHop));
-        let same = |a: &MIB_IPFORWARD_ROW2, b: &MIB_IPFORWARD_ROW2| unsafe { a.InterfaceLuid.Value == b.InterfaceLuid.Value } && address(&a.NextHop) == address(&b.NextHop);
-        if best.is_none() {
-            return; // gerade kein Netz: Was da ist, bleibt, bis es wieder eines gibt
+    fn tend(&self, to: IpAddr) {
+        let all = routes(if to.is_ipv4() { AF_INET } else { AF_INET6 });
+        let rows: Vec<Row> = all.iter().filter_map(row).collect();
+        let mine = self.ledger.mine();
+        let want = match route::want(&rows, to, mine.as_ref(), unsafe { self.luid.Value }, &self.allowed) {
+            Want::Wait => return,
+            Want::None => None,
+            Want::Some(b) => Some(b),
+        };
+        if want == mine && mine.is_none_or(|m| rows.iter().any(|r| r.is(&m))) {
+            return;
         }
-        // auch eine von früher, die in ein Netz führt, das es nicht mehr gibt
-        for old in all.iter().filter(|r| is_host_route(r, to) && !want.as_ref().is_some_and(|w| same(r, w))) {
-            let _ = unsafe { DeleteIpForwardEntry2(old) };
-        }
-        if let Some(b) = self.beside.take().filter(|b| address(&b.DestinationPrefix.Prefix) != Some(to)) {
-            let _ = unsafe { DeleteIpForwardEntry2(&b) };
-        }
-        if let Some(w) = want {
-            if matches!(unsafe { CreateIpForwardEntry2(&w) }, NO_ERROR | ERROR_OBJECT_ALREADY_EXISTS) {
-                self.beside = Some(w);
+        forget(&self.ledger);
+        if let Some(b) = want {
+            self.ledger.is(Some(b));
+            let luid = NET_LUID_LH { Value: b.interface };
+            // steht dort in diesem Moment schon eine, gehört sie jemand anderem
+            if unsafe { CreateIpForwardEntry2(&route(luid, b.to, if b.to.is_ipv4() { 32 } else { 128 }, sockaddr(b.via))) } != NO_ERROR {
+                self.ledger.is(None);
             }
         }
     }
@@ -310,9 +322,7 @@ impl Drop for Up {
     fn drop(&mut self) {
         // mit dem Adapter gehen seine Adressen, Namensserver und Routen
         unsafe { (self.dll.close)(self.adapter) };
-        if let Some(b) = self.beside.take() {
-            let _ = unsafe { DeleteIpForwardEntry2(&b) };
-        }
+        forget(&self.ledger);
         flush();
     }
 }
@@ -382,6 +392,7 @@ pub struct Wg {
     up: Mutex<Option<Up>>,
     /// Woran die Sperre zuletzt scheiterte
     block: AtomicU32,
+    ledger: Arc<Ledger>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -389,6 +400,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Wg {
+    pub fn new(ledger: Arc<Ledger>) -> Wg {
+        Wg { ledger, ..Wg::default() }
+    }
+
     fn dll(&self) -> Result<Dll, Failed> {
         let mut d = lock(&self.dll);
         match *d {
@@ -408,6 +423,9 @@ fn said(f: Failed) -> &'static str {
 }
 
 impl Net for Wg {
+    fn begin(&self) {
+        forget(&self.ledger);
+    }
     fn resolve(&self, name: &str, shut: bool) -> Vec<IpAddr> {
         if shut {
             return look_up(name);
@@ -415,18 +433,18 @@ impl Net for Wg {
         (name, 0u16).to_socket_addrs().map(|all| all.map(|a| a.ip()).collect()).unwrap_or_default()
     }
     fn up(&self, c: &Conf, to: SocketAddr) -> Result<(), &'static str> {
-        let up = self.dll().and_then(|d| Up::new(d, c, to)).map_err(said)?;
+        let up = self.dll().and_then(|d| Up::new(d, self.ledger.clone(), c, to)).map_err(said)?;
         *lock(&self.up) = Some(up);
         Ok(())
     }
     fn turn(&self, c: &Conf, to: SocketAddr) -> Result<(), &'static str> {
-        let mut up = lock(&self.up);
-        let Some(up) = up.as_mut() else { return Err("windows") };
+        let up = lock(&self.up);
+        let Some(up) = up.as_ref() else { return Err("windows") };
         up.tend(to.ip());
         up.configure(c, to).map_err(said)
     }
     fn tend(&self, to: IpAddr) {
-        if let Some(up) = lock(&self.up).as_mut() {
+        if let Some(up) = lock(&self.up).as_ref() {
             up.tend(to);
         }
     }

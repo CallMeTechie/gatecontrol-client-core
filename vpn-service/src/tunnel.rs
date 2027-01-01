@@ -26,6 +26,8 @@ pub const PATIENCE: Duration = Duration::from_secs(20);
 pub trait Net: Send + Sync + 'static {
     /// `shut`: Die Sperre steht, die Namensabfrage von Windows kommt dann nicht hinaus
     fn resolve(&self, name: &str, shut: bool) -> Vec<IpAddr>;
+    /// Der Dienst beginnt: wegräumen, was von einem früheren Ende übrig ist
+    fn begin(&self) {}
     /// Adapter, Adresse, Namensserver, Routen. Geht etwas davon nicht, ist danach nichts davon da.
     fn up(&self, c: &Conf, to: SocketAddr) -> Result<(), &'static str>;
     /// Der Server unter einer anderen Adresse, sonst bleibt alles
@@ -252,6 +254,7 @@ impl<N: Net> Tunnel<N> {
 
     /// Hält den Tunnel, bis `end`. Danach ist er weg; die Sperre bleibt, wie sie ist.
     pub fn run(&self) {
+        self.net.begin();
         let mut now = Now::new(None, 0, Instant::now());
         let mut shut = Shut::default();
         loop {
@@ -736,6 +739,41 @@ mod tests {
         assert_eq!(t.step(&None, 1), ["down", "shut None []"]);
         t.shut.wanted = false;
         assert_eq!(t.step(&None, 1), ["open"]);
+    }
+
+    /// Solange die Sperre gewünscht ist, gibt es keinen Augenblick ohne sie, auch nicht, während der Tunnel ab- und wieder aufgebaut
+    /// wird: bei einer neuen Konfiguration, einer anderen Adresse, einem Fehler. Und kein Schritt ohne erlaubte Gegenstelle.
+    #[test]
+    fn no_gap_while_the_tunnel_is_made_anew() {
+        let mut t = T::new(None);
+        t.names(&["192.0.2.1", "192.0.2.2"]);
+        t.shut.wanted = true;
+        let (a, b) = (Some(conf(NAMED)), Some(conf("192.0.2.5")));
+        let mut shut = false;
+        let mut made = 0;
+        for i in 0..600u64 {
+            *lock(&t.t.net.at) = (i % 7 < 3).then(|| ip("192.0.2.2"));
+            *lock(&t.t.net.fails) = (i % 11 == 0).then_some("windows");
+            *lock(&t.t.net.clock) += 1;
+            let c = [&a, &a, &a, &b, &b, &None][(i / 9 % 6) as usize].clone();
+            for what in t.step(&c, i % 13) {
+                match what.split(' ').next() {
+                    Some("shut") => shut = true,
+                    Some("open") => panic!("offen bei {i}"),
+                    Some("up" | "turn") => {
+                        made += 1;
+                        assert!(shut, "{what} ohne Sperre");
+                        let to = what.split(' ').nth(1).unwrap().parse().unwrap();
+                        assert!(lock(&t.t.net.shut).as_ref().is_some_and(|b| b.peers == [to]) || !t.now.up, "{what}");
+                    }
+                    _ => {}
+                }
+                assert!(lock(&t.t.net.shut).is_some());
+            }
+            // der Filter für den Tunnel gilt nie länger als der Adapter
+            assert!(t.now.up || lock(&t.t.net.shut).as_ref().unwrap().tunnel.is_none());
+        }
+        assert!(made > 20, "{made}");
     }
 
     #[test]

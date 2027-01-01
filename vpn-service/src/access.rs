@@ -1,7 +1,7 @@
 //! Der Zugang des Dienstes: einrichten, den Schlüssel erneuern, Konfiguration und Richtlinie abrufen. Keine Ablehnung und kein
 //! Fehler nimmt etwas weg, was schon gilt.
 
-use crate::conf;
+use crate::conf::{self, Conf};
 use crate::store::{Candidate, Kept, Policy, Secret, Store};
 use serde::Deserialize;
 use std::net::{IpAddr, Ipv6Addr};
@@ -179,6 +179,11 @@ impl<A: Ask> Access<A> {
         &self.store
     }
 
+    /// Die geltende Konfiguration. None: keine, oder eine, die diese Fassung nicht lesen kann.
+    pub fn conf(&self) -> Option<Conf> {
+        self.kept.config.as_ref().filter(|_| self.is_set_up()).and_then(|t| conf::parse(&t.0).ok())
+    }
+
     pub fn is_set_up(&self) -> bool {
         self.kept.server.is_some() && self.kept.key.is_some() && self.kept.config.is_some()
     }
@@ -291,7 +296,7 @@ impl<A: Ask> Access<A> {
             changed.policy = next.policy != Some(policy);
             (next.policy, next.policy_etag) = (Some(policy), etag);
         }
-        let path = match &self.kept.config_hash {
+        let path = match self.kept.config_hash.as_ref().filter(|_| self.conf().is_some()) {
             Some(h) => format!("/api/v1/client/config/check?hash={h}"),
             None => "/api/v1/client/config/check".into(),
         };
