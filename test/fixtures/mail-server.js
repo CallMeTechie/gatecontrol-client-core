@@ -42,6 +42,7 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
     plugin,
     allowed,
     // Mail 1.9.0 (`plan: true`): free/busy, sharing, resources and the requests to decide on (mail-plan-server.js)
+    aiRecipients: [{ name: 'Beispiel KI', local: false }],
     features: plan ? [...new Set([...features, ...PLAN_FEATURES])] : features,
     requests: [],
     fail: {},
@@ -226,6 +227,7 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
       for (const a of state.accounts) byAccount[a.id] = [...state.messages.values()].filter((m) => m.accountId === a.id && m.folderId === inbox(a.id).id && m.unread).length;
       return json(res, 200, {
         features: state.features,
+        ...(state.features.includes('aiSearch') ? { aiSearch: { recipients: state.aiRecipients, accounts: state.accounts.map((x) => x.id), answerMax: 5 } } : {}),
         limits: { accountsMax: 5, quotaBytes: 5 * 1024 ** 3, usedBytes: 123456789, retentionMonths: 12 },
         microsoft: {
           clientId: state.features.includes('microsoft') ? clientId : null, authority: 'https://login.microsoftonline.com/common',
@@ -344,6 +346,21 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
       const page = list.slice(0, limit);
       const last = page[page.length - 1];
       return json(res, 200, { items: page.map(sum), next: list.length > limit ? `${last.date}.${last.id}` : null, counts });
+    }
+    // „Antwort aus den Treffern“: state.answered is the answer, or { code, … } of a refusal; state.answerPending: first { pending } so often
+    if ((req.method === 'POST' && route === 'search/answer') || (req.method === 'GET' && seg[0] === 'search' && seg[1] === 'ai')) {
+      if (!state.features.includes('aiSearch')) return err(res, 409, 'ai_off');
+      state.requests[state.requests.length - 1].body = body;
+      if (state.answerPending > 0) { state.answerPending--; return json(res, 200, { pending: 'a'.repeat(24) }); }
+      const u = state.answered || { answer: [{ text: 'Der Vertrag läuft bis zum 11.03.2027.', source: body.ids ? body.ids[0] : 101, quote: 'Mindestlaufzeit 24 Monate' }], dropped: 0, sent: body.ids ? body.ids.length : 1, recipients: state.aiRecipients };
+      return u.code ? json(res, 409, { error: u }) : json(res, 200, u);
+    }
+    // „Mit KI“ (feature `aiSearch`): state.understood is the answer, or { code, reason } of a refusal
+    if (req.method === 'POST' && route === 'search/understand') {
+      if (!state.features.includes('aiSearch')) return err(res, 409, 'ai_off');
+      const u = state.understood || { filters: { words: [['Rechnung', 'Abrechnung']], from: ['Strom'], after: '2026-06-01', before: '2026-08-31', attachments: true, unread: false, flagged: false }, recipients: [{ name: 'Beispiel KI', local: false }] };
+      state.requests[state.requests.length - 1].body = body;
+      return u.code ? json(res, 409, { error: { code: u.code, ...(u.reason ? { reason: u.reason } : {}) } }) : json(res, 200, u);
     }
     if (req.method === 'GET' && route === 'search') {
       const q = String(url.searchParams.get('q') || '').toLowerCase();

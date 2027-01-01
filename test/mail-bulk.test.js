@@ -309,7 +309,7 @@ describe('a change to many mails as a job (Mail 1.23 `jobs`)', () => {
     const ids = Array.from({ length: 600 }, (_, i) => 5000 + i);
     for (const id of ids) srv.state.messages.set(id, { ...base, id, threadId: id });
     srv.state.jobMs = 5;
-    svc.api.sleep = (ms) => new Promise((r) => { setTimeout(r, Math.min(ms, 10)); });
+    svc.api._sleep = (ms) => new Promise((r) => { setTimeout(r, Math.min(ms, 10)); });
     const seen = [];
     svc.on('progress', (p) => seen.push(p));
     return { srv, svc, ids, seen };
@@ -372,7 +372,7 @@ describe('a change to many mails as a job (Mail 1.23 `jobs`)', () => {
     // answers of something else, then the same state for ever: the clock ends it
     let now = 1e12;
     svc.api.now = () => now;
-    svc.api.sleep = async (ms) => { now += ms; };
+    svc.api._sleep = async (ms) => { now += ms; };
     instead(() => ({}));
     const page = await svc.act('archive', ids);
     assert.equal(page.count + page.partial.ids.length, 600);

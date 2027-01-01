@@ -140,6 +140,11 @@ const PLACEHOLDER = { de: 'Nachricht schreiben …', en: 'Write your message …
 function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
 const b64u = (buf) => Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
+/** Today on this PC, YYYY-MM-DD. */
+function localDay(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 class MailService extends EventEmitter {
   /**
    * @param {object} opts
@@ -633,6 +638,16 @@ class MailService extends EventEmitter {
 
   async search(query) {
     return this._run(async () => ({ ok: true, ...(await this.api.search(query)) }));
+  }
+
+  /** „Mit KI“ in the search: a sentence → { ok, filters, recipients }; only when the person asks for it. */
+  async understand(q) {
+    return this._run(async () => ({ ok: true, ...(await this.api.understand(q, localDay())) }));
+  }
+
+  /** „Antwort aus den Treffern“ → { ok, answer, dropped, sent, recipients }; the person chose the mails and saw who gets them (`to`). */
+  async answerFromMails({ question, ids, to } = {}) {
+    return this._run(async () => ({ ok: true, ...(await this.api.answer({ question, ids, to, today: localDay() })) }));
   }
 
   async thread(threadId) {
