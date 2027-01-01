@@ -28,11 +28,18 @@ describe('tunnel-config', () => {
     const texts = ['a', 'b'].map((c) => c.repeat(200000));
     await writeConfig(file, texts[0]);
     let done = false;
-    const writes = (async () => { for (let i = 0; i < 60; i++) await writeConfig(file, texts[i % 2]); done = true; })();
+    const writes = (async () => { for (let i = 0; i < 60; i++) await writeConfig(file, texts[i % 2]); })().finally(() => { done = true; });
+    const seen = new Set();
     let reads = 0;
-    while (!done) { const t = await fs.readFile(file, 'utf8').catch((err) => err.code); assert.ok(texts.includes(t), `${String(t).length} characters`); reads++; }
+    while (!done) {
+      const t = await fs.readFile(file, 'utf8').catch((err) => err.code);
+      seen.add(texts.includes(t) ? 'whole' : `${t.length} characters: ${t.slice(0, 12)}`);
+      reads++;
+      await new Promise((r) => { setTimeout(r, 1); });
+    }
     await writes;
-    assert.ok(reads > 10);
+    assert.deepEqual([...seen], ['whole']);
+    assert.ok(reads > 5, `${reads}`);
   });
 
   it('at the same time: one after the other, the last one stays', async () => {
@@ -55,5 +62,9 @@ describe('tunnel-config', () => {
     t.mock.method(fs, 'rename', (...a) => (refused-- > 0 ? Promise.reject(Object.assign(new Error('held'), { code: 'EPERM' })) : real(...a)));
     await writeConfig(file, 'two');
     assert.equal(await readConfig(file), 'two');
+    refused = Infinity; // and does not let go of it
+    await writeConfig(file, 'three');
+    assert.equal(await readConfig(file), 'three');
+    assert.deepEqual(await fs.readdir(path.dirname(file)), ['gc.conf']);
   });
 });

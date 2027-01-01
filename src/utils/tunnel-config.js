@@ -12,7 +12,8 @@
 const fs = require('fs').promises;
 const path = require('path');
 
-const RETRY_MS = [20, 50, 100, 250, 500]; // Windows: somebody (a virus scanner) has the file open for a moment
+// Windows does not replace a file somebody has open (the kill switch reading it, a virus scanner): that takes a moment only
+const RETRY_MS = [2, 5, 10, 20, 50, 100, 250, 500];
 const HELD = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
 async function patient(fn) {
@@ -41,7 +42,14 @@ const writeConfig = (file, text) => inTurn(async () => {
       await h.writeFile(text);
       await h.sync();
     } finally { await h.close(); }
-    await patient(() => fs.rename(fresh, file));
+    try {
+      await patient(() => fs.rename(fresh, file));
+    } catch (err) {
+      if (!HELD.has(err.code)) throw err;
+      // held for longer than that: written in place, or the connect would fail
+      await fs.writeFile(file, text, { mode: 0o600 });
+      await fs.rm(fresh, { force: true });
+    }
   } catch (err) {
     await fs.rm(fresh, { force: true }).catch(() => {});
     throw err;
