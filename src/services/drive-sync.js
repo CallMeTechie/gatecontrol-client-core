@@ -72,6 +72,10 @@
  *   (the time travel's file stays as an older version), files it moved into
  *   the trash that the PC still has go up again; files it brought back that
  *   the PC does not have stay in Drive (like anything only in Drive).
+ * - Drive on an older state (a backup was put back on the server; Drive 1.37.4: `reset` in the change log): noted in the
+ *   state first (`older`), then both sides are compared anew by content. Nothing is deleted, neither here nor in Drive: what
+ *   Drive does not know any more goes up again, what came back there comes ("Abgleichen"), two versions both stay (a conflict
+ *   copy; "Nur sichern": the older one as a version). Many files: asked first (`older` in the status).
  * - Control: pause all / a folder, upload / download limit (KB/s, shared by
  *   every transfer of a direction), "nur im Heimnetz" (networks marked as
  *   home: utils/drive-sync.js localNetworks + fingerprints), "nur mit VPN".
@@ -387,7 +391,7 @@ class DriveSync extends EventEmitter {
     this._states.set(f.id, freshState(more.scope || f.scope));
     await this._writeState(f.id);
     Object.assign(f, { ...more, moved: null, told: null, adopted: true });
-    Object.assign(this._runtime(f.id), { confirm: null, suspect: null, allowDeletes: false, allowSuspect: false, dirty: true });
+    Object.assign(this._runtime(f.id), { confirm: null, suspect: null, older: null, allowDeletes: false, allowSuspect: false, allowOlder: false, dirty: true });
     this._save();
   }
 
@@ -455,7 +459,7 @@ class DriveSync extends EventEmitter {
       this._rt.set(id, {
         state: fresh ? 'syncing' : 'idle', reason: fresh ? 'queued' : null, dirty: true, total: 0, done: 0, current: null, failed: 0, failure: null, blocked: 0, blockedName: null,
         confirm: null, asks: null, allowDeletes: false, restore: false, files: null, bytes: null, skipped: 0, named: [], apart: [], waits: 0, pendingDeletes: 0, pendingUntil: null,
-        conflicts: 0, watching: false, suspect: null, allowSuspect: false, held: 0, timeTravel: 0,
+        conflicts: 0, watching: false, suspect: null, allowSuspect: false, older: null, allowOlder: false, held: 0, timeTravel: 0,
       });
     }
     return this._rt.get(id);
@@ -516,7 +520,7 @@ class DriveSync extends EventEmitter {
     this._queue.clear();
     this._states.clear();
     this._guard = null;
-    for (const rt of this._rt.values()) { rt.confirm = null; rt.allowDeletes = false; rt.restore = false; rt.suspect = null; rt.allowSuspect = false; }
+    for (const rt of this._rt.values()) { rt.confirm = null; rt.allowDeletes = false; rt.restore = false; rt.suspect = null; rt.allowSuspect = false; rt.older = null; rt.allowOlder = false; }
     this._device = { id: null };
     this._meAt = 0;
     this._emit(true);
@@ -562,7 +566,7 @@ class DriveSync extends EventEmitter {
     const belongs = this._belongs(f);
     let state = rt.state;
     let reason = rt.reason;
-    if (belongs.reason) { state = 'error'; reason = belongs.reason; } else if (!belongs.ok) { state = 'waiting'; reason = 'offline'; } else if (this._isLocked()) { state = 'locked'; reason = 'guard_locked'; } else if (f.paused || this._cfg.settings.paused) { if (state !== 'syncing') { state = 'paused'; reason = this._cfg.settings.paused ? 'all' : 'folder'; } } else if (rt.suspect) { state = 'confirm'; reason = 'suspect'; } else if (rt.confirm) { state = 'confirm'; reason = 'mass_delete'; }
+    if (belongs.reason) { state = 'error'; reason = belongs.reason; } else if (!belongs.ok) { state = 'waiting'; reason = 'offline'; } else if (this._isLocked()) { state = 'locked'; reason = 'guard_locked'; } else if (f.paused || this._cfg.settings.paused) { if (state !== 'syncing') { state = 'paused'; reason = this._cfg.settings.paused ? 'all' : 'folder'; } } else if (rt.suspect) { state = 'confirm'; reason = 'suspect'; } else if (rt.older) { state = 'confirm'; reason = 'older'; } else if (rt.confirm) { state = 'confirm'; reason = 'mass_delete'; }
     return {
       id: f.id,
       path: f.path,
@@ -583,6 +587,7 @@ class DriveSync extends EventEmitter {
       confirm: rt.confirm ? { ...rt.confirm } : null,
       // "ungewöhnliche Änderungen": { count, sample, why: 'entropy' | 'extension' }
       suspect: rt.suspect ? { ...rt.suspect, sample: rt.suspect.sample.slice() } : null,
+      older: rt.older ? { ...rt.older } : null,
       files: rt.files,
       bytes: rt.bytes,
       // what is left out; of these the ones whose name does not go on the other side (the first few)
@@ -821,6 +826,23 @@ class DriveSync extends EventEmitter {
     rt.allowSuspect = true;
     this._emit(true);
     this.sync(id, { full: true });
+    return this.status();
+  }
+
+  /** The answer to "Drive is on an older state": 'go' (compare and bring over what is missing) | 'keep' (the folder stays paused). */
+  confirmOlder(id, decision) {
+    const f = this._folder(id);
+    const rt = f && this._rt.get(id);
+    if (!f || !rt || !rt.older) throw new DriveError('nothing to confirm', { code: 'not_found' });
+    if (decision !== 'go' && decision !== 'keep') throw new DriveError('invalid decision', { code: 'invalid' });
+    rt.older = null;
+    rt.allowOlder = decision === 'go';
+    if (decision === 'keep') {
+      f.paused = true;
+      this._save();
+    }
+    this._emit(true);
+    if (decision === 'go') this.sync(id, { full: true });
     return this.status();
   }
 
@@ -1167,7 +1189,7 @@ class DriveSync extends EventEmitter {
       ctx.geo = typeof this.api.geoAllowed === 'function' ? await this.api.geoAllowed().catch(() => false) : false;
       await this._ensureTarget(ctx);
       const touched = await this._pullRemote(ctx);
-      if (q.remote && !q.full && !touched && !rt.dirty && rt.watching && !f.undo && !st.undo && !Object.keys(st.owed).length && st.base && Object.keys(st.base).length) {
+      if (q.remote && !q.full && !touched && !rt.dirty && rt.watching && !f.undo && !st.undo && !st.older && !Object.keys(st.owed).length && st.base && Object.keys(st.base).length) {
         rt.state = 'idle';
         rt.reason = null;
         return;
@@ -1175,6 +1197,7 @@ class DriveSync extends EventEmitter {
       rt.dirty = false;
       await this._reconcile(ctx);
       await this._expirePending(ctx);
+      if (ctx.sent) st.top = (await this.api.me()).latest || null;
       f.lastSyncAt = this.now();
       st.lastSyncAt = f.lastSyncAt;
       if (!rt.failed && !ctx.deferred && !ctx.noRoom) f.adopted = false;
@@ -1415,10 +1438,13 @@ class DriveSync extends EventEmitter {
       st.cursor = cursor;
       return true;
     }
+    // what went up after the last look at the log: was it put back since?
+    if (st.top > st.cursor && (await this.api.changes(st.top, { limit: 1 })).reset) return this._pullAnew(ctx);
     let touched = false;
     for (let round = 0; round < 200; round++) {
       const page = await this.api.changes(st.cursor, { limit: 1000 });
       const r = S.applyChanges(st.tree, st.rootId, page.changes);
+      if (page.reset) return this._pullAnew(ctx);
       if (r.rootGone) {
         st.tree = null;
         st.cursor = null;
@@ -1433,6 +1459,14 @@ class DriveSync extends EventEmitter {
       if (!page.more) break;
     }
     return touched;
+  }
+
+  /** Drive is on an older state: noted before the position in the log moves on (Drive says it only to the old one). */
+  async _pullAnew(ctx) {
+    Object.assign(ctx.st, { older: true, tree: null, cursor: null, top: null });
+    await this._writeState(ctx.f.id);
+    this.log.warn('Drive sync: Drive is on an older state (a backup was put back) – both sides are compared anew');
+    return this._pullRemote(ctx);
   }
 
   /** Every node below `rootId` → tree. */
@@ -1748,6 +1782,7 @@ class DriveSync extends EventEmitter {
       await this._fetchUndo(ctx);
       ({ local, unread } = await this._scanLocal(ctx));
     }
+    if (st.older) await this._compareAnew(ctx, local);
     // Moves first (as moves: nothing is uploaded or downloaded again)
     for (let round = 0; round < 50; round++) {
       const v = this._views(ctx, local, unread);
@@ -1772,6 +1807,7 @@ class DriveSync extends EventEmitter {
     const reassert = f.mode === 'backup' && st.reassert === true;
     const p = S.plan({ mode: f.mode, base: v.base, local: v.local, remote: v.remote, restoreDeleted: rt.restore, reassert, owed: v.owed, keep: v.keep });
     let actions = p.actions;
+    if (st.older && !(await this._olderGoes(ctx, actions, v))) return;
     const isDelete = (a) => a.op === 'trashRemote' || (a.op === 'pendingDelete' && !st.pending[a.key]);
     const deletes = actions.filter(isDelete).reduce((n, a) => n + (a.files || 0), 0);
     // The same guard the other way: many files gone in Drive at once (or a Drive answer that lost a
@@ -1888,6 +1924,44 @@ class DriveSync extends EventEmitter {
     }
     rt.pendingDeletes = Object.keys(st.pending).length;
     if (reassert && !rt.failed) st.reassert = false;
+  }
+
+  /** Drive is on an older state: what was agreed with the newer one goes, also the deletes that were to follow. */
+  async _compareAnew(ctx, local) {
+    const { st } = ctx;
+    st.base = S.stillAgreed(st.base, local, S.remoteByPath(st.tree, st.rootId));
+    for (const p of Object.values(st.pending)) {
+      if (!p.server || !p.nodeId) continue;
+      try { await this.api.unmark(p.nodeId); } catch (err) { if (!(err && err.status === 404)) throw err; }
+    }
+    st.pending = {};
+    st.parted = Object.fromEntries(Object.entries(st.parted).filter(([k]) => st.base[k]));
+  }
+
+  /** Few files: they go at once. Many: the person is asked, and until then nothing moves. → go on with the run? */
+  async _olderGoes(ctx, actions, v) {
+    const { st, rt } = ctx;
+    const n = { up: 0, down: 0, both: 0 };
+    for (const a of actions) {
+      if (a.op === 'upload') n.up++;
+      if (a.op === 'download') n.down++;
+      if (a.op !== 'merge') continue;
+      const l = v.local.get(a.key);
+      const same = l && l.size === a.size && a.sha256 && (await this._hash(ctx, this._abs(ctx, a.path), l.size).catch(() => null)) === a.sha256;
+      if (!same) n.both++;
+    }
+    const total = new Set([...v.local, ...v.remote].filter(([, x]) => !x.dir).map(([k]) => k)).size;
+    if (!rt.allowOlder && S.massDelete(n.up + n.down + n.both, total)) {
+      rt.older = { ...n, total };
+      rt.total = 0;
+      rt.done = 0;
+      this.log.info(`Drive sync: after the older state of Drive ${n.up} files would go up, ${n.down} come down, ${n.both} exist twice — waiting for the person`);
+      return false;
+    }
+    rt.older = null;
+    rt.allowOlder = false;
+    st.older = false;
+    return true;
   }
 
   /** Bytes free where the folder lies, or null (unknown, or a drive that does not answer). */
@@ -2180,6 +2254,7 @@ class DriveSync extends EventEmitter {
       this._sameArea(ctx, await this.api.node(body.parentId).catch((err) => { if (err && err.status === 404) return null; throw err; }));
       ctx.into.set(body.parentId, this.now());
     }
+    ctx.sent = true;
     return this.api.commit(body);
   }
 
@@ -2652,7 +2727,7 @@ class DriveSync extends EventEmitter {
 const hash16 = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 16);
 
 function freshState(scope) {
-  return { v: 1, scope: scope || null, rootId: null, cursor: null, tree: null, base: {}, pending: {}, quarantine: {}, owed: {}, unseen: [], parted: {}, outside: [], undo: false, asked: false, place: null, lastSyncAt: null, reassert: false };
+  return { v: 1, scope: scope || null, rootId: null, cursor: null, tree: null, base: {}, pending: {}, quarantine: {}, owed: {}, unseen: [], parted: {}, outside: [], undo: false, asked: false, place: null, lastSyncAt: null, reassert: false, older: false, top: null };
 }
 
 /** A short name of a question: which files it is about, on which side they were deleted. */
@@ -2675,6 +2750,8 @@ function parseState(raw) {
   st.cursor = drive.count(raw.cursor);
   st.lastSyncAt = drive.msOf(raw.lastSyncAt);
   st.reassert = raw.reassert === true;
+  st.older = raw.older === true;
+  st.top = drive.count(raw.top);
   st.undo = raw.undo === true;
   st.asked = raw.asked === true;
   st.place = typeof raw.place === 'string' && /^\d{1,20}:\d{1,20}$/.test(raw.place) ? raw.place : null;

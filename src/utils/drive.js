@@ -491,7 +491,8 @@ function normalizeChanges(raw) {
   }).filter(Boolean);
   changes.sort((a, b) => a.seq - b.seq);
   const last = changes.length ? changes[changes.length - 1].seq : 0;
-  return { changes, next: Math.max(count(r.next) || 0, last), more: bool(r.more) };
+  // reset (Drive 1.37.4): the server was put back to an older backup since `since`: what was agreed until then does not hold
+  return { changes, next: Math.max(count(r.next) || 0, last), more: bool(r.more), reset: r.reset === true };
 }
 
 /**
