@@ -9,7 +9,6 @@
   "netsh interface ip set dns gatecontrol0 static 10.8.0.1",
   "netsh interface ip add dns gatecontrol0 10.8.0.2 index=2",
   "ipconfig /flushdns",
-  "lookup vpn.example.com",
   "powershell -NoProfile -NonInteractive -Command $env:PSModulePath = \"$PSHOME\\Modules\"; $r = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1; \"$($r.NextHop)|$($r.InterfaceIndex)\"",
   "netsh interface ip add route 203.0.113.10/32 interface=12 nexthop=192.0.2.1 metric=1",
   "netsh interface ip add route 0.0.0.0/0 gatecontrol0 10.8.0.5 metric=5"
@@ -24,7 +23,6 @@
   "netsh interface ip set dns gatecontrol0 static 10.8.0.1",
   "netsh interface ip add dns gatecontrol0 10.8.0.2 index=2",
   "ipconfig /flushdns",
-  "lookup vpn.example.com",
   "powershell -NoProfile -NonInteractive -Command $env:PSModulePath = \"$PSHOME\\Modules\"; $r = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1; \"$($r.NextHop)|$($r.InterfaceIndex)\"",
   "netsh interface ip add route 203.0.113.10/32 interface=12 nexthop=192.0.2.1 metric=1",
   "netsh interface ip add route 0.0.0.0/0 gatecontrol0 10.8.0.5 metric=5"

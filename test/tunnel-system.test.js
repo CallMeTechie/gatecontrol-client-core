@@ -32,9 +32,9 @@ describe('tunnel through src/system', () => {
   it('answers: fixed codes, the reason as text; an order carries nothing', async () => {
     let text = CONFIG;
     const t = make({ config: () => text });
-    assert.deepEqual(await t.state(), { ok: true, up: false });
+    assert.deepEqual(await t.state(), { ok: true, up: false, onlyOldAddress: false });
     assert.deepEqual(await t.connect(), { ok: true });
-    assert.deepEqual(await t.state(), { ok: true, up: true });
+    assert.deepEqual(await t.state(), { ok: true, up: true, onlyOldAddress: false });
     assert.deepEqual(await t.disconnect(), { ok: true });
     assert.deepEqual(await t.stats(), { ok: true, stats: null });
     fake.fails.add('WireGuardCreateAdapter');
@@ -62,7 +62,7 @@ describe('tunnel through src/system', () => {
       const t = make({ config: () => text });
       const a = await t.connect();
       assert.deepEqual([a.ok, a.code], [false, 'bad_config'], text);
-      assert.deepEqual(await t.state(), { ok: true, up: false });
+      assert.deepEqual(await t.state(), { ok: true, up: false, onlyOldAddress: false });
       assert.equal((await t.stats()).stats, null);
       const count = (name) => fake.log.filter((l) => l.startsWith(name)).length;
       assert.equal(count('WireGuardCreateAdapter'), count('WireGuardCloseAdapter'), 'the adapter is closed');
@@ -92,7 +92,7 @@ describe('tunnel through src/system', () => {
     }
 
     it('disconnect ends a connect that waits for a name, at once and at every place', async () => {
-      for (const n of [1, 2]) {
+      for (const n of [1]) { // the route takes the address the adapter has: the name is asked for once
         fake.log.length = 0;
         const h = hold(n);
         const t = make({ config: () => NAMED });
@@ -103,7 +103,7 @@ describe('tunnel through src/system', () => {
         assert.ok(Date.now() - began < 1000, 'the name is not waited for');
         const a = await connecting;
         assert.deepEqual([a.ok, a.code], [false, 'aborted']);
-        assert.deepEqual(await t.state(), { ok: true, up: false });
+        assert.deepEqual(await t.state(), { ok: true, up: false, onlyOldAddress: false });
         const done = () => fake.log.filter((l) => !l.startsWith('lookup')).length;
         const after = done();
         h.release();
@@ -154,7 +154,7 @@ describe('tunnel through src/system', () => {
     it('a connect ended by disconnect leaves no warnings in the log', async () => {
       const warned = [];
       const t = createSystem({ edition: 'pro', resourcesPath: '/x/resources', source: { config: () => NAMED }, log: { info() {}, debug() {}, warn: (m) => warned.push(m), error: (m) => warned.push(m) } }).tunnel;
-      for (const n of [1, 2]) {
+      for (const n of [1]) {
         const h = hold(n);
         const connecting = t.connect();
         await h.asked;

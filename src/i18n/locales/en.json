@@ -133,6 +133,7 @@
   },
   "notify": {
     "noHandshake": "The VPN server does not answer. Try again in a moment.",
+    "oldAddress": "The VPN server does not answer. While the kill switch blocks, GateControl only knows its previous address. If the server has moved, cancel and connect again.",
     "noConfig": "The server cannot be reached right now, and no VPN is set up on this PC yet. Try again later.",
     "connected": "VPN connected",
     "disconnected": "VPN disconnected",

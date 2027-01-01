@@ -13,6 +13,7 @@
 
 const koffi = require('koffi');
 const path = require('path');
+const dgram = require('dgram');
 const dns = require('dns').promises;
 const { execFile } = require('child_process');
 const { promisify } = require('util');
@@ -23,6 +24,7 @@ const execFileAsync = promisify(execFile);
 const { validateIp, validateCidr, validateInt, validateIfaceName, IPV4_RE } = require('../utils/validation');
 const { validateWgConfig } = require('@callmetechie/gatecontrol-config-hash');
 const tunnelConfig = require('../utils/tunnel-config');
+const ServerAddress = require('./server-address');
 
 // Ein hängendes Programm darf Verbinden und Trennen nicht aufhalten.
 const PROGRAM_TIMEOUT_MS = 30000;
@@ -71,6 +73,21 @@ const WG_PEER_SIZE = 136;
 // WireGuardAllowedIP: Address(16) + AddressFamily(2) + Cidr(1) + pad(1) + Flags(4) = 24
 const WG_ALLOWED_IP_SIZE = 24;
 
+/** Eine IPv4-Adresse, die durch den Tunnel geht, nicht die eigene: am liebsten im Netz der eigenen. → string | null */
+function addressInside(allowedIps, own) {
+  const num = (ip) => ip.split('.').reduce((n, part) => n * 256 + Number(part), 0);
+  const text = (n) => [24, 16, 8, 0].map((s) => Math.floor(n / 2 ** s) % 256).join('.');
+  const me = String(own || '').split(',')[0].trim().split('/')[0];
+  const nets = String(allowedIps || '').split(',').map((s) => s.trim().split('/')).filter(([ip]) => IPV4_RE.test(ip))
+    .map(([ip, bits = '32']) => { const size = 2 ** (32 - Number(bits)); return { from: Math.floor(num(ip) / size) * size, size }; });
+  const inside = (n) => nets.some((net) => n >= net.from && n < net.from + net.size);
+  const mine = IPV4_RE.test(me) ? num(me) : null;
+  const near = mine === null ? [] : [Math.floor(mine / 256) * 256 + 1, Math.floor(mine / 256) * 256 + 2].filter(inside);
+  const any = nets.flatMap((net) => (net.size === 1 ? [net.from] : [net.from + 1, net.from + 2]));
+  const found = [...near, ...any].find((n) => n !== mine);
+  return found === undefined ? null : text(found);
+}
+
 class WireGuardNative {
   /**
    * @param {object} log - electron-log compatible logger
@@ -78,6 +95,7 @@ class WireGuardNative {
    * @param {string} [options.resourcesPath] - Path to directory containing bin/wireguard.dll.
    *   If not provided, falls back to Electron's app.isPackaged detection,
    *   then to the core package's own resources/ directory.
+   * @param {object} [options.addresses] - ServerAddress (server-address.js), shared with the kill switch
    */
   constructor(log, options = {}) {
     this.log = log;
@@ -89,6 +107,7 @@ class WireGuardNative {
     this._turn = null;               // das laufende Verbinden
 
     this._resourcesPath = options.resourcesPath || null;
+    this._addresses = options.addresses || new ServerAddress({ log });
     this._loadLibrary();
   }
 
@@ -236,8 +255,9 @@ class WireGuardNative {
     // Resolve hostname to IP if not already an IPv4 address
     if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
       try {
-        const { address } = await this._wait(() => dns.lookup(host, { family: 4 }));
+        const address = await this._wait(() => this._addresses.choose(host));
         this.log.info(`Endpoint resolved: ${host} -> ${address}`);
+        this._serverIp = { host, address };
         host = address;
       } catch (err) {
         this._complain('error', err, `DNS resolution failed for ${host}: ${err.message}`);
@@ -542,6 +562,7 @@ class WireGuardNative {
 
   /** Der Adapter ist da: Konfiguration setzen, einschalten, Adresse, DNS und Routen. */
   async _bringUp(parsed, splitTunnelRoutes) {
+    this._serverIp = null;
     let configBuffer;
     try {
       configBuffer = await this._buildConfigBuffer(parsed);
@@ -565,6 +586,24 @@ class WireGuardNative {
     }
 
     await this._configureNetwork(parsed, splitTunnelRoutes);
+    this._firstPacket(parsed);
+  }
+
+  /**
+   * WireGuard fragt den Server erst, wenn etwas durch den Tunnel will. Ohne PersistentKeepalive kann das dauern, und bis dahin
+   * sähe es aus, als antworte er nicht. Deshalb ein leeres Paket an eine Adresse im VPN; ob sie jemandem gehört, ist gleich.
+   */
+  _firstPacket(parsed) {
+    const peer = parsed.peers[0];
+    if (parseInt(peer.PersistentKeepalive || '0', 10) > 0) return;
+    const to = addressInside(peer.AllowedIPs, parsed.address);
+    if (!to) return;
+    const socket = dgram.createSocket('udp4');
+    const close = () => { try { socket.close(); } catch { /* schon zu */ } };
+    socket.on('error', close);
+    socket.send(Buffer.alloc(1), 9, to, () => {}); // 9: discard
+    // noch einmal, falls die Route gerade erst entsteht; dann wiederholt WireGuard selbst
+    setTimeout(() => { try { socket.send(Buffer.alloc(1), 9, to, close); } catch { /* schon zu */ } }, 1500).unref?.();
   }
 
   /**
@@ -628,7 +667,8 @@ class WireGuardNative {
           // Hostname → DNS-Resolution (wie _encodeEndpoint)
           if (!IPV4_RE.test(endpointIP)) {
             try {
-              const { address } = await this._wait(() => dns.lookup(endpointIP, { family: 4 }));
+              if (!this._serverIp || this._serverIp.host !== endpointIP) throw new Error('no address');
+              const { address } = this._serverIp; // the one the adapter has
               this.log.info(`Endpoint resolved for route: ${endpointIP} -> ${address}`);
               endpointIP = address;
             } catch (err) {
@@ -852,7 +892,9 @@ class WireGuardNative {
       if (!result) return null;
 
       const actualSize = sizePtr.readUInt32LE(0);
-      return this._parseConfigBuffer(buf.subarray(0, actualSize));
+      const stats = this._parseConfigBuffer(buf.subarray(0, actualSize));
+      if (stats && stats.handshake && this._serverIp) await this._addresses.answered();
+      return stats;
     } catch (err) {
       this.log.debug('Stats query failed:', err.message);
       return null;
@@ -982,3 +1024,4 @@ class WireGuardNative {
 }
 
 module.exports = WireGuardNative;
+module.exports.addressInside = addressInside;

@@ -133,6 +133,7 @@
   },
   "notify": {
     "noHandshake": "Der VPN-Server antwortet nicht. Versuch es gleich noch einmal.",
+    "oldAddress": "Der VPN-Server antwortet nicht. Solange der Kill-Switch sperrt, kennt GateControl nur seine bisherige Adresse. Ist der Server umgezogen, hilft es, abzubrechen und neu zu verbinden.",
     "noConfig": "Der Server ist gerade nicht erreichbar, und auf diesem PC ist noch kein VPN eingerichtet. Versuch es später noch einmal.",
     "connected": "VPN verbunden",
     "disconnected": "VPN getrennt",

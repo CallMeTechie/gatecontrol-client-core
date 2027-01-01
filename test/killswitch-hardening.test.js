@@ -322,7 +322,7 @@ describe('KillSwitch input validation', () => {
     fs.writeFileSync(configPath, CONFIG.replace('203.0.113.10:51820', 'vpn.example.com:51820'));
     const fw = new FakeFirewall(USER_POLICY);
     const ks = makeKs(fw, { dnsLookup: async () => [{ address: '1.2.3.4 remoteip=any', family: 4 }] });
-    await assert.rejects(ks.enable(configPath), /Ungültige IP/);
+    await assert.rejects(ks.enable(configPath), /DNS-Auflösung/);
     assert.ok(!fw.calls.some(c => c[2] === 'add'));
   });
 

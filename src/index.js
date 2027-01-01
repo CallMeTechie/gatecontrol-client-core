@@ -141,6 +141,7 @@ const { registerBaseHandlers, applyPolicyToStore } = require('./ipc/base-handler
 const { setupAppLifecycle } = require('./lifecycle/app-events');
 const { recoverKillSwitch } = require('./lifecycle/killswitch-startup');
 const { createConnectionFlow, inOrder } = require('./lifecycle/connection-flow');
+const { createAutoConnect } = require('./lifecycle/auto-connect');
 
 // ── Preload ─────────────────────────────────────────────────
 const { createBridgeApi, createSubscriber, createMediaBridge } = require('./preload/bridge');
@@ -299,6 +300,7 @@ module.exports = {
   setupAppLifecycle,
   recoverKillSwitch,
   createConnectionFlow,
+  createAutoConnect,
   inOrder,
 
   // Preload

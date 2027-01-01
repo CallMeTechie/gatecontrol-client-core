@@ -179,6 +179,18 @@ describe('wireguard.dll on Windows: a tunnel, and the driver after an update', {
     assert.equal(await wg.isConnected(), false);
   });
 
+  it('a configuration without PersistentKeepalive: the server is asked all the same', async () => {
+    const p = await peer(2);
+    const config = fs.readFileSync(p.configPath, 'utf8').replace(/^PersistentKeepalive.*$/m, '');
+    const wg = new TunnelControl(createSystem({ edition: 'pro', resourcesPath: NEW, source: { config: () => config } }).tunnel);
+    try {
+      await wg.connect();
+      assert.equal(await waitForHandshake(() => wg.getStats(), { timeoutMs: 10000 }), true, 'handshake');
+    } finally {
+      await wg.disconnect();
+    }
+  });
+
   it('a connect that fails, and one that is ended by disconnect: nothing is left, the next one works', async () => {
     const p = await peer(2);
     const good = fs.readFileSync(p.configPath, 'utf8');

@@ -37,7 +37,7 @@
  *   system.tunnel       the WireGuard tunnel: adapter, address, DNS, routes; wireguard-native.js
  *     connect()                     → { ok }   the configuration and the networks for the tunnel: from the source
  *     disconnect()                  → { ok }
- *     state()                       → { ok, up }
+ *     state()                       → { ok, up, onlyOldAddress }   the name of the server could not be resolved for the last connect
  *     stats()                       → { ok, stats: { connected, endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } | null }
  *                                     no keys
  *     codes: off (no configuration) · source · bad_config · dll (not there) · adapter · aborted; with `detail`, a text
@@ -86,6 +86,7 @@ const { area } = require('./area');
 const DnsPolicy = require('./dns-policy');
 const GateDropFirewall = require('./gatedrop-firewall');
 const LanRoute = require('./lan-route');
+const ServerAddress = require('./server-address');
 
 /**
  * What the source says; null when it has nothing. An error of it gets a code of its own; its text (it may name a path) goes
@@ -156,8 +157,8 @@ function later(make) {
   return () => { made = made || make(); return made; };
 }
 
-function killSwitch(log, edition, source, parts) {
-  const service = later(() => new (require('./killswitch'))(log || quiet, { edition, ...parts }));
+function killSwitch(log, edition, source, addresses, parts) {
+  const service = later(() => new (require('./killswitch'))(log || quiet, { edition, ...(parts && parts.dnsLookup ? {} : { addresses }), ...parts }));
   const codes = ['off', 'source', 'bad_config', 'endpoint', 'firewall'];
   const answer = (run) => async (order) => {
     const ks = service();
@@ -180,8 +181,8 @@ function killSwitch(log, edition, source, parts) {
   });
 }
 
-function tunnel(log, resourcesPath, source) {
-  const service = later(() => new (require('./wireguard-native'))(log || quiet, { resourcesPath }));
+function tunnel(log, resourcesPath, source, addresses) {
+  const service = later(() => new (require('./wireguard-native'))(log || quiet, { resourcesPath, addresses }));
   const codes = ['off', 'source', 'bad_config', 'dll', 'adapter', 'aborted'];
   const answer = (run) => async () => {
     try {
@@ -196,7 +197,7 @@ function tunnel(log, resourcesPath, source) {
     orders: {
       connect: { codes, run: answer(async (wg) => { await wg.connect(() => ask(source, 'config', log), () => ask(source, 'split', log)); }) },
       disconnect: { codes, run: answer(async (wg) => { await wg.disconnect(); }) },
-      state: { codes, run: answer(async (wg) => ({ up: await wg.isConnected() })) },
+      state: { codes, run: answer(async (wg) => ({ up: await wg.isConnected(), onlyOldAddress: addresses.onlyOld })) },
       stats: {
         codes,
         run: answer(async (wg) => {
@@ -335,12 +336,13 @@ function update(log, edition, source, publicKey, parts) {
  */
 function createSystem({ log = null, edition, exePath = process.execPath, resourcesPath, publicKey, source = {}, parts = {} } = {}) {
   editions.getEdition(edition);
+  const addresses = new ServerAddress({ log: log || quiet });
   return Object.freeze({
     lanRoute: lanRoute(log, parts.lanRoute),
     gatedrop: gatedrop(log, edition, exePath, parts.gatedrop),
     names: names(log, source, parts.names),
-    killSwitch: killSwitch(log, edition, source, parts.killSwitch),
-    tunnel: tunnel(log, resourcesPath, source),
+    killSwitch: killSwitch(log, edition, source, addresses, parts.killSwitch),
+    tunnel: tunnel(log, resourcesPath, source, addresses),
     remoteDesktop: remoteDesktop(log, edition, source, parts.remoteDesktop),
     update: update(log, edition, source, publicKey, parts.update),
   });
