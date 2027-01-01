@@ -16,8 +16,9 @@
  */
 
 class ConnectionMonitor {
-  constructor({ interval, onDisconnect, onPeerDisabled, onStats, onSupportBundleRequest, wgService, apiClient, log }) {
+  constructor({ interval, isConnecting = null, onDisconnect, onPeerDisabled, onStats, onSupportBundleRequest, wgService, apiClient, log }) {
     this.interval = interval || 30000;
+    this.isConnecting = isConnecting; // () => boolean: a connect or reconnect is under way
     this.onDisconnect = onDisconnect;
     this.onPeerDisabled = onPeerDisabled;
     this.onStats = onStats;
@@ -38,6 +39,7 @@ class ConnectionMonitor {
     this._peerCheckEveryN = 2; // Check peer status every Nth cycle
     this._peerCheckMinMs = null; // set while push delivers the peer state
     this._lastPeerCheck = 0;
+    this._peerAsking = false;
   }
 
   /**
@@ -65,11 +67,12 @@ class ConnectionMonitor {
 
   /**
    * The server disabled this peer (peer-info or push). Stops monitoring and
-   * calls onPeerDisabled once — only while the tunnel is monitored.
+   * calls onPeerDisabled once — only while the tunnel is monitored or being
+   * connected (the monitor stands still then, the connect has to end).
    * @returns {boolean} true when the handler ran
    */
   peerDisabled(peerInfo = {}) {
-    if (!this.running || !this.onPeerDisabled) return false;
+    if (!this.onPeerDisabled || !(this.running || (this.isConnecting && this.isConnecting()))) return false;
     this.log.warn('Peer is disabled on server — triggering disconnect');
     this.stop();
     try {
@@ -191,9 +194,11 @@ class ConnectionMonitor {
       this._peerCheckCounter++;
       if (this._peerCheckCounter < this._peerCheckEveryN) return;
     }
+    if (this._peerAsking) return;
     this._peerCheckCounter = 0;
     this._lastPeerCheck = Date.now();
 
+    this._peerAsking = true;
     try {
       const peerInfo = await this.apiClient.getPeerInfo();
       this.supportBundleRequest(this.apiClient.supportBundleRequest || null);
@@ -203,6 +208,8 @@ class ConnectionMonitor {
       }
     } catch (err) {
       this.log.debug('Peer status check failed:', err.message);
+    } finally {
+      this._peerAsking = false;
     }
   }
 
@@ -216,6 +223,10 @@ class ConnectionMonitor {
     if (this.onStats) {
       this.onStats({ connected: false });
     }
+
+    // Kommt vom Server keine Antwort durch den Tunnel, kann das Gerät gesperrt sein: fragen wie sonst auch, ohne darauf zu
+    // warten. Kommt die Antwort erst beim Neuverbinden, gilt sie auch dort (peerDisabled).
+    this._checkPeerStatus();
 
     if (this.failCount >= this.maxFailures) {
       this.log.error('Max failures reached, triggering reconnect');

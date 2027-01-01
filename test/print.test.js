@@ -451,7 +451,7 @@ describe('PrintService: printing', () => {
     assert.equal(api.calls.filter((c) => c[1] === 'overview').length, n + 1);
     assert.deepEqual(s.sources(), { ok: true, ids: ['n1'] });
     assert.deepEqual(store.get('printSources'), [{ jobId: 'n1', scope: 'https://gc.example', kind: 'pc', path: path.join(tmp, 'Stromrechnung.pdf') }]);
-    assert.ok(!JSON.stringify(store.get('printSources')).includes('key'));
+    assert.ok(!JSON.stringify(store.get('printSources')).includes('"key"'));
   });
 
   it('several files: one after the other, each a job with the same options', async () => {

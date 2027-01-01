@@ -1,0 +1,230 @@
+'use strict';
+
+/**
+ * GateControl – connecting, reconnecting and disconnecting as one flow for both apps (no Electron, tested)
+ *
+ * Connecting takes many steps, and the person, the server (device blocked) or an update can disconnect between any two of them.
+ * Every connect is a run of its own; disconnect() makes all runs so far out of date. An outdated run ends at its next step: it
+ * starts nothing more, sets nothing and says nothing – the disconnect does. A connect that comes meanwhile waits for it.
+ *
+ *   const flow = createConnectionFlow({ log, tunnel, killSwitch, verify, reconnectDelay });
+ *
+ *   await flow.disconnect(async () => …)     ends the run under way at once; then the app's own steps, one disconnect after the other
+ *   await flow.connect({ prepare, connected, failed })    → is it connected? false is no error: failed() or a disconnect
+ *                                            said why. A run under way is joined; while the connection is being restored,
+ *                                            the next attempt begins at once (after the one that runs)
+ *   await flow.reconnect({ started, connected, failed })  the connection was lost: up to maxRetries times, with pauses. Nothing
+ *                                            happens when there is none any more (a check that was still under way says so late)
+ *   await flow.restart(async () => …, { prepare, … })     disconnect, then connect – unless somebody disconnects meanwhile
+ *   flow.up                                  the tunnel is there; a connect that fails before it touches the tunnel leaves it so
+ *   flow.busy                                a run is under way
+ *   flow.reconnecting                        … to restore a lost connection
+ *   flow.stops                               how often disconnect() was called: has somebody disconnected since?
+ *
+ * prepare(run) and connected(run) wait through `run`:
+ *   await run.step(() => …)   its result; throws when the run is out of date, before and after (the app lets it through)
+ *   await run.pause(ms)
+ *   run.check()               the same without waiting
+ *
+ * Connected with the kill switch wanted means: it blocks. It is turned on before the tunnel, looked at again afterwards (the
+ * person may have turned it on meanwhile), and when it does not block the connect has failed (code 'kill_switch').
+ * failed(err, { aborted }) is never called for a run that disconnect() ended. aborted: the tunnel was taken away in another way;
+ * that is no error to report and is not tried again.
+ */
+
+class Outdated extends Error {
+  constructor() { super('Connection run is out of date'); this.outdated = true; }
+}
+
+const aborted = (err) => !!err && (err.outdated === true || err.code === 'aborted' || err.reason === 'aborted');
+
+/**
+ * @param {object} o
+ * @param {object} o.log
+ * @param {{ connect: () => Promise<void>, disconnect: () => Promise<void> }} o.tunnel
+ * @param {{ wanted: () => boolean, enabled: () => boolean, enable: () => Promise<void> }} o.killSwitch
+ * @param {() => Promise<boolean>} [o.verify] - does the other end answer? (handshake); asked when connecting, not when restoring
+ * @param {(attempt: number) => number} o.reconnectDelay
+ * @param {number} [o.maxRetries=10]
+ */
+function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnectDelay, maxRetries = 10 }) {
+  let current = null; // the run under way: { kind, done }
+  let stops = 0;
+  let isUp = false; // connected, as far as the flow knows
+  let down = Promise.resolve(); // the disconnects under way
+
+  function newRun(kind) {
+    let end;
+    const over = new Promise((_resolve, reject) => { end = () => reject(new Outdated()); });
+    over.catch(() => {});
+    const run = {
+      kind,
+      outdated: false,
+      why: null, // what ended it, for the log
+      hurry: false, // somebody asked to connect: the next pause is left out
+      resume: null, // ends the pause that runs
+      skip() { if (run.resume) run.resume(); else run.hurry = true; },
+      end(why) { run.outdated = true; run.why = why; end(); },
+      check() { if (run.outdated) throw new Outdated(); },
+      async step(fn) {
+        run.check();
+        const result = await Promise.race([Promise.resolve().then(fn), over]);
+        run.check();
+        return result;
+      },
+      async pause(ms) {
+        if (run.hurry) { run.hurry = false; run.check(); return; }
+        let timer;
+        try {
+          await run.step(() => new Promise((r) => { timer = setTimeout(r, ms); run.resume = r; }));
+        } finally { clearTimeout(timer); run.resume = null; }
+      },
+    };
+    return run;
+  }
+
+  async function up(run) {
+    // `wanted` is asked in the step itself: the person may have changed it a moment ago.
+    // Restoring a connection: the configuration is the same, rules that are there stay.
+    await run.step(() => (killSwitch.wanted() && !(run.kind === 'reconnect' && killSwitch.enabled()) ? killSwitch.enable() : undefined));
+    try {
+      await run.step(() => { isUp = false; return tunnel.connect(); }); // until here the tunnel before is still there
+      // Not when restoring: without a network there is no answer, and the tunnel comes back by itself once there is one.
+      if (verify && run.kind === 'connect' && !(await run.step(verify))) throw Object.assign(new Error('No WireGuard handshake'), { code: 'no_handshake' });
+      await run.step(() => (killSwitch.wanted() && !killSwitch.enabled() ? killSwitch.enable() : undefined));
+      if (killSwitch.wanted() && !killSwitch.enabled()) throw Object.assign(new Error('The kill switch does not block'), { code: 'kill_switch' });
+    } catch (err) {
+      // not when somebody disconnected: that is done there
+      if (!aborted(err)) await run.step(() => tunnel.disconnect().catch(() => {}));
+      throw err;
+    }
+  }
+
+  /** What belongs to a connection that is up: an error there is no failed connect. */
+  async function after(run, connected) {
+    run.check(); // disconnected at the very end: not up
+    isUp = true;
+    try {
+      await connected(run);
+    } catch (err) {
+      if (!aborted(err)) log.warn(`After connecting: ${err && err.message}`);
+    }
+    return !run.outdated;
+  }
+
+  function start(kind, body) {
+    const run = newRun(kind);
+    current = run;
+    run.done = (async () => {
+      try {
+        await run.step(() => down);
+        return await body(run);
+      } catch (err) {
+        if (run.outdated) { log.info(`Connecting ended: ${run.why}`); return false; }
+        throw err;
+      } finally {
+        if (current === run) current = null;
+      }
+    })();
+    return run.done;
+  }
+
+  const flow = {
+    get up() { return isUp; },
+    get busy() { return !!current; },
+    get reconnecting() { return !!current && current.kind === 'reconnect'; },
+    get stops() { return stops; },
+
+    disconnect(steps) {
+      stops += 1;
+      if (current) current.end('disconnected meanwhile');
+      current = null;
+      isUp = false;
+      const done = down.then(steps);
+      down = done.catch(() => {});
+      return done;
+    },
+
+    connect({ prepare = async () => {}, connected, failed }) {
+      // while the connection is being restored: the next attempt begins now
+      if (current && current.kind === 'reconnect') current.skip();
+      if (current) return current.done;
+      return start('connect', async (run) => {
+        try {
+          await prepare(run);
+          run.check();
+          await up(run);
+        } catch (err) {
+          run.check();
+          failed(err, { aborted: aborted(err) });
+          return false;
+        }
+        return after(run, connected);
+      });
+    },
+
+    reconnect({ started = () => {}, connected, failed }) {
+      if (current && current.kind === 'reconnect') return current.done;
+      if (!isUp) return Promise.resolve(false);
+      isUp = false;
+      // a connect that is still busy with what comes after connecting has lost its connection as well
+      if (current) current.end('the connection was lost, it is being restored');
+      return start('reconnect', async (run) => {
+        let last = null;
+        started();
+        for (let i = 0; i < maxRetries; i++) {
+          await run.pause(reconnectDelay(i));
+          log.info(`Reconnect attempt ${i + 1}/${maxRetries}...`);
+          try {
+            await run.step(() => tunnel.disconnect().catch(() => {}));
+            await up(run);
+          } catch (err) {
+            run.check();
+            if (aborted(err)) { failed(err, { aborted: true }); return false; }
+            last = err;
+            log.warn(`Reconnect attempt ${i + 1} failed: ${err.message}`);
+            continue;
+          }
+          return after(run, connected);
+        }
+        failed(last, { aborted: false });
+        return false;
+      });
+    },
+
+    async restart(steps, handlers) {
+      const off = flow.disconnect(steps);
+      const mine = stops;
+      await off;
+      return stops === mine ? flow.connect(handlers) : false;
+    },
+  };
+  return flow;
+}
+
+/**
+ * The app's steps of a disconnect, in their order. A step that fails or takes too long does not keep the next ones from
+ * running, and the flow goes on: a disconnect always ends.
+ *
+ * @param {Array<[string, () => any, number?]>} steps - name, what is done, its own limit in ms
+ * @param {{ log: object, limitMs?: number }} o
+ * @returns {Promise<string[]>} the names of the steps that failed
+ */
+async function inOrder(steps, { log, limitMs = 45000 }) {
+  const failed = [];
+  for (const [name, fn, ms = limitMs] of steps) {
+    let timer;
+    try {
+      const late = new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error(`no answer after ${ms} ms`)), ms); });
+      await Promise.race([Promise.resolve().then(fn), late]);
+    } catch (err) {
+      failed.push(name);
+      log.error(`Disconnecting, ${name}: ${err && err.message}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return failed;
+}
+
+module.exports = { createConnectionFlow, inOrder };

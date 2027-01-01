@@ -240,7 +240,7 @@ class WireGuardNative {
         this.log.info(`Endpoint resolved: ${host} -> ${address}`);
         host = address;
       } catch (err) {
-        this.log.error(`DNS resolution failed for ${host}: ${err.message}`);
+        this._complain('error', err, `DNS resolution failed for ${host}: ${err.message}`);
         return buf;
       }
     }
@@ -444,6 +444,11 @@ class WireGuardNative {
     return result;
   }
 
+  /** Ins Protokoll, was nicht ging; dass jemand getrennt hat, ist kein Fehler. */
+  _complain(level, err, text) {
+    if (!err || err.reason !== 'aborted') this.log[level](text);
+  }
+
   /** netsh beim Verbinden: angefangen wird nur, solange niemand getrennt hat. */
   async _do(...args) {
     this._still();
@@ -579,7 +584,7 @@ class WireGuardNative {
     try {
       await this._do('interface', 'ip', 'set', 'address', ifName, 'static', ip, mask);
     } catch (err) {
-      this.log.warn(`IP configuration failed: ${err.message}`);
+      this._complain('warn', err, `IP configuration failed: ${err.message}`);
     }
 
     // DNS auf VPN-Interface setzen
@@ -601,7 +606,7 @@ class WireGuardNative {
           await this._do('interface', 'ip', 'add', 'dns', ifName, validateIp(dnsServers[i]), `index=${i + 1}`);
         }
       } catch (err) {
-        this.log.warn(`DNS configuration failed: ${err.message}`);
+        this._complain('warn', err, `DNS configuration failed: ${err.message}`);
       }
 
       try {
@@ -627,7 +632,7 @@ class WireGuardNative {
               this.log.info(`Endpoint resolved for route: ${endpointIP} -> ${address}`);
               endpointIP = address;
             } catch (err) {
-              this.log.warn(`Endpoint DNS resolution failed: ${err.message} — skipping route`);
+              this._complain('warn', err, `Endpoint DNS resolution failed: ${err.message} — skipping route`);
               endpointIP = null;
             }
           } else {
@@ -648,7 +653,7 @@ class WireGuardNative {
                 this.log.info(`Endpoint route: ${endpointIP} via ${gateway} (if=${ifIndex})`);
               }
             } catch (err) {
-              this.log.warn(`Endpoint route failed: ${err.message}`);
+              this._complain('warn', err, `Endpoint route failed: ${err.message}`);
             }
           }
         }
@@ -657,7 +662,7 @@ class WireGuardNative {
       try {
         await this._do('interface', 'ip', 'add', 'route', '0.0.0.0/0', ifName, ip, 'metric=5');
       } catch (err) {
-        this.log.debug(`Route configuration: ${err.message}`);
+        this._complain('debug', err, `Route configuration: ${err.message}`);
       }
 
     } else if (splitTunnelRoutes) {
@@ -689,7 +694,7 @@ class WireGuardNative {
               }
               this.log.info(`Domain ${entry} resolved: ${addresses.join(', ')}`);
             } catch (dnsErr) {
-              this.log.warn(`DNS resolution failed for ${entry}: ${dnsErr.message}`);
+              this._complain('warn', dnsErr, `DNS resolution failed for ${entry}: ${dnsErr.message}`);
               continue;
             }
           } else {
@@ -703,7 +708,7 @@ class WireGuardNative {
             this.log.info(`Split route: ${routeTarget} -> Tunnel`);
           }
         } catch (err) {
-          this.log.warn(`Split route failed for ${entry}: ${err.message}`);
+          this._complain('warn', err, `Split route failed for ${entry}: ${err.message}`);
         }
       }
 
@@ -766,13 +771,18 @@ class WireGuardNative {
       this.adapter = null;
     }
 
+    let stuck = false; // netsh antwortet nicht
     // Split-Routen aufräumen
     if (this._splitRoutes && this._splitRoutes.length > 0) {
       const ifName = validateIfaceName(this.tunnelName);
       for (const route of this._splitRoutes) {
+        // Mit dem Adapter sind sie ohnehin weg: Antwortet netsh nicht, lohnt das Warten bei jeder weiteren nicht.
         try {
           await netsh('interface', 'ip', 'delete', 'route', route, ifName);
-        } catch {}
+        } catch (err) {
+          stuck = err.killed === true;
+          if (stuck) break;
+        }
       }
       this.log.info(`${this._splitRoutes.length} split routes removed`);
       this._splitRoutes = null;
@@ -788,7 +798,7 @@ class WireGuardNative {
 
     try {
       const ifName = validateIfaceName(this.tunnelName);
-      await netsh('interface', 'ip', 'delete', 'address', ifName, 'addr=0.0.0.0', 'gateway=all');
+      if (!stuck) await netsh('interface', 'ip', 'delete', 'address', ifName, 'addr=0.0.0.0', 'gateway=all');
     } catch { /* Interface ggf. schon weg */ }
 
     this.log.info('Tunnel disconnected');

@@ -89,11 +89,11 @@ describe('MediaService with a fake Jellyfin', () => {
   afterEach(async () => { await media.close(); await srv.close(); });
 
   it('Quick Connect of this PC: the code, waiting, signed in — the token never leaves the main process', async () => {
-    srv.json(serverAnswer).json({ Secret: 'sec', Code: '482913' });
+    srv.json(serverAnswer).json({ Secret: 'secret-of-the-test', Code: '482913' });
     const start = await media.quickConnectStart(srv.homeBase);
     assert.equal(start.ok, true);
     assert.equal(start.code, '482913');
-    assert.ok(!JSON.stringify(start).includes('sec'));
+    assert.ok(!JSON.stringify(start).includes('secret-of-the-test'));
     srv.json({ Authenticated: false });
     assert.deepEqual(await media.quickConnectPoll(start.flow), { ok: true, state: 'waiting' });
     srv.json({ Authenticated: true }).json(authAnswer);

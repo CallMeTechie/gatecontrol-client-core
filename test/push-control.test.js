@@ -488,6 +488,44 @@ describe('ConnectionMonitor peer-info cadence', () => {
     await waitFor(() => count() > before, 1000, 'peer-info right after reverting');
   });
 
+  it('a device disabled while the connection is being restored: the connect ends, the tunnel stays down', async () => {
+    const { createConnectionFlow } = require('../src/lifecycle/connection-flow');
+    const log = { info() {}, warn() {}, debug() {}, error() {} };
+    let tunnel = false; let connects = 0;
+    const flow = createConnectionFlow({
+      log, reconnectDelay: () => 20,
+      tunnel: { connect: async () => { connects++; tunnel = true; }, disconnect: async () => { tunnel = false; } },
+      killSwitch: { wanted: () => false, enabled: () => false, enable: async () => {} },
+    });
+    const m = new ConnectionMonitor({ interval: 1000, log, isConnecting: () => flow.busy, onPeerDisabled: () => flow.disconnect(async () => { tunnel = false; }) });
+    const quiet = { connected() {}, failed() {} };
+    await flow.connect(quiet);
+    const restoring = flow.reconnect(quiet); // the monitor stands still meanwhile
+    assert.equal(m.running, false);
+    assert.equal(m.peerDisabled({ enabled: false }), true);
+    assert.equal(await restoring, false);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual([tunnel, connects], [false, 1]);
+    assert.equal(m.peerDisabled({ enabled: false }), false, 'once');
+  });
+
+  it('no handshake: the server is asked all the same, as often as otherwise; a disabled device is noticed', async () => {
+    let asked = 0; let disabled = 0; let answer = null;
+    const m = new ConnectionMonitor({
+      interval: 10000, log: { info() {}, warn() {}, debug() {}, error() {} },
+      wgService: { getStats: async () => ({ connected: false, handshakeTimestamp: null }) },
+      apiClient: { getPeerInfo: () => { asked++; return new Promise((r) => { answer = r; }); } },
+      isConnecting: () => true, onDisconnect: () => {}, onPeerDisabled: () => { disabled++; },
+    });
+    m.start();
+    for (let i = 0; i < 6; i++) { m.running = true; await m._check(); } // every 2nd time; one question at a time
+    assert.equal(asked, 1);
+    m.stop(); // the connection is being restored meanwhile
+    answer({ enabled: false });
+    await sleep(5);
+    assert.equal(disabled, 1);
+  });
+
   it('peerDisabled() and supportBundleRequest() are safe handlers', () => {
     const { m, support } = monitorWith();
     assert.equal(m.peerDisabled({}), false, 'not running → no handler');
