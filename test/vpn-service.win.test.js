@@ -333,7 +333,8 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       fs.copyFileSync(path.join(__dirname, '..', 'resources', 'bin', 'wireguard.dll'), dll);
       await wait('connected');
       assert.equal(await echo(), true);
-      const now = await vpn();
+      let now = await vpn();
+      for (let i = 0; i < 20 && now.received < data.length; i++) { await sleep(300); now = await vpn(); } // read every few seconds
       assert.ok(now.sent > data.length && now.received > data.length, JSON.stringify(now));
       assert.deepEqual(json("Get-NetIPInterface -InterfaceAlias gatecontrol0 -AddressFamily IPv4 | Select-Object NlMtu"), { NlMtu: 1380 });
       assert.deepEqual(json("Get-DnsClientServerAddress -InterfaceAlias gatecontrol0 -AddressFamily IPv4 | Select-Object ServerAddresses").ServerAddresses, ['10.98.7.1']);

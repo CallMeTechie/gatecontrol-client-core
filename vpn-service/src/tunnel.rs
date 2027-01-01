@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-const TICK: Duration = Duration::from_secs(5);
+const TICK: Duration = Duration::from_secs(2);
 const TICK_CONNECTING: Duration = Duration::from_millis(500);
 /// So lange darf ein Server unter einer Adresse schweigen, bevor die nächste drankommt
 const SILENT: Duration = Duration::from_secs(10);
