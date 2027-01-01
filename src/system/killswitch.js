@@ -33,7 +33,9 @@
 
 const { execFile } = require('child_process');
 const { promisify } = require('util');
+const dns = require('dns').promises;
 const fs = require('fs').promises;
+const { realpathSync } = require('fs');
 const os = require('os');
 const path = require('path');
 
@@ -58,6 +60,8 @@ const OUTBOUND_POLICIES = ['allowoutbound', 'blockoutbound', 'notconfigured'];
 const POLICY_RE = /\b(BlockInboundAlways|BlockInbound|AllowInbound|NotConfigured)\s*,\s*(AllowOutbound|BlockOutbound|NotConfigured)\b/i;
 const STATE_FILE_NAME = 'killswitch-state.json';
 const STATE_VERSION = 1;
+const API_ASK_MS = 60000; // so oft höchstens wird nach dem Namen des GateControl-Servers gefragt
+const API_WAIT_MS = 3000;
 const NETSH_MAX_BUFFER = 64 * 1024 * 1024;
 // Ein hängender Aufruf darf die Aufträge danach nicht aufhalten. Alle Regeln aufzulisten dauert auf langsamen PCs Sekunden.
 const NETSH_TIMEOUT_MS = 60000;
@@ -173,6 +177,8 @@ class KillSwitch {
    * @param {Function} [options.netsh] - async (args[]) => { stdout } (für Tests)
    * @param {Function} [options.dnsLookup] - wie dns.promises.lookup (für Tests)
    * @param {object} [options.addresses] - ServerAddress (server-address.js), gemeinsam mit dem Tunnel
+   * @param {string} [options.exePath] - das Programm, das den GateControl-Server fragt: Nur dieses lässt die Regel API_Server hinaus.
+   *   Ohne den Pfad gibt es sie nicht.
    * @param {Function} [options.networkInterfaces] - wie os.networkInterfaces (für Tests)
    */
   constructor(log, options = {}) {
@@ -188,7 +194,9 @@ class KillSwitch {
     this._applied = new Map();     // Regelname → specOf(), was wir gesetzt haben
     this._netsh = options.netsh || runNetsh;
     this._addresses = options.addresses || new ServerAddress({ log, lookup: options.dnsLookup });
-    this._apiAddresses = new ServerAddress({ log, lookup: options.dnsLookup, file: null, hurry: true });
+    this._lookup = options.dnsLookup || ((host, opts) => dns.lookup(host, opts));
+    this._api = null;              // { host, ips, at, asked } der GateControl-Server, wenn er nicht der VPN-Server ist
+    this._exePath = options.exePath || null;
     this._networkInterfaces = options.networkInterfaces || (() => os.networkInterfaces());
     this._stateFileOption = options.stateFile;
     this._queue = Promise.resolve();
@@ -382,6 +390,7 @@ class KillSwitch {
 
     let port;
     let server;
+    const apiServer = this._apiServer(serverUrl, endpoint.host); // zugleich gefragt; wirft nie
     try {
       port = validatePortStrict(endpoint.port);
       server = (await this._resolveEndpoint(endpoint)).join(',');
@@ -400,9 +409,10 @@ class KillSwitch {
     // 2. GateControl API (TCP/HTTPS zum Server)
     allow('API', 'out', { protocol: 'tcp', remoteip: server, remoteport: '443' });
     // Steht der GateControl-Server woanders, etwa nach dem Einrichten an einem neuen, kommt auch er durch: Von ihm kommt die
-    // neue Konfiguration. Nur, wenn schon gesperrt ist: Auf seinen Namen wartet das Sperren nicht.
-    const api = this._blocked.size > 0 ? await this._apiServer(serverUrl, endpoint.host) : null;
-    if (api) allow('API_Server', 'out', { protocol: 'tcp', remoteip: api.ips || server, remoteport: api.port });
+    // neue Konfiguration. Hinaus darf dort nur die App: Unter der Adresse können auch fremde Seiten liegen.
+    const api = await apiServer;
+    const program = api ? this._program() : null;
+    if (program) allow('API_Server', 'out', { protocol: 'tcp', remoteip: api.ips || server, remoteport: api.port, program });
     // 3. Aller ausgehende Traffic von der lokalen VPN-IP (Internet durch den Tunnel)
     if (vpnLocalIp) allow('VPN_Out', 'out', { localip: vpnLocalIp });
     if (vpnSubnet) {
@@ -626,16 +636,33 @@ class KillSwitch {
     }
   }
 
-  /** → { ips, port } | null (die Regel API deckt ihn ab, oder er ist nicht bekannt); ips: null, wenn es der VPN-Server ist */
+  /**
+   * → { ips, port } | null (die Regel API deckt ihn ab, oder seine Adresse ist noch nicht bekannt); ips: null, wenn es der VPN-Server ist.
+   * Gewartet wird nur, wenn es seit dem letzten Mal ein anderer Server ist. Sonst zählt, was schon bekannt ist.
+   */
   async _apiServer(serverUrl, vpnHost) {
     try {
       const url = new URL(await serverUrl());
       const port = validatePortStrict(url.port || (url.protocol === 'http:' ? '80' : '443'));
-      if (url.hostname === vpnHost.toLowerCase()) return port === '443' ? null : { ips: null, port };
-      const ips = IPV4_RE.test(url.hostname) ? [url.hostname] : await this._apiAddresses.all(url.hostname);
-      for (const ip of ips) validateIp(ip);
-      if (!ips.every(ServerAddress.possible)) return null;
-      return { ips: [...new Set(ips)].sort().join(','), port };
+      const host = url.hostname;
+      const another = !!this._api && this._api.host !== host;
+      if (!this._api || another) this._api = { host, ips: null, at: -Infinity, asked: null };
+      if (host === vpnHost.toLowerCase()) return port === '443' ? null : { ips: null, port };
+      const known = this._api;
+      if (IPV4_RE.test(host)) known.ips = [host];
+      else if (Date.now() - known.at >= API_ASK_MS) {
+        known.at = Date.now(); // nach einer Frage ohne Antwort auch nicht gleich wieder
+        known.asked = Promise.resolve().then(() => this._lookup(host, { family: 4, all: true }))
+          .then((found) => { known.ips = found.map((a) => a.address); })
+          .catch((err) => this.log.debug(`Kill-switch: the name of the GateControl server cannot be resolved now (${err.code || err.name})`));
+      }
+      if (another) {
+        let timer;
+        await Promise.race([known.asked, new Promise((r) => { timer = setTimeout(r, API_WAIT_MS); })]);
+        clearTimeout(timer);
+      }
+      const ips = [...new Set((known.ips || []).filter(ServerAddress.possible))].sort().slice(0, 4);
+      return ips.length > 0 ? { ips: ips.join(','), port } : null;
     } catch (err) {
       if (serverUrl) this.log.warn(`Kill-switch: the GateControl server is not let through (${err.code || err.name})`);
       return null;
@@ -756,7 +783,7 @@ class KillSwitch {
    * Firewall-Regel hinzufügen (alle Werte validiert)
    */
   async _addRule(rule) {
-    const { name, dir, action, protocol, remoteip, remoteport, localip, localport } = rule;
+    const { name, dir, action, protocol, remoteip, remoteport, localip, localport, program } = rule;
     if (!this._ruleNameRe.test(name)) throw new Error(`Ungültiger Regelname: ${name}`);
     if (!['in', 'out'].includes(dir)) throw new Error(`Ungültige Richtung: ${dir}`);
     if (action !== 'allow') throw new Error(`Ungültige Aktion: ${action}`);
@@ -788,11 +815,22 @@ class KillSwitch {
       args.push(`localport=${validatePortStrict(localport)}`);
     }
 
+    if (program) args.push(`program=${program}`);
+
     args.push('enable=yes');
 
     this.log.debug(`Firewall rule: netsh ${args.join(' ')}`);
     await this._netsh(args);
     this._applied.set(name, specOf(rule));
+  }
+
+  /** Der volle Pfad, ohne kurze Namen (C:\\Users\\VORNAM~1, portable App): Die Firewall vergleicht ihn wörtlich. Jedes Mal neu, er kann sich ändern. */
+  _program() {
+    if (!this._exePath) return null;
+    try { return realpathSync.native(this._exePath); } catch (err) {
+      this.log.warn(`Kill-switch: the path of the app cannot be read (${err.code || err.name})`);
+      return null;
+    }
   }
 
   /** Eine eigene Regel löschen; gibt es den Namen mehrmals, alle. */
