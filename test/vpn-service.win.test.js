@@ -17,6 +17,7 @@ const { spawn, spawnSync } = require('node:child_process');
 // the app asks Windows for the place of reg.exe (koffi, not installed in this job)
 require('../src/utils/windows-paths').systemExe = (name) => path.join(process.env.SystemRoot, 'System32', `${name}.exe`);
 const { getMachineFingerprint } = require('../src/utils/machine-id');
+const VpnLead = require('../src/system/vpn-lead');
 
 const BIN = process.env.GC_VPN_BIN;
 const SERVICE = 'GateControlVpn';
@@ -81,7 +82,15 @@ async function until(want) {
   assert.fail(`${state()} instead of ${want}`);
 }
 async function stop() { sc('stop', SERVICE); await until('STOPPED'); }
-async function start() { const r = sc('start', SERVICE); assert.equal(r.status, 0, r.stdout); await until('RUNNING'); }
+async function begin() { const r = sc('start', SERVICE); assert.equal(r.status, 0, r.stdout); await until('RUNNING'); }
+const LEAD = path.join(FOLDER, 'lead.json');
+/** Started, and it runs the VPN: in a new folder that is not written down yet, and it looks every 5 seconds. */
+async function start() {
+  await begin();
+  if (fs.existsSync(LEAD)) return;
+  fs.writeFileSync(LEAD, '{"leads":"service"}');
+  await sleep(5500);
+}
 const order = (o, more = {}) => JSON.stringify({ order: o, ...more });
 const hello = { ok: true, version: 1 };
 const refused = (code) => ({ ok: false, code });
@@ -192,7 +201,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     const stored = () => JSON.parse(fs.readFileSync(path.join(FOLDER, 'state.json'), 'utf8'));
     const [aside, ...more] = asides();
     assert.deepEqual([more, fs.readFileSync(path.join(aside, 'state.json'), 'utf8')], [[], planted]);
-    assert.deepEqual([fs.readdirSync(FOLDER), stored()], [['state.json'], { moved: true }]);
+    assert.deepEqual([fs.readdirSync(FOLDER), stored()], [['lead.json', 'lead.lock', 'state.json'], { moved: true }]);
     assert.deepEqual(await asPerson('meddle', FOLDER), [Array(6).fill(5)]);
     const now = () => admin('ask', order('status'))[1].vpn;
     const again = async () => { await stop(); await start(); return now(); };
@@ -422,6 +431,90 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       } finally { powershell('Remove-NetRoute -DestinationPrefix 192.0.2.77/32 -Confirm:$false'); }
     } finally {
       peer.kill();
+      if (state() === 'RUNNING') await stop();
+      fs.rmSync(dll, { force: true });
+      fs.rmSync(peerExe, { force: true });
+    }
+  }));
+
+  it('the app or the service, never both: handed over, given back, after a crash, and next to an older app', () => withServer(async ({ srv, good, at }) => {
+    const { peer, peerExe, wg } = await otherEnd();
+    Object.assign(srv, { config: () => wg(), policy: { killSwitch: 'user', autoConnect: 'user' } });
+    const one = async (...o) => (await adminAsync('ask', order(...o))).at(-1);
+    const vpn = async () => (await one('status')).vpn;
+    const wait = async (want) => { let v; for (let i = 0; i < 100; i++) { v = await vpn(); if (want(v)) return v; await sleep(200); } assert.fail(JSON.stringify(v)); };
+    const adapters = () => Number(powershell("@(Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceDescription -like 'GateControl*' }).Count"));
+    const none = async () => { for (let i = 0; i < 50 && adapters() > 0; i++) await sleep(200); assert.equal(adapters(), 0); };
+    const dll = path.join(BIN, 'wireguard.dll');
+    const app = new VpnLead({ folder: () => FOLDER, waitMs: 1000 });
+    const ok = { ok: true };
+    let old = null;
+    try {
+      fs.copyFileSync(path.join(__dirname, '..', 'resources', 'bin', 'wireguard.dll'), dll);
+      await stop();
+      fs.rmSync(FOLDER, { recursive: true, force: true });
+      await begin();
+      assert.deepEqual(await one('setup', { server: at(good), key: `gcs_${'a'.repeat(64)}` }), ok);
+      // nobody has handed it over: the app runs the VPN
+      await wait((v) => v.leads === 'app');
+      assert.deepEqual([await one('connect'), await one('killswitch', { on: true }), (await one('disconnect')).ok], [refused('app'), refused('app'), true]);
+      assert.equal(await app.take('tunnel'), 'app');
+
+      // it is written down, but the app still has it: the service waits. Then the app ends without a word.
+      app.leave('tunnel');
+      const script = `const V = require(${JSON.stringify(path.join(__dirname, '..', 'src', 'system', 'vpn-lead'))});
+        const l = new V({ folder: () => ${JSON.stringify(FOLDER)} });
+        l.take('tunnel').then((w) => { require('fs').writeFileSync(${JSON.stringify(LEAD)}, '{"leads":"service"}'); console.log(w); setInterval(() => {}, 1000); });`;
+      const crashing = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+      assert.equal(String(await new Promise((r) => { crashing.stdout.once('data', r); })).trim(), 'app');
+      assert.deepEqual(await one('connect'), refused('app'));
+      const connecting = one('connect');
+      crashing.kill();
+      assert.equal((await connecting).ok, true);
+      assert.deepEqual([adapters(), await app.take('tunnel')], [1, 'service']);
+
+      // the service crashes: it goes on
+      assert.equal((await one('killswitch', { on: true })).ok, true);
+      spawnSync('taskkill', ['/f', '/im', 'gc-vpn-service.exe']);
+      await until('STOPPED');
+      assert.equal(await app.take('tunnel'), 'service', 'not the app because of that');
+      await start();
+      await wait((v) => v.state === 'connected' && v.blocked);
+
+      // given back, by an administrator only: nothing of the service stands any more
+      assert.deepEqual((await asPerson('ask', order('hand_back'))).at(-1), refused('admin_needed'));
+      assert.equal((await one('hand_back')).ok, true);
+      const back = await vpn();
+      assert.deepEqual([back.state, back.blocked, back.leads], ['off', undefined, 'app']);
+      await none();
+      assert.equal(await app.take('tunnel'), 'app');
+
+      // handed over; breaking off changes nothing
+      await assert.rejects(app.handOver(async () => { throw new Error('x'); }), /x/);
+      assert.deepEqual([app.value(), await one('connect')], ['app', refused('app')]);
+      assert.equal(await app.handOver(async () => {}), 'app');
+      assert.equal((await one('connect')).ok, true);
+      assert.equal((await wait((v) => v.blocked)).leads, undefined);
+
+      // an older app knows nothing of this and puts up its own: the service gives way, also with what it blocks
+      old = spawn(probe, ['adapter'], { stdio: ['pipe', 'pipe', 'inherit'] });
+      assert.equal(String(await new Promise((r) => { old.stdout.once('data', r); })).trim(), '"up"');
+      const gone = await wait((v) => v.leads === 'app');
+      assert.deepEqual([gone.state, gone.blocked, app.value(), adapters()], ['off', undefined, 'app', 1]);
+      // told to take it all the same, it does not stay
+      assert.equal(await app.handOver(async () => {}), 'app');
+      assert.deepEqual(await one('connect'), refused('app'));
+      for (let i = 0; i < 100 && app.value() !== 'app'; i++) await sleep(200);
+      assert.deepEqual([app.value(), adapters()], ['app', 1]);
+      old.stdin.end();
+      await none();
+      assert.equal(await app.handOver(async () => {}), 'app');
+      assert.equal((await one('connect')).ok, true);
+    } finally {
+      old?.kill();
+      peer.kill();
+      app.leave('tunnel');
+      spawnSync(probe, ['rescue']);
       if (state() === 'RUNNING') await stop();
       fs.rmSync(dll, { force: true });
       fs.rmSync(peerExe, { force: true });

@@ -31,6 +31,8 @@ pub enum Order {
     Look,
     /// Was für den ganzen PC gilt. None: bleibt, wie es ist.
     Set(Settings),
+    /// Die App soll das VPN wieder selbst führen
+    HandBack,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,9 +42,9 @@ pub struct Settings {
 }
 
 impl Order {
-    /// Schaltet das VPN oder die Sperre
+    /// Schaltet das VPN oder die Sperre, oder gibt beides ab
     pub fn switches(&self) -> bool {
-        matches!(self, Order::Connect | Order::Disconnect | Order::KillSwitch(_))
+        matches!(self, Order::Connect | Order::Disconnect | Order::KillSwitch(_) | Order::HandBack)
     }
     pub fn name(&self) -> &'static str {
         match self {
@@ -55,6 +57,7 @@ impl Order {
             Order::Renew { .. } => "renew",
             Order::Look => "look",
             Order::Set(_) => "set",
+            Order::HandBack => "hand_back",
         }
     }
 }
@@ -139,6 +142,7 @@ pub fn order(line: &[u8]) -> Result<Order, &'static str> {
             "connect" => Ok(Order::Connect),
             "disconnect" => Ok(Order::Disconnect),
             "look" => Ok(Order::Look),
+            "hand_back" => Ok(Order::HandBack),
             _ => Err("invalid"),
         },
         [(o, Scalar::Bool(on)), (k, Scalar::Text(name))] if k == "order" && name == "killswitch" && o == "on" => Ok(Order::KillSwitch(*on)),
@@ -200,6 +204,7 @@ mod tests {
             (r#"{"order":"killswitch","on":true}"#, Order::KillSwitch(true)),
             (r#"{"on":false,"order":"killswitch"}"#, Order::KillSwitch(false)),
             (r#"{"order":"look"}"#, Order::Look),
+            (r#"{"order":"hand_back"}"#, Order::HandBack),
             (r#"{"order":"set","boot":false}"#, Order::Set(Settings { boot: Some(false), admin_only: None })),
             (r#"{"admin_only":true,"order":"set","boot":true}"#, Order::Set(Settings { boot: Some(true), admin_only: Some(true) })),
             (r#"{"order":"renew","key":"k"}"#, Order::Renew { key: Secret("k".into()) }),

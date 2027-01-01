@@ -25,6 +25,8 @@ const LONGEST: Duration = Duration::from_secs(60 * 60);
 
 /// Abbauen geht schnell; so lange wartet ein Trennen höchstens
 const DOWN: Duration = Duration::from_secs(10);
+/// So lange darf die App brauchen, bis sie das VPN losgelassen hat
+const TAKES: Duration = Duration::from_secs(5);
 
 struct Known {
     set_up: bool,
@@ -130,6 +132,7 @@ impl<A: Ask, N: Net> Device<A, N> {
                     n.change(|m| match news {
                         News::Answered(a) => m.answered = Some(a.clone()),
                         News::Resumed => m.suspended = false,
+                        News::Yielded => m.on = false,
                     })
                 }),
             ),
@@ -282,6 +285,9 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
         }
         if k.set_up {
             let m = lock(&self.notes.0).1.clone();
+            if t.leads == Some(false) {
+                v["leads"] = "app".into();
+            }
             if let Some(b) = if k.boot { Some("required") } else { m.no_boot.then_some("off") } {
                 v["boot"] = b.into();
             }
@@ -312,12 +318,19 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
         self.of_access(order).map_err(Why::code)
     }
     fn run(&self, order: &Order, ended: &dyn Fn() -> bool) -> Result<(), &'static str> {
+        if *order == Order::HandBack {
+            return self.tunnel.give_back(DOWN);
+        }
         let (set_up, readable) = {
             let k = lock(&self.known);
             (k.set_up, k.conf.is_some())
         };
         if !set_up {
             return Err("not_set_up");
+        }
+        // ein Wunsch, den erst ein späterer Wechsel erfüllte, käme unerwartet
+        if !matches!(order, Order::Disconnect) && !self.tunnel.takes(TAKES) {
+            return Err("app");
         }
         let on = match order {
             Order::Connect => true,
@@ -333,7 +346,11 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
         if on && !readable {
             return Err(Why::Answer.code()); // der Wunsch bleibt: Das nächste Nachsehen holt sie neu
         }
-        self.tunnel.wait(n, if on { PATIENCE } else { DOWN }, ended)
+        let r = self.tunnel.wait(n, if on { PATIENCE } else { DOWN }, ended);
+        if on && self.tunnel.seen().leads == Some(false) {
+            return Err("app"); // dazwischen kam eine ältere App
+        }
+        r
     }
 }
 

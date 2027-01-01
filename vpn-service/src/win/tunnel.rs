@@ -1,18 +1,20 @@
 //! Der Tunnel unter Windows: wireguard.dll neben der exe; Adressen, Namensserver und Routen über iphlpapi, ohne andere Programme.
 
-use super::{block, failed, log, wide, Failed};
+use super::{block, failed, folder, log, wide, Failed};
 use crate::block::Block;
 use crate::conf::{self, Conf};
 use crate::dns;
 use crate::route::{self, Ledger, Row, Want};
+use crate::store::{Leads, Store};
 use crate::tunnel::Net;
 use crate::wire::{self, Traffic};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{s, w, GUID, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
@@ -387,8 +389,62 @@ fn name_servers() -> Vec<SocketAddr> {
     all
 }
 
+/// So lange darf ein Adapter der App nach dem Wechsel noch da sein: Windows räumt ihn erst einen Moment nach ihrem Ende weg
+const LINGERS: Duration = Duration::from_secs(10);
+
+/// Ein Tunnel der App: dieselbe Art von Adapter, aber nicht der des Dienstes
+fn app_adapter() -> bool {
+    let mut b = vec![0u64; 8 * 1024];
+    let mut size = (b.len() * 8) as u32;
+    let first = b.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_ALL_INTERFACES;
+    if unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC.0), flags, None, Some(first), &mut size) } != 0 {
+        return false;
+    }
+    let ours = format!("{{{ADAPTER:?}}}");
+    let mut a: *const IP_ADAPTER_ADDRESSES_LH = first;
+    // SAFETY: Die Listen und Texte liegen in `b`, Windows beendet sie mit null
+    while let Some(adapter) = unsafe { a.as_ref() } {
+        a = adapter.Next;
+        let id = unsafe { adapter.AdapterName.to_string() }.unwrap_or_default();
+        let kind = unsafe { adapter.Description.to_string() }.unwrap_or_default();
+        if kind.starts_with(&format!("{KIND} Tunnel")) && !id.eq_ignore_ascii_case(&ours) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Nur für die Tests: ein Adapter wie der einer älteren App, bis `until` zurückkehrt
+#[cfg(feature = "test-probe")]
+pub fn like_the_app(until: impl FnOnce()) -> Result<(), u32> {
+    let dll = Dll::load().map_err(|f| f.1)?;
+    let (name, kind) = (wide(NAME), wide(KIND));
+    let adapter = unsafe { (dll.create)(PCWSTR(name.as_ptr()), PCWSTR(kind.as_ptr()), std::ptr::null()) };
+    if adapter.is_null() {
+        return Err(last("adapter").1);
+    }
+    until();
+    unsafe { (dll.close)(adapter) };
+    Ok(())
+}
+
+/// Die Ablage, wenn der Ordner dem Dienst gehört
+fn store() -> Option<Store> {
+    folder::place().ok().filter(|d| folder::is_ours(d)).map(|d| Store::new(&d))
+}
+
+#[derive(Default)]
+struct Seat {
+    /// Offen heißt: Nur der Dienst schaltet
+    file: Option<std::fs::File>,
+    /// Seit wann ein Adapter der App im Weg ist
+    rival: Option<Instant>,
+}
+
 #[derive(Default)]
 pub struct Wg {
+    seat: Mutex<Seat>,
     dll: Mutex<Option<Dll>>,
     up: Mutex<Option<Up>>,
     /// Woran die Sperre zuletzt scheiterte
@@ -449,6 +505,42 @@ fn first_since_boot() -> bool {
 }
 
 impl Net for Wg {
+    fn lead(&self) -> Option<Leads> {
+        let Some(store) = store() else { return Some(Leads::App) };
+        let mut seat = lock(&self.seat);
+        match store.lead() {
+            Err(_) => return None,
+            Ok(Leads::App) => {
+                *seat = Seat::default();
+                return Some(Leads::App);
+            }
+            Ok(Leads::Service) => {}
+        }
+        if !app_adapter() {
+            seat.rival = None;
+        } else if seat.rival.get_or_insert_with(Instant::now).elapsed() < LINGERS {
+            return None;
+        }
+        // die App hält sie, bis sie fertig ist; auch ein Virenscanner kann sie kurz belegen
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(store.seat()).ok()?;
+        // bis hierher konnte es noch jemand ändern
+        if store.lead() != Ok(Leads::Service) {
+            return None;
+        }
+        seat.file = Some(file);
+        Some(Leads::Service)
+    }
+    fn rival(&self) -> bool {
+        app_adapter()
+    }
+    fn hand_back(&self) -> bool {
+        if store().is_none_or(|s| s.set_lead(Leads::App).is_err()) {
+            return false;
+        }
+        log::info("Die App führt das VPN jetzt selbst.");
+        *lock(&self.seat) = Seat::default();
+        true
+    }
     fn begin(&self) {
         forget(&self.ledger);
     }

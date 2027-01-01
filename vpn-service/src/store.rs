@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 const FILE: &str = "state.json";
 const MEMORY: &str = "tunnel.json";
+const LEAD: &str = "lead.json";
 const LARGEST: u64 = 256 * 1024;
 
 /// Ein Zugangsschlüssel, der nie in einer Ausgabe steht
@@ -129,6 +130,19 @@ pub struct Memory {
     pub route: Option<Beside>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Leads {
+    #[default]
+    App,
+    Service,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Lead {
+    leads: Leads,
+}
+
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
@@ -151,6 +165,23 @@ impl Store {
 
     pub fn remember(&self, m: &Memory) -> std::io::Result<()> {
         self.write(MEMORY, m)
+    }
+
+    /// Wer das VPN führt. Keine oder eine unbrauchbare Angabe: die App, wie vor dem Dienst. Nicht zu lesen ist etwas anderes.
+    pub fn lead(&self) -> Result<Leads, Broken> {
+        match self.read::<Lead>(LEAD) {
+            Err(Broken::Content) => Ok(Leads::App),
+            r => r.map(|l| l.leads),
+        }
+    }
+
+    pub fn set_lead(&self, leads: Leads) -> std::io::Result<()> {
+        self.write(LEAD, &Lead { leads })
+    }
+
+    /// Solange jemand diese Datei allein geöffnet hält, schaltet nur er.
+    pub fn seat(&self) -> PathBuf {
+        self.dir.join("lead.lock")
     }
 
     fn read<T: Default + DeserializeOwned>(&self, name: &str) -> Result<T, Broken> {
@@ -211,6 +242,23 @@ mod tests {
 
     fn kept() -> Kept {
         Kept { server: Some("https://gc.example.com".into()), key: Some(Secret("geheim-1".into())), ..Kept::default() }
+    }
+
+    #[test]
+    fn who_leads() {
+        let d = Dir::new("lead");
+        let s = Store::new(&d.0);
+        assert_eq!(s.lead(), Ok(Leads::App), "wie vor dem Dienst");
+        s.set_lead(Leads::Service).unwrap();
+        assert_eq!(std::fs::read_to_string(d.0.join("lead.json")).unwrap(), r#"{"leads":"service"}"#);
+        assert_eq!(s.lead(), Ok(Leads::Service));
+        for other in ["", "{", "[]", r#"{"leads":"x"}"#, "null"] {
+            std::fs::write(d.0.join("lead.json"), other).unwrap();
+            assert_eq!(s.lead(), Ok(Leads::App), "{other}");
+        }
+        std::fs::remove_file(d.0.join("lead.json")).unwrap();
+        std::fs::create_dir(d.0.join("lead.json")).unwrap();
+        assert_eq!(s.lead(), Err(Broken::Unreadable), "nicht zu lesen ist keine Antwort");
     }
 
     #[test]
