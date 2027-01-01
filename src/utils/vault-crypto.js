@@ -409,8 +409,35 @@ function wipe(...keys) {
   }
 }
 
+// ── Encrypted export (a file of this person's entries) ───
+
+const EXPORT_AD = 'gcv1:export';
+
+/** { entries: [{ vaultName, data }] } → the file's text, opened with the password it was made with. */
+function exportSeal(entries, password, opts = {}) {
+  const kdf = newKdf(opts);
+  const mk = masterKey(password, kdf);
+  try {
+    return `${JSON.stringify({ gatecontrolVault: 1, kdf, data: b64(wrap(mk, utf8(JSON.stringify({ v: 1, entries })), EXPORT_AD)) })}\n`;
+  } finally {
+    sodium.memzero(mk);
+  }
+}
+
+/** The file's parsed JSON, kdf checked → entries; a wrong password or a damaged file: 'decrypt'. */
+function exportOpen({ kdf, data }, password) {
+  const mk = masterKey(password, kdf);
+  try {
+    const o = JSON.parse(Buffer.from(unwrap(mk, data, EXPORT_AD)).toString('utf8'));
+    return Array.isArray(o && o.entries) ? o.entries : [];
+  } finally {
+    sodium.memzero(mk);
+  }
+}
+
 module.exports = {
   ready, VaultCryptoError, AD, ITEM_TYPES, DEFAULT_KDF, KDF_BOUNDS,
+  exportSeal, exportOpen,
   b64, unb64, newId, wrap, unwrap, seal, openSealed, sealNext, follows,
   newKdf, masterKey, formatRecoveryKey, parseRecoveryKey,
   createAccount, keysFrom, unlock, unlockWithRecovery, changePassword, recover,

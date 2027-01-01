@@ -545,6 +545,12 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       createVault:      (name) => ipcRenderer.invoke('vault:createVault', { name }),
       renameVault:      (id, name) => ipcRenderer.invoke('vault:renameVault', { id, name }),
       deleteVault:      (id) => ipcRenderer.invoke('vault:deleteVault', { id }),
+      // the server does not know this account (status().gone): set up again from the copy / the copy here goes
+      accountRestore:   (password) => ipcRenderer.invoke('vault:account:restore', { password }),
+      copyDrop:         (confirmed) => ipcRenderer.invoke('vault:account:drop-copy', { confirmed: confirmed === true }),
+      // a vault the server does not list any more (vaults()[].lost): into a new vault / the copy here goes
+      lostTake:         (vaultId) => ipcRenderer.invoke('vault:lost:take', { vaultId }),
+      lostRemove:       (vaultId, confirmed) => ipcRenderer.invoke('vault:lost:remove', { vaultId, confirmed: confirmed === true }),
       people:           () => ipcRenderer.invoke('vault:people'),
       // safetyNumber: the one of people() that was shown and compared
       addMember:        (vaultId, userId, role, safetyNumber) => ipcRenderer.invoke('vault:addMember', { vaultId, userId, role, safetyNumber }),
@@ -560,7 +566,9 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       emergencyStep:    (id, step) => ipcRenderer.invoke('vault:emergencyStep', { id, step }),
       emergencyOpen:    (id) => ipcRenderer.invoke('vault:emergencyOpen', { id }),
       // opts: { vaultId?, keepTags?, extraTag?, takeRecycled? } (tags from folders / groups, one more tag, KeePass's recycle bin)
-      importParse:      (text, opts) => ipcRenderer.invoke('vault:import:parse', { text, ...importOpts(opts), vaultId: opts && opts.vaultId }),
+      importParse:      (text, opts) => ipcRenderer.invoke('vault:import:parse', { text, ...importOpts(opts), vaultId: opts && opts.vaultId, password: opts && opts.password }),
+      // every entry as a file encrypted with the master password (Save dialog); importParse(text, { password }) reads it
+      exportEncrypted:  (password) => ipcRenderer.invoke('vault:export:encrypted', { password }),
       importPreview:    (opts) => ipcRenderer.invoke('vault:import:preview', { ...importOpts(opts), vaultId: opts && opts.vaultId }),
       importSave:       (vaultId, opts) => ipcRenderer.invoke('vault:import:save', { vaultId, skipDuplicates: !(opts && opts.skipDuplicates === false), ...importOpts(opts) }),
       // "Tags verwalten": the tags outside the trash; rename (to: name) / remove (to: null), opts: { scope?, dryRun? }

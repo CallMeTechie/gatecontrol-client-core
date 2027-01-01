@@ -317,6 +317,7 @@ describe('VaultService: shared vaults and key changes', () => {
 
   it('removing a member changes the key in batches ≤ 100 entries / ≤ 48 KB; a save on the old key is encrypted again (stale_key)', async () => {
     const { srv, anna, marc, lena, fam } = await family();
+    srv.ended = new Map(); // (the server says which vaults ended)
     const list = [];
     for (let i = 0; i < 130; i++) list.push(login(`Eintrag ${String(i).padStart(3, '0')}`, `pw-${i}`, i % 4 === 0 ? { notes: 'x'.repeat(3000) } : {}));
     assert.equal(await anna.saveMany(fam.id, list), 130);
