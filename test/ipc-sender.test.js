@@ -50,6 +50,25 @@ describe('channels and their windows', () => {
     ipc.emit('b', from(main), 3);
     assert.deepEqual([got, ipc.listenerCount('b')], [[1], 0]);
     assert.throws(() => guardIpc(ipc), TypeError);
+
+    // the same listener twice: each registration is removed on its own
+    g.on('b', fn);
+    g.on('b', fn);
+    g.removeListener('b', fn);
+    assert.equal(ipc.listenerCount('b'), 1);
+    g.removeListener('b', fn);
+    g.removeListener('b', fn);
+    assert.equal(ipc.listenerCount('b'), 0);
+  });
+
+  it('sendSync: a refused page gets null and goes on, the answer of an accepted one is the listener’s', () => {
+    const main = window();
+    const ipc = fakeIpc();
+    guardIpc(ipc, () => main).on('s', (e) => { e.returnValue = 7; });
+    const [good, bad] = [from(main), from(window())];
+    ipc.emit('s', good);
+    ipc.emit('s', bad);
+    assert.deepEqual([good.returnValue, bad.returnValue], [7, null]);
   });
 
   it('the handlers of the core: the main window, and another one only where the app names it', () => {

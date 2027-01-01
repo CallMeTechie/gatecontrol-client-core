@@ -5,7 +5,7 @@
  *
  * guardIpc(ipcMain, allowed, { log }) → { handle, on, removeHandler, removeListener } like ipcMain, for the windows that
  * allowed(channel) names (one, or a list). A message counts only from the page of such a window itself, not from a frame
- * inside it and not from another window; else handle() refuses and on() does nothing.
+ * inside it and not from another window; else handle() refuses and on() does nothing (sendSync gets null).
  *
  * Every channel of the apps is registered through it: test/ipc-sender.test.js here, a like one in each app.
  */
@@ -20,7 +20,7 @@ function fromWindow(win, e) {
 
 function guardIpc(ipcMain, allowed, { log = null } = {}) {
   if (typeof allowed !== 'function') throw new TypeError('guardIpc: allowed');
-  const listeners = new Map(); // channel → Map(listener → what is registered)
+  const listeners = new Map(); // channel → Map(listener → [what is registered, once per on()])
   const told = new Set();
   const ok = (channel, e) => {
     if ([].concat(allowed(channel)).some((w) => fromWindow(w, e))) return true;
@@ -35,16 +35,22 @@ function guardIpc(ipcMain, allowed, { log = null } = {}) {
       });
     },
     on(channel, fn) {
-      const own = (e, ...args) => { if (ok(channel, e)) fn(e, ...args); };
+      const own = (e, ...args) => {
+        if (ok(channel, e)) fn(e, ...args);
+        else if (e) e.returnValue = null; // a page that waits (sendSync) goes on
+      };
       if (!listeners.has(channel)) listeners.set(channel, new Map());
-      listeners.get(channel).set(fn, own);
+      const of = listeners.get(channel);
+      of.set(fn, [...(of.get(fn) || []), own]);
       ipcMain.on(channel, own);
     },
     removeHandler(channel) { ipcMain.removeHandler(channel); },
     removeListener(channel, fn) {
-      const own = listeners.get(channel) && listeners.get(channel).get(fn);
+      const of = listeners.get(channel);
+      const all = (of && of.get(fn)) || [];
+      const own = all.pop(); // the latest one, as Node does
       if (!own) return;
-      listeners.get(channel).delete(fn);
+      if (!all.length) of.delete(fn);
       ipcMain.removeListener(channel, own);
     },
   };
