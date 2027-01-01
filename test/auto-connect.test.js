@@ -10,6 +10,9 @@ const { createConnectionFlow } = require('../src/lifecycle/connection-flow');
 
 const log = { info() {}, warn() {} };
 
+/** A restart answers after its first attempt; until it has ended for good. */
+const over = async (s) => { do await new Promise((r) => { setImmediate(r); }); while (s.auto.active); };
+
 /** `works(n)`: does attempt n connect? `during(n)`: what happens meanwhile. */
 function setup({ works = () => false, during = () => {}, pause = () => {}, wanted = () => true } = {}) {
   const flow = { up: false, busy: false, stops: 0 };
@@ -89,7 +92,9 @@ describe('connecting without the person', () => {
   it('a restart that fails goes on quietly, also without the setting: the VPN was on', async () => {
     const s = setup({ works: (n) => n === 3, wanted: () => false });
     s.flow.up = true;
-    await s.auto.restart(async () => {});
+    assert.equal(await s.auto.restart(async () => {}), false);
+    assert.equal(s.auto.active, true);
+    await over(s);
     assert.deepEqual([s.restarts, s.attempts, s.said, s.flow.up], [1, 3, ['quiet', 'quiet'], true]);
   });
 
@@ -100,6 +105,7 @@ describe('connecting without the person', () => {
     const old = s.auto.run();
     while (!wake) await new Promise((r) => { setImmediate(r); });
     await s.auto.restart(async () => {});
+    await over(s);
     assert.deepEqual([s.restarts, s.attempts], [1, 3]);
     wake();
     await old;
@@ -123,6 +129,7 @@ describe('connecting without the person', () => {
     const kept = setup({ during: (n, x) => seen.push(x.auto.wantsNoMore()), works: (n) => n === 2, wanted: () => false });
     kept.flow.up = true;
     await kept.auto.restart(async () => {});
+    await over(kept);
     assert.deepEqual([seen.slice(2), kept.attempts], [[false, false], 2]);
     assert.equal(kept.auto.wantsNoMore(), false);
   });
@@ -174,7 +181,8 @@ describe('connecting without the person', () => {
     world.answers = false;
     const again = auto.restart(async () => { world.blocks = false; });
     setTimeout(() => { world.answers = true; }, 30);
-    await again;
+    assert.equal(await again, false);
+    while (auto.active) await new Promise((r) => { setTimeout(r, 2); });
     assert.deepEqual([flow.up, world.blocks], [true, true]);
   });
 });

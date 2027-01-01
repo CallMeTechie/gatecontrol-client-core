@@ -8,8 +8,8 @@
  *   const auto = createAutoConnect({ flow, handlers, wanted, log });
  *   await auto.run()             until it is connected or somebody disconnects; while it runs a second call changes nothing.
  *                                { keep: true }: also without the setting (it was connected before an update)
- *   await auto.restart(steps)    disconnect and connect again (another server, a policy). When that fails it goes on: the VPN
- *                                was on, or wanted
+ *   await auto.restart(steps)    disconnect and connect again (another server, a policy) → is it connected? When not, it goes on
+ *                                behind that: the VPN was on, or wanted
  *   auto.byHand()                the person wants to connect now: what comes of it is said
  *   auto.wantsNoMore()           the setting has changed: would this now be for nobody? Then the app disconnects
  *   auto.active                  it is still trying, also in the pause in between: the window says „connecting“
@@ -69,12 +69,14 @@ function createAutoConnect({ flow, handlers, wanted, log, sleep = (ms) => new Pr
       current = run;
       await go(run, () => flow.connect(auto));
     },
-    async restart(steps) {
+    restart(steps) {
       // what only the setting wants stays so; a connection, or a connect of the person, is wanted in any case
       const keep = flow.up || !going() || current.keep || current.hand === true;
       const run = { stops: flow.stops + 1, keep, quiet: true }; // + 1: the disconnect of the restart itself
       current = run;
-      await go(run, () => flow.restart(steps, auto));
+      let once;
+      go(run, () => { once = flow.restart(steps, auto); return once; });
+      return once.catch(() => false);
     },
   };
 }
