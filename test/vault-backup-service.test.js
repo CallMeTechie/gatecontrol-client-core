@@ -72,6 +72,21 @@ async function family() {
   return { srv, anna, marc, lena, fam };
 }
 
+/** fn() with an empty temp folder of its own (other test files use the shared one meanwhile) → { result, left: what is in it afterwards }. */
+async function withOwnTemp(fn) {
+  const own = tmpDir();
+  const keys = ['TMPDIR', 'TEMP', 'TMP'];
+  const old = keys.map((k) => process.env[k]);
+  for (const k of keys) process.env[k] = own;
+  try {
+    assert.equal(os.tmpdir(), own);
+    const result = await fn();
+    return { result, left: fs.readdirSync(own) };
+  } finally {
+    keys.forEach((k, i) => { if (old[i] === undefined) delete process.env[k]; else process.env[k] = old[i]; });
+  }
+}
+
 describe('VaultService: backup codes (plugin 1.8.0)', () => {
   it('a paste: codes, service and account, the entry it belongs to; a new set replaces the old one (history keeps it)', async () => {
     const srv = vaultServer();
@@ -192,9 +207,8 @@ describe('VaultService: backup codes (plugin 1.8.0)', () => {
     fs.writeFileSync(exe, 'MZ');
     const big = path.join(d, 'big.txt');
     fs.writeFileSync(big, '1047 2291\n'.repeat(30000));
-    const before = fs.readdirSync(os.tmpdir()).length;
 
-    const r = await s.backupFiles([txt, pdf, scan, locked, exe, big, path.join(d, 'gone.txt'), d, 'relative.txt']);
+    const { result: r, left } = await withOwnTemp(() => s.backupFiles([txt, pdf, scan, locked, exe, big, path.join(d, 'gone.txt'), d, 'relative.txt']));
     assert.deepEqual(r.files.map((f) => [f.name, f.kind, f.found.codes.filter((c) => c.sure).length, f.found.service]),
       [['beispiel-cloud-backup-codes.txt', 'text', 10, 'Beispiel-Cloud'], ['chat-app-backup-codes.pdf', 'pdf', 10, 'Chat-App']]);
     assert.deepEqual(r.rejected, [
@@ -203,7 +217,7 @@ describe('VaultService: backup codes (plugin 1.8.0)', () => {
       { name: 'relative.txt', code: 'invalid' },
     ]);
     assert.ok(r.files.every((f) => typeof f.token === 'string'));
-    assert.equal(fs.readdirSync(os.tmpdir()).length, before, 'no temporary file');
+    assert.deepEqual(left, [], 'no temporary file');
 
     // changed meanwhile: not trashed
     fs.appendFileSync(pdf, '\n');
