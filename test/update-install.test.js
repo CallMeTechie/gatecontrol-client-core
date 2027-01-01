@@ -18,7 +18,7 @@ const t = (k) => ({
   'update.installVpnRestored': 'VPN wieder verbunden.',
 }[k] || k);
 
-function harness({ ready = true, prepare = { ok: true, version: '1.2.0' }, launch = { ok: true, via: 'spawn' }, connected = true, reconnectFails = false, ensure = undefined } = {}) {
+function harness({ ready = true, prepare = { ok: true, version: '1.2.0' }, launch = { ok: true, via: 'spawn' }, connected = true, reconnectFails = false, ensure = undefined, onStarted = undefined } = {}) {
   const events = [];
   const status = [];
   const prepares = Array.isArray(prepare) ? prepare.slice() : null;
@@ -44,6 +44,7 @@ function harness({ ready = true, prepare = { ok: true, version: '1.2.0' }, launc
     liftFirewall: async () => { events.push('firewall'); },
     quit: () => { events.push('quit'); },
     quitDelayMs: 5,
+    onStarted,
     onStatus: (state, info) => { status.push([state, info.version]); },
   });
   return { install, events, updater, status };
@@ -57,6 +58,22 @@ describe('createUpdateInstaller', () => {
     assert.deepEqual(await h.install(), { ok: true, via: 'spawn' });
     await settle();
     assert.deepEqual(h.events, ['prepare', 'disconnect', 'firewall', 'launch', 'quit']);
+  });
+
+  it('says what was before, only when the installer runs, and before the app ends', async () => {
+    for (const connected of [true, false]) {
+      const h = harness({ connected, onStarted: (was) => h.events.push(was) });
+      await h.install();
+      await settle();
+      assert.deepEqual(h.events.slice(-3), ['launch', { connected }, 'quit']);
+    }
+    const failed = harness({ launch: { ok: false, code: 'exited' }, onStarted: () => failed.events.push('started') });
+    await failed.install();
+    assert.ok(!failed.events.includes('started'));
+    const broken = harness({ onStarted: () => { throw new Error('disk full'); } });
+    assert.equal((await broken.install()).ok, true);
+    await settle();
+    assert.equal(broken.events.at(-1), 'quit');
   });
 
   it('nothing ready: the VPN is not touched', async () => {

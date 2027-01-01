@@ -40,12 +40,13 @@ function noopLog() { return { info() {}, warn() {}, error() {}, debug() {} }; }
  * @param {() => Promise<void>} deps.reconnect - tunnel up again (after a failed start)
  * @param {() => Promise<void>} [deps.liftFirewall] - kill switch off for the installer
  * @param {() => void} deps.quit - end the app (the installer is running)
+ * @param {(was: {connected: boolean}) => void} [deps.onStarted] - the installer runs, the app is about to end; connected: before the update
  * @param {number} [deps.quitDelayMs=300]
  * @param {(state: 'downloading', info: {version: string|null}) => void} [deps.onStatus]
  *   - visible status while the update is fetched first (toast / window)
  * @returns {() => Promise<object>} installUpdate()
  */
-function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, reconnect, liftFirewall = async () => {}, quit, quitDelayMs = 300, onStatus = null }) {
+function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, reconnect, liftFirewall = async () => {}, quit, quitDelayMs = 300, onStatus = null, onStarted = null }) {
   const L = log || noopLog();
   let running = null;
 
@@ -130,6 +131,9 @@ function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, recon
     }
 
     L.info(`Installer gestartet (${launched.via}) – App wird beendet`);
+    if (typeof onStarted === 'function') {
+      try { onStarted({ connected: wasConnected }); } catch (err) { L.warn(`Zustand vor dem Update nicht gemerkt: ${err && err.message}`); }
+    }
     const tm = setTimeout(() => quit(), quitDelayMs);
     if (tm && typeof tm.unref === 'function') tm.unref();
     return { ok: true, via: launched.via };
