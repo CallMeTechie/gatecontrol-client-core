@@ -285,6 +285,20 @@ describe('WireGuard _formatAge', () => {
   });
 });
 
+describe('the server has answered', () => {
+  it('said once there is a handshake, and only for a server with a name', async () => {
+    let said = 0;
+    const wg = { adapter: {}, log: { debug() {} }, _getConfiguration: () => true, _addresses: { answered: async () => { said += 1; } } };
+    const ask = (handshake, _serverIp) => proto.getStats.call({ ...wg, _serverIp, _parseConfigBuffer: () => ({ handshake }) });
+    const named = { host: 'vpn.example.com', address: '203.0.113.10' };
+    await ask(null, named);
+    await ask('vor 1s', null);
+    assert.equal(said, 0);
+    assert.deepEqual(await ask('vor 1s', named), { handshake: 'vor 1s' });
+    assert.equal(said, 1);
+  });
+});
+
 describe('an address inside the VPN, for the first packet', () => {
   const { addressInside } = WireGuardNative;
   it('near the own one, never the own one, always one that goes through the tunnel', () => {

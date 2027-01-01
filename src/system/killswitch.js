@@ -595,11 +595,11 @@ class KillSwitch {
     let ips;
     if (endpoint.needsResolve) {
       try {
-        ips = await this._addresses.of(endpoint.host);
+        ips = await this._addresses.all(endpoint.host);
         this.log.info(`Kill-switch endpoint resolved: ${endpoint.host} -> ${ips.join(', ')}`);
       } catch (err) {
         this.log.error(`Kill-switch DNS resolution failed for ${endpoint.host}: ${err.message}`);
-        throw fail('endpoint', `Kill-Switch: DNS-Auflösung für Endpoint ${endpoint.host} fehlgeschlagen`);
+        throw fail(err.reason || 'endpoint', `Kill-Switch: DNS-Auflösung für Endpoint ${endpoint.host} fehlgeschlagen`);
       }
     } else {
       ips = [endpoint.host];

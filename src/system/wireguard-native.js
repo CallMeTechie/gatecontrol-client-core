@@ -255,9 +255,9 @@ class WireGuardNative {
     // Resolve hostname to IP if not already an IPv4 address
     if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
       try {
-        const [address] = await this._wait(() => this._addresses.of(host));
-        if (!address) throw new Error('no IPv4 address');
+        const address = await this._wait(() => this._addresses.choose(host));
         this.log.info(`Endpoint resolved: ${host} -> ${address}`);
+        this._serverIp = { host, address };
         host = address;
       } catch (err) {
         this._complain('error', err, `DNS resolution failed for ${host}: ${err.message}`);
@@ -562,6 +562,7 @@ class WireGuardNative {
 
   /** Der Adapter ist da: Konfiguration setzen, einschalten, Adresse, DNS und Routen. */
   async _bringUp(parsed, splitTunnelRoutes) {
+    this._serverIp = null;
     let configBuffer;
     try {
       configBuffer = await this._buildConfigBuffer(parsed);
@@ -666,8 +667,8 @@ class WireGuardNative {
           // Hostname → DNS-Resolution (wie _encodeEndpoint)
           if (!IPV4_RE.test(endpointIP)) {
             try {
-              const [address] = await this._wait(() => this._addresses.of(endpointIP));
-              if (!address) throw new Error('no IPv4 address');
+              if (!this._serverIp || this._serverIp.host !== endpointIP) throw new Error('no address');
+              const { address } = this._serverIp; // the one the adapter has
               this.log.info(`Endpoint resolved for route: ${endpointIP} -> ${address}`);
               endpointIP = address;
             } catch (err) {
@@ -891,7 +892,9 @@ class WireGuardNative {
       if (!result) return null;
 
       const actualSize = sizePtr.readUInt32LE(0);
-      return this._parseConfigBuffer(buf.subarray(0, actualSize));
+      const stats = this._parseConfigBuffer(buf.subarray(0, actualSize));
+      if (stats && stats.handshake && this._serverIp) await this._addresses.answered();
+      return stats;
     } catch (err) {
       this.log.debug('Stats query failed:', err.message);
       return null;

@@ -37,7 +37,7 @@
  *   system.tunnel       the WireGuard tunnel: adapter, address, DNS, routes; wireguard-native.js
  *     connect()                     → { ok }   the configuration and the networks for the tunnel: from the source
  *     disconnect()                  → { ok }
- *     state()                       → { ok, up }
+ *     state()                       → { ok, up, onlyOldAddress }   the name of the server could not be resolved for the last connect
  *     stats()                       → { ok, stats: { connected, endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } | null }
  *                                     no keys
  *     codes: off (no configuration) · source · bad_config · dll (not there) · adapter · aborted; with `detail`, a text
@@ -197,7 +197,7 @@ function tunnel(log, resourcesPath, source, addresses) {
     orders: {
       connect: { codes, run: answer(async (wg) => { await wg.connect(() => ask(source, 'config', log), () => ask(source, 'split', log)); }) },
       disconnect: { codes, run: answer(async (wg) => { await wg.disconnect(); }) },
-      state: { codes, run: answer(async (wg) => ({ up: await wg.isConnected() })) },
+      state: { codes, run: answer(async (wg) => ({ up: await wg.isConnected(), onlyOldAddress: addresses.onlyOld })) },
       stats: {
         codes,
         run: answer(async (wg) => {

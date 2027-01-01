@@ -9,6 +9,7 @@
  *   await wgService.disconnect();
  *   await wgService.getStats()        → { connected, endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } | null
  *   await wgService.isConnected()     → boolean
+ *   await wgService.onlyOldAddress()  → boolean: its name could not be resolved, an address from before was used
  *   writeConfig(file, text) / readConfig(file)   the app's own copy of the configuration (utils/tunnel-config.js)
  */
 
@@ -37,6 +38,9 @@ class TunnelControl {
   async getStats() { return (await this._area.stats()).stats || null; }
 
   async isConnected() { return (await this._area.state()).up === true; }
+
+  /** The server was last looked for at addresses from before: its name could not be resolved. */
+  async onlyOldAddress() { return (await this._area.state()).onlyOldAddress === true; }
 
   async writeConfig(file, text) {
     await writeConfig(file, text);
