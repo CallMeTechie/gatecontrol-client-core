@@ -296,7 +296,7 @@ describe('Drive 1.11: the vault lock (Windows Hello)', () => {
     const held = t.mock.method(fs, 'unlinkSync', () => { throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); });
     svc.vaultLockNow();
     assert.ok(fs.existsSync(o.path));
-    assert.equal(svc._vaultOpened.size, 1, 'tried again later');
+    assert.equal(svc.vaultCopies.size, 1, 'tried again later');
     svc.stop();
     held.mock.restore();
     await until(() => !fs.existsSync(path.join(tmp, 'vault')));

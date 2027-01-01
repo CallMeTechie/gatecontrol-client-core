@@ -88,7 +88,7 @@ async function setup(opts = {}, svcOpts = {}) {
   const svc = new NotesService({
     apiClient, log, store, protect: svcOpts.protect === undefined ? fakeProtect() : svcOpts.protect, tempDir: () => temp, getLang: () => 'de',
     shell: svcOpts.shell || null, dialog: svcOpts.dialog || null, pushClient: svcOpts.pushClient || null, notificationCenter: svcOpts.notificationCenter || null,
-    consent: svcOpts.consent, ocr: svcOpts.ocr || null, deviceName: () => svcOpts.deviceName || 'Büro-PC', dialogPath: () => null,
+    consent: svcOpts.consent, powerMonitor: svcOpts.powerMonitor || null, ocr: svcOpts.ocr || null, deviceName: () => svcOpts.deviceName || 'Büro-PC', dialogPath: () => null,
     timing: { retryMinMs: 10, retryMaxMs: 20, minuteMs: svcOpts.minuteMs || 60000 },
   });
   svc.start();
@@ -535,6 +535,50 @@ describe('NotesService: Tresor notebooks', () => {
     assert.equal((await other.vaultOpen(vid)).state, 'open');
     other.vault.clear();
     assert.equal((await other.note(notes[0].id)).note.body, 'Nr. 456');
+  });
+
+  it('an opened attachment of a Tresor: no copy stays after the lock, sleep, the stop and the next start; ordinary ones do', async () => {
+    const consent = fakeConsent();
+    const powerMonitor = new EventEmitter();
+    const files = tmpDir('notes-files-');
+    fs.writeFileSync(path.join(files, 'Beleg.txt'), 'GEHEIM');
+    const opened = [];
+    const { svc, temp } = await setup({}, {
+      consent, powerMonitor, shell: { openPath: async (p) => { opened.push(fs.readFileSync(p, 'utf8')); return ''; } },
+      dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: [path.join(files, 'Beleg.txt')] }) },
+    });
+    await svc.vaultUnlock();
+    const { notebook: nb, vault } = await svc.createNotebook({ name: 'Geheim', area: 'private', vault: true });
+    const secret = (await svc.createNote({ notebookId: nb.id, vaultId: vault.id, title: 'x', body: 'y' })).note;
+    const [a] = (await svc.addAttachments({ kind: 'note', refId: secret.id, vaultId: vault.id })).attachments;
+    const plain = (await svc.createNote({ notebookId: 32, title: 'x', body: 'y' })).note;
+    const [b] = (await svc.addAttachments({ kind: 'note', refId: plain.id })).attachments;
+    const ordinary = (await svc.openAttachment(b.id)).path;
+    fs.writeFileSync(ordinary, 'weitergeschrieben');
+    const copies = () => { try { return fs.readdirSync(path.join(temp, 'vault')); } catch { return []; } };
+    const open = () => svc.openAttachment(a.id, { vaultId: vault.id });
+
+    for (const end of [() => svc.vaultLockNow(), () => powerMonitor.emit('suspend'), () => svc.stop()]) {
+      await svc.vaultUnlock(vault.id);
+      const r = await open();
+      assert.ok(fs.existsSync(r.path));
+      end();
+      assert.equal(fs.existsSync(r.path), false);
+      assert.deepEqual(copies(), []);
+    }
+    assert.deepEqual(opened, ['GEHEIM', 'GEHEIM', 'GEHEIM', 'GEHEIM']);
+
+    fs.mkdirSync(path.join(temp, 'vault', 'left'), { recursive: true });
+    fs.writeFileSync(path.join(temp, 'vault', 'left', 'Beleg.txt'), 'GEHEIM');
+    svc.start();
+    assert.deepEqual(copies(), [], 'of a run that ended suddenly');
+
+    await svc.vaultUnlock(vault.id);
+    const load = svc._attachmentFile.bind(svc);
+    svc._attachmentFile = async (...args) => { await load(...args); svc.vaultLockNow(); }; // decrypted, not opened yet
+    await assert.rejects(open(), (e) => e.code === 'vault_locked');
+    assert.deepEqual([opened.length, copies()], [4, []]);
+    assert.equal(fs.readFileSync(ordinary, 'utf8'), 'weitergeschrieben');
   });
 
   it('without protected key storage there is no Tresor on this PC', async () => {

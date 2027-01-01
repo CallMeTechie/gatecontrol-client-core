@@ -71,6 +71,7 @@ const Ev = require('../utils/notes-events');
 const { guessMime } = require('../utils/gatedrop');
 const { safeFileName } = require('../utils/messenger');
 const { unsafeToOpen, visibleName, openForeign, markInternet, markedStream, fileStream, closed } = require('../utils/foreign-file');
+const { OpenedCopies } = require('../utils/opened-copies');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 
@@ -143,6 +144,8 @@ class NotesService extends EventEmitter {
     this.timing = { ...DEFAULT_TIMING, ...timing };
     this.now = now;
 
+    // the decrypted copies of a Tresor's attachments; the ordinary ones lie beside them and stay
+    this.vaultCopies = new OpenedCopies({ dir: () => path.join(this.tempDir(), 'vault') });
     this.vaultLock = new DriveVaultLock({
       consent, store, powerMonitor, getWindow: () => { const w = this.getMainWindow(); return w && typeof w.getNativeWindowHandle === 'function' ? w.getNativeWindowHandle() : null; },
       getLang: this.getLang, hasKeys: () => this.vault.hasKeys(), timing: { minuteMs: this.timing.minuteMs }, log: this.log,
@@ -176,6 +179,7 @@ class NotesService extends EventEmitter {
   start() {
     if (this._started) return;
     this._started = true;
+    this.vaultCopies.removeAll(); // what an earlier run left
     this.vaultLock.start();
     const pc = this.pushClient;
     if (pc && typeof pc.on === 'function') {
@@ -216,6 +220,7 @@ class NotesService extends EventEmitter {
     this._timer = null;
     for (const off of this._unsub.splice(0)) { try { off(); } catch { /* gone */ } }
     this.vaultLock.stop();
+    this.vaultCopies.stop();
     this.dsCancel();
     this._closeNsx();
   }
@@ -1279,15 +1284,26 @@ class NotesService extends EventEmitter {
     }
   }
 
-  /** Opens an attachment in its program (from %TEMP%\gatecontrol-notizen; executables are never opened). */
+  /**
+   * Opens an attachment in its program (from %TEMP%\gatecontrol-notizen; executables are never opened). The copy of a Tresor's
+   * goes again (utils/opened-copies.js), and is not opened when the Tresor was locked meanwhile.
+   */
   async openAttachment(id, { vaultId = null } = {}) {
     if (!this.shell || typeof this.shell.openPath !== 'function') throw new NotesError('no shell', { code: 'unsupported' });
     return this._run(async () => {
       const { a, vid, keys } = await this._attachment(id, vaultId);
       const fname = safeFileName(a.name || 'Anhang', 'Anhang');
       if (unsafeToOpen(fname, a.mime)) return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
-      const file = path.join(this.tempDir(), `a${N.posId(id)}-${crypto.randomBytes(4).toString('hex')}`, fname);
-      await this._attachmentFile(a, vid, keys, file);
+      const dir = vid ? this.vaultCopies.folder() : path.join(this.tempDir(), `a${N.posId(id)}-${crypto.randomBytes(4).toString('hex')}`);
+      const file = path.join(dir, fname);
+      try {
+        await this._attachmentFile(a, vid, keys, file);
+        if (vid) this.vault.keys(vid);
+      } catch (err) {
+        await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => { if (vid) this.vaultCopies.keep(dir, vid); });
+        throw err;
+      }
+      if (vid) this.vaultCopies.keep(dir, vid);
       const r = await openForeign(this.shell, file, { mime: a.mime });
       return r.ok ? { ok: true, path: file } : r;
     });
@@ -1344,6 +1360,7 @@ class NotesService extends EventEmitter {
 
   _onVaultLock({ reason = 'manual' } = {}) {
     this.vault.forget();
+    this.vaultCopies.removeAll();
     this.emit('vaultLock', { locked: true, reason });
   }
 

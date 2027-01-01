@@ -260,8 +260,8 @@ describe('DriveService: „Tresor löschen“ (Drive 1.35)', () => {
     const dirA = path.join(svc.tempDir(), 'vault', 'aaaa');
     const dirB = path.join(svc.tempDir(), 'vault', 'bbbb');
     for (const d of [dirA, dirB]) { fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, 'x.txt'), 'x'); }
-    svc._vaultOpenedIn.set(dirA, vault.id);
-    svc._vaultOpenedIn.set(dirB, other.vault.id);
+    svc.vaultCopies.keep(dirA, vault.id);
+    svc.vaultCopies.keep(dirB, other.vault.id);
     const closed = [];
     svc.vaultViews.closeVault = async (id) => { closed.push(id); };
     pushClient.emit('event', { event: 'plugin', data: { plugin: 'gatecontrol-drive', type: 'vault', data: { vault: vault.id, event: 'deleted', node: vaultNode.id } } });
