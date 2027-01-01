@@ -5,6 +5,7 @@ pub mod folder;
 pub mod http;
 pub mod log;
 pub mod pipe;
+pub mod tunnel;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};

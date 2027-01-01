@@ -1,7 +1,7 @@
 //! Der Zugang des Dienstes: einrichten, den Schlüssel erneuern, Konfiguration und Richtlinie abrufen. Keine Ablehnung und kein
 //! Fehler nimmt etwas weg, was schon gilt.
 
-use crate::conf;
+use crate::conf::{self, Conf};
 use crate::store::{Candidate, Kept, Policy, Secret, Store};
 use serde::Deserialize;
 use std::net::{IpAddr, Ipv6Addr};
@@ -175,6 +175,15 @@ impl<A: Ask> Access<A> {
         &self.kept
     }
 
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Die geltende Konfiguration. None: keine, oder eine, die diese Fassung nicht lesen kann.
+    pub fn conf(&self) -> Option<Conf> {
+        self.kept.config.as_ref().filter(|_| self.is_set_up()).and_then(|t| conf::parse(&t.0).ok())
+    }
+
     pub fn is_set_up(&self) -> bool {
         self.kept.server.is_some() && self.kept.key.is_some() && self.kept.config.is_some()
     }
@@ -210,9 +219,9 @@ impl<A: Ask> Access<A> {
         let c = Candidate { server, key: Secret(key.into()), set_up };
         if same_server && self.kept.candidates.len() >= MOST && !self.kept.candidates.contains(&c) {
             // voll: Erst muss sich zeigen, ob einer davon gilt. Ohne Antwort vom Server ginge es mit dem neuen auch nicht.
-            self.sort_out()?;
+            let (_, why) = self.sort_out()?;
             if self.kept.candidates.len() >= MOST {
-                return Err(Why::Unreachable);
+                return Err(why.unwrap_or(Why::Unreachable));
             }
         }
         self.keep(Kept { candidates: self.others(&c).chain([c.clone()]).collect(), ..self.kept.clone() })?;
@@ -287,7 +296,7 @@ impl<A: Ask> Access<A> {
             changed.policy = next.policy != Some(policy);
             (next.policy, next.policy_etag) = (Some(policy), etag);
         }
-        let path = match &self.kept.config_hash {
+        let path = match self.kept.config_hash.as_ref().filter(|_| self.conf().is_some()) {
             Some(h) => format!("/api/v1/client/config/check?hash={h}"),
             None => "/api/v1/client/config/check".into(),
         };
@@ -625,6 +634,8 @@ mod tests {
             assert_eq!(t.a.renew(&key(c)), Err(Why::Unreachable), "{i}");
         }
         assert_eq!(t.waiting(), [key('c'), key('d'), key('e'), key('b')], "der erste ist nicht verdrängt, f kam nicht mehr dazu");
+        t.says((0..4).map(|_| status(403)));
+        assert_eq!(t.a.renew(&key('f')), Err(Why::Forbidden), "der Server antwortet ja");
         // der Server antwortet wieder: der neueste zuerst, die ungültigen fallen weg
         t.f.asked.lock().unwrap().clear();
         t.says([status(401), status(401), config(&wg(K1, "10.8.0.2"), "h1"), policy("user", "user")]);

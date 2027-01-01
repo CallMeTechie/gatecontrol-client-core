@@ -70,6 +70,6 @@ jobs:
           cp target/release/gc-vpn-service.exe target/release/gc-vpn-probe.exe "/c/Program Files/gc-vpn-test/"
       - name: The service
         run: node --test test/vpn-service.win.test.js
-        timeout-minutes: 10
+        timeout-minutes: 15
         env:
           GC_VPN_BIN: C:\Program Files\gc-vpn-test

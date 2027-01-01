@@ -14,8 +14,10 @@ mod service {
     use gc_vpn::access::Access;
     use gc_vpn::device::Device;
     use gc_vpn::hub::Hub;
+    use gc_vpn::route::Ledger;
     use gc_vpn::store::{Kept, Store};
     use gc_vpn::win::http::Web;
+    use gc_vpn::win::tunnel::Wg;
     use gc_vpn::win::{folder, log, pipe, wide, Failed, Owned, SERVICE};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicPtr, Ordering};
@@ -25,7 +27,7 @@ mod service {
     use windows::Win32::System::Services::*;
     use windows::Win32::System::Threading::SetEvent;
 
-    type Whole = Arc<Hub<Device<Web>>>;
+    type Whole = Arc<Hub<Device<Web, Wg>>>;
     static STOP: OnceLock<(Whole, Arc<Owned>)> = OnceLock::new();
     static STATUS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -94,7 +96,8 @@ mod service {
     unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
         let name = wide(SERVICE);
         let Ok(stop) = Owned::event().map(Arc::new) else { return };
-        let hub = Arc::new(Hub::new(Device::new(Box::new(open))));
+        let ledger = Arc::new(Ledger::default());
+        let hub = Arc::new(Hub::new(Device::new(Box::new(open), Wg::new(ledger.clone()), ledger)));
         let _ = STOP.set((hub.clone(), stop.clone()));
         let Ok(handle) = (unsafe { RegisterServiceCtrlHandlerExW(PCWSTR(name.as_ptr()), Some(handler), None) }) else { return };
         STATUS.store(handle.0, Ordering::SeqCst);
@@ -102,7 +105,15 @@ mod service {
         // Ein Abruf kann noch laufen, wenn der Dienst endet: Gespeichert wird immer ganz oder gar nicht
         let h = hub.clone();
         std::thread::spawn(move || h.engine.watch());
+        let h = hub.clone();
+        let (gone, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            h.engine.hold();
+            let _ = gone.send(());
+        });
         pipe::run(hub, stop);
+        // der Adapter verschwände auch mit dem Prozess, die eigene Route zum Server nicht
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
         report(SERVICE_STOPPED);
     }
 }

@@ -25,16 +25,16 @@ struct Limited {
 }
 
 impl Limited {
-    fn new(r: Http) -> Limited {
+    fn new(r: Http) -> std::io::Result<Limited> {
         let request = Arc::new(Mutex::new(Some(r)));
         let (done, over) = mpsc::channel::<()>();
         let same = request.clone();
-        std::thread::spawn(move || {
+        std::thread::Builder::new().spawn(move || {
             if over.recv_timeout(WHOLE) == Err(mpsc::RecvTimeoutError::Timeout) {
                 drop(same.lock().unwrap_or_else(PoisonError::into_inner).take());
             }
-        });
-        Limited { request, _done: done }
+        })?;
+        Ok(Limited { request, _done: done })
     }
     /// Für den nächsten Schritt, oder die Zeit ist um
     fn get(&self) -> windows::core::Result<*mut c_void> {
@@ -133,7 +133,7 @@ impl Web {
                 head.push_str(&format!("If-None-Match: {e}\r\n"));
             }
             let head: Vec<u16> = head.encode_utf16().collect();
-            let r = Limited::new(r);
+            let r = Limited::new(r).map_err(windows::core::Error::from)?;
             WinHttpSendRequest(r.get()?, Some(&head), None, 0, 0, 0)?;
             WinHttpReceiveResponse(r.get()?, std::ptr::null_mut())?;
 

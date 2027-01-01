@@ -9,6 +9,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const https = require('node:https');
 const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
@@ -20,6 +21,8 @@ const BIN = process.env.GC_VPN_BIN;
 const SERVICE = 'GateControlVpn';
 const PERSON = 'gcvpnperson';
 const GUEST = 'gcvpnguest';
+const HOST = 'gcvpn.test';
+const VPN = 'vpn.gcvpn.test';
 const password = `${crypto.randomBytes(12).toString('hex')}aA1!`;
 const probe = BIN && path.join(BIN, 'gc-vpn-probe.exe');
 const FOLDER = path.join(process.env.ProgramData || '', 'GateControlVpnService');
@@ -82,6 +85,65 @@ const order = (o, more = {}) => JSON.stringify({ order: o, ...more });
 const hello = { ok: true, version: 1 };
 const refused = (code) => ({ ok: false, code });
 
+/** An address of this PC that is not the loopback: a VPN server is never this PC itself. */
+const ownAddress = () => Object.values(os.networkInterfaces()).flat().find((a) => a.family === 'IPv4' && !a.internal).address;
+
+/** A GateControl server at https://gcvpn.test, with a certificate this PC trusts (good) and one it does not (bad). `body` gets both. */
+async function withServer(body) {
+  const hosts = path.join(process.env.SystemRoot, 'System32', 'drivers', 'etc', 'hosts');
+  const before = fs.readFileSync(hosts, 'utf8');
+  const made = path.join(BIN, 'made');
+  fs.mkdirSync(made);
+  // one certificate this PC trusts, for the name; one it does not
+  powershell(`foreach ($n in 'good','bad') {
+    $c = New-SelfSignedCertificate -DnsName '${HOST}' -CertStoreLocation Cert:\\LocalMachine\\My -NotAfter (Get-Date).AddDays(2)
+    $p = ConvertTo-SecureString $env:GC_PW -AsPlainText -Force
+    Export-PfxCertificate -Cert $c -FilePath (Join-Path $env:GC_DIR "$n.pfx") -Password $p | Out-Null
+    if ($n -eq 'good') {
+      Export-Certificate -Cert $c -FilePath (Join-Path $env:GC_DIR 'good.cer') | Out-Null
+      Import-Certificate -FilePath (Join-Path $env:GC_DIR 'good.cer') -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null
+      Set-Content (Join-Path $env:GC_DIR 'thumb') $c.Thumbprint -NoNewline
+    }
+    Remove-Item "Cert:\\LocalMachine\\My\\$($c.Thumbprint)"
+  }`, { GC_DIR: made });
+  fs.writeFileSync(hosts, `${before}\r\n127.0.0.1 ${HOST}\r\n${ownAddress()} ${VPN}\r\n`);
+
+  const srv = { asked: [], policy: { killSwitch: 'required', autoConnect: 'user' }, answer: null, config: null };
+  const serve = (pfx) => new Promise((resolve) => {
+    const s = https.createServer({ pfx: fs.readFileSync(path.join(made, pfx)), passphrase: password }, (req, res) => {
+      srv.asked.push({ method: req.method, url: req.url, headers: req.headers });
+      if (srv.answer) { srv.answer(req, res); return; }
+      const [p, q = ''] = req.url.split('?');
+      const json = (body, head = {}) => { res.writeHead(200, { 'content-type': 'application/json', ...head }); res.end(JSON.stringify(body)); };
+      if (p === '/api/v1/client/policy') {
+        const etag = `"${crypto.createHash('sha1').update(JSON.stringify(srv.policy)).digest('hex')}"`;
+        if (req.headers['if-none-match'] === etag) { res.writeHead(304); res.end(); return; }
+        json({ ok: true, version: 'x', policy: srv.policy }, { etag });
+      } else if (p === '/api/v1/client/config' || p === '/api/v1/client/config/check') {
+        const config = srv.config();
+        const hash = crypto.createHash('sha256').update(config).digest('hex');
+        json(q === `hash=${hash}` ? { ok: true, updated: false } : { ok: true, updated: true, config, hash });
+      } else { res.writeHead(404); res.end(); }
+    });
+    s.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const good = await serve('good.pfx');
+  const bad = await serve('bad.pfx');
+  const at = (s) => `https://${HOST}:${s.address().port}`;
+  try {
+    await body({ srv, good, bad, at });
+  } finally {
+    console.log(powershell(`(Get-EventLog -LogName Application -Source ${SERVICE} -Newest 12 | ForEach-Object { $_.ReplacementStrings }) -join ' | '`));
+    fs.writeFileSync(hosts, before);
+    for (const s of [good, bad]) { s.close(); s.closeAllConnections(); }
+    powershell('Remove-Item "Cert:\\LocalMachine\\Root\\$(Get-Content (Join-Path $env:GC_DIR thumb))"', { GC_DIR: made });
+    fs.rmSync(made, { recursive: true });
+    if (state() === 'RUNNING') await stop();
+    fs.rmSync(FOLDER, { recursive: true, force: true });
+    await start();
+  }
+}
+
 describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () => {
   before(async () => {
     for (const name of [PERSON, GUEST]) powershell(`New-LocalUser -Name '${name}' -Password (ConvertTo-SecureString $env:GC_PW -AsPlainText -Force) | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member '${name}'`);
@@ -140,50 +202,10 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     assert.deepEqual([now(), stored()], [MOVED, { moved: true }]);
   });
 
-  it('is set up by an administrator, asks the server itself, and keeps what it knows', async () => {
-    const HOST = 'gcvpn.test';
-    const hosts = path.join(process.env.SystemRoot, 'System32', 'drivers', 'etc', 'hosts');
-    const before = fs.readFileSync(hosts, 'utf8');
-    const made = path.join(BIN, 'made');
-    fs.mkdirSync(made);
-    // one certificate this PC trusts, for the name; one it does not
-    powershell(`foreach ($n in 'good','bad') {
-      $c = New-SelfSignedCertificate -DnsName '${HOST}' -CertStoreLocation Cert:\\LocalMachine\\My -NotAfter (Get-Date).AddDays(2)
-      $p = ConvertTo-SecureString $env:GC_PW -AsPlainText -Force
-      Export-PfxCertificate -Cert $c -FilePath (Join-Path $env:GC_DIR "$n.pfx") -Password $p | Out-Null
-      if ($n -eq 'good') {
-        Export-Certificate -Cert $c -FilePath (Join-Path $env:GC_DIR 'good.cer') | Out-Null
-        Import-Certificate -FilePath (Join-Path $env:GC_DIR 'good.cer') -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null
-        Set-Content (Join-Path $env:GC_DIR 'thumb') $c.Thumbprint -NoNewline
-      }
-      Remove-Item "Cert:\\LocalMachine\\My\\$($c.Thumbprint)"
-    }`, { GC_DIR: made });
-    fs.writeFileSync(hosts, `${before}\r\n127.0.0.1 ${HOST}\r\n`);
-
+  it('is set up by an administrator, asks the server itself, and keeps what it knows', () => withServer(async ({ srv, good, bad, at }) => {
     const wg = (n, key) => `[Interface]\nPrivateKey = ${key}\nAddress = 10.8.0.${n}/32\nDNS = 10.8.0.1\n\n[Peer]\nPublicKey = ${Buffer.alloc(32, 9).toString('base64')}\nEndpoint = vpn.example.com:51820\nAllowedIPs = 0.0.0.0/0\n`;
     const [mine, other] = [1, 2].map((n) => Buffer.alloc(32, n).toString('base64'));
-    const srv = { asked: [], key: mine, n: 2, policy: { killSwitch: 'required', autoConnect: 'user' }, answer: null };
-    const serve = (pfx) => new Promise((resolve) => {
-      const s = https.createServer({ pfx: fs.readFileSync(path.join(made, pfx)), passphrase: password }, (req, res) => {
-        srv.asked.push({ method: req.method, url: req.url, headers: req.headers });
-        if (srv.answer) { srv.answer(req, res); return; }
-        const [p, q = ''] = req.url.split('?');
-        const json = (body, head = {}) => { res.writeHead(200, { 'content-type': 'application/json', ...head }); res.end(JSON.stringify(body)); };
-        if (p === '/api/v1/client/policy') {
-          const etag = `"${crypto.createHash('sha1').update(JSON.stringify(srv.policy)).digest('hex')}"`;
-          if (req.headers['if-none-match'] === etag) { res.writeHead(304); res.end(); return; }
-          json({ ok: true, version: 'x', policy: srv.policy }, { etag });
-        } else if (p === '/api/v1/client/config' || p === '/api/v1/client/config/check') {
-          const config = wg(srv.n, srv.key);
-          const hash = crypto.createHash('sha256').update(config).digest('hex');
-          json(q === `hash=${hash}` ? { ok: true, updated: false } : { ok: true, updated: true, config, hash });
-        } else { res.writeHead(404); res.end(); }
-      });
-      s.listen(0, '127.0.0.1', () => resolve(s));
-    });
-    const good = await serve('good.pfx');
-    const bad = await serve('bad.pfx');
-    const at = (s) => `https://${HOST}:${s.address().port}`;
+    Object.assign(srv, { key: mine, n: 2, config: () => wg(srv.n, srv.key) });
     const key = (c) => `gcs_${c.repeat(64)}`;
     const setup = (server, k) => order('setup', { server, key: key(k) });
     const one = (r) => r.at(-1);
@@ -198,90 +220,180 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       await stop();
       await start();
     };
+    await again();
+    assert.deepEqual(one(await asPerson('ask', setup(at(good), 'a'))), refused('admin_needed'));
+    assert.deepEqual(one(await adminAsync('ask', setup(`http://${HOST}`, 'a'))), refused('invalid'));
+    assert.deepEqual(one(await adminAsync('ask', setup(at(bad), 'a'))), refused('certificate'), 'nobody this PC trusts');
+    assert.deepEqual(one(await adminAsync('ask', setup(at(good).replace(HOST, '127.0.0.1'), 'a'))), refused('certificate'), 'the name has to match');
+    assert.deepEqual(srv.asked, [], 'the key has gone nowhere');
+    // what is no answer: refused, led elsewhere, without an end
+    srv.answer = (req, res) => { res.writeHead(401); res.end(); };
+    assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('refused'));
+    srv.answer = (req, res) => { res.writeHead(302, { location: `${at(good)}/elsewhere` }); res.end(); };
+    assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('unreachable'));
+    assert.ok(!srv.asked.some((a) => a.url === '/elsewhere'));
+    srv.answer = (req, res) => { res.writeHead(200); const t = setInterval(() => res.write(Buffer.alloc(65536, 32)), 1); res.on('close', () => clearInterval(t)); };
+    assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('unreachable'));
+    // headers that never end: the limit is for the whole question, not for each step
+    srv.answer = (req) => { const t = setInterval(() => req.socket.write(' '), 3000); req.socket.write('HTTP/1.1 200 OK\r\nx: '); req.socket.on('close', () => clearInterval(t)); };
+    const asked = Date.now();
+    assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('unreachable'));
+    const took = Date.now() - asked;
+    console.log(`headers without an end: over after ${took} ms`);
+    assert.ok(took < 40000, `${took} ms`);
+    srv.answer = null;
+    assert.deepEqual((await adminAsync('ask', order('status')))[1].vpn, { state: 'not_set_up' });
+
+    // a broken file waits for an administrator, and then goes beside
+    await again('{"server":');
+    assert.deepEqual(one(await asPerson('ask', order('look'))), refused('store'));
+    srv.asked = [];
+    assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), ok);
+    assert.equal(fs.readdirSync(FOLDER).filter((n) => n.startsWith('state.broken-')).length, 1);
+    assert.deepEqual(srv.asked.map((a) => [a.method, a.url, a.headers['x-api-token'], a.headers['x-machine-fingerprint']]),
+      ['/api/v1/client/config', '/api/v1/client/policy'].map((u) => ['GET', u, key('a'), getMachineFingerprint()]), 'the same mark of the PC as the app');
+    const [, now] = await asPerson('ask', order('status'));
+    assert.deepEqual([now.vpn, now.rules], [{ state: 'off' }, { always_on: false, kill_switch: true, admin_only: false }]);
+    assert.ok(!JSON.stringify(now).includes(HOST), 'not where it asks');
+    assert.deepEqual(await asPerson('meddle', FOLDER), [Array(6).fill(5)]);
+    assert.deepEqual(one(await adminAsync('ask', order('killswitch', { on: true }))), refused('no_kill_switch'));
+
+    // an ordinary account: a new key of the same device, and a look
+    assert.deepEqual(one(await asPerson('ask', order('renew', { key: key('b') }))), ok);
+    assert.equal(stored().key, key('b'));
+    srv.key = other;
+    assert.deepEqual(one(await asPerson('ask', order('renew', { key: key('c') }))), refused('other_device'));
+    assert.deepEqual([stored().key, stored().candidates], [key('b'), undefined]);
+    srv.key = mine;
+    Object.assign(srv, { n: 7, policy: { killSwitch: 'user', autoConnect: 'always_on' } });
+    assert.deepEqual(one(await asPerson('ask', order('look'))), ok);
+    assert.match(stored().config, /10\.8\.0\.7/);
+    assert.deepEqual(one(await adminAsync('ask', order('disconnect'))), refused('policy'));
+
+    // a start: known at once, then it asks by itself; the server away changes nothing
+    srv.asked = [];
+    await stop();
+    await start();
+    for (let i = 0; i < 100 && srv.asked.length < 2; i++) await sleep(100);
+    assert.ok(srv.asked.length >= 2, 'asks by itself');
+    good.close();
+    good.closeAllConnections();
+    assert.deepEqual(one(await asPerson('ask', order('look'))), refused('unreachable'));
+    const [, gone] = await adminAsync('ask', order('status'));
+    assert.deepEqual([gone.vpn, gone.rules.always_on], [{ state: 'connecting', waits: gone.vpn.waits, problem: 'unreachable' }, true]);
+
+    // a server that does not answer does not hold up the state or the end
+    const mute = net.createServer((s) => { s.on('error', () => {}); }); // the service goes away in the middle of it
+    await new Promise((r) => { mute.listen(0, '127.0.0.1', r); });
+    const waiting = spawn(probe, ['ask', setup(at(mute), 'd')], { stdio: 'ignore' });
+    await sleep(1500);
+    assert.equal((await adminAsync('ask', order('status')))[1].ok, true);
+    const began = Date.now();
+    await stop();
+    assert.ok(Date.now() - began < 8000, `${Date.now() - began} ms`);
+    waiting.kill();
+    mute.close();
+  }));
+
+  it('holds the tunnel: connects, comes back after a start, and leaves nothing behind', () => withServer(async ({ srv, good, at }) => {
+    const raw = (k) => Buffer.from(k.export({ format: 'der', type: k.type === 'public' ? 'spki' : 'pkcs8' }).subarray(-32));
+    const pair = () => { const k = crypto.generateKeyPairSync('x25519'); return { secret: raw(k.privateKey), open: raw(k.publicKey) }; };
+    const [far, mine, psk] = [pair(), pair(), crypto.randomBytes(32)];
+    const peerExe = path.join(BIN, 'wg-peer.exe');
+    const built = spawnSync('go', ['build', '-o', peerExe, '.'], { cwd: path.join(__dirname, 'fixtures', 'wg-peer'), encoding: 'utf8' });
+    assert.equal(built.status, 0, built.stderr);
+    const peer = spawn(peerExe, { stdio: ['pipe', 'pipe', 'inherit'] });
+    const port = await new Promise((resolve, reject) => {
+      peer.once('exit', (c) => reject(new Error(`the other end is over: ${c}`)));
+      peer.stdout.once('data', (d) => resolve(JSON.parse(String(d)).port));
+      peer.stdin.write(`${JSON.stringify({ privateKey: far.secret.toString('hex'), clientPublicKey: mine.open.toString('hex'), presharedKey: psk.toString('hex'), address: '10.98.7.1', clientAddress: '10.98.7.2' })}\n`);
+    });
+    const wg = ({ allowed = '10.98.7.0/24', endpoint = `${VPN}:${port}` } = {}) => ['[Interface]', `PrivateKey = ${mine.secret.toString('base64')}`, 'Address = 10.98.7.2/32', 'DNS = 10.98.7.1', 'MTU = 1380', '',
+      '[Peer]', `PublicKey = ${far.open.toString('base64')}`, `PresharedKey = ${psk.toString('base64')}`, `AllowedIPs = ${allowed}`, `Endpoint = ${endpoint}`, ''].join('\n');
+    Object.assign(srv, { config: () => wg(), policy: { killSwitch: 'user', autoConnect: 'user' } });
+    const one = async (...o) => (await asPerson('ask', order(...o))).at(-1);
+    const vpn = async () => (await one('status')).vpn;
+    const wait = async (want) => { let v; for (let i = 0; i < 100; i++) { v = await vpn(); if (v.state === want) return; await sleep(200); } assert.fail(`${JSON.stringify(v)} instead of ${want}`); };
+    const json = (script) => JSON.parse(powershell(`${script} | ConvertTo-Json -Compress`) || 'null');
+    const adapter = () => powershell("(Get-NetAdapter -Name gatecontrol0 -ErrorAction SilentlyContinue).Status");
+    const data = crypto.randomBytes(2 * 1024 * 1024);
+    const echo = async () => {
+      const r = await fetch('http://10.98.7.1:8080/', { method: 'POST', body: data, signal: AbortSignal.timeout(20000) });
+      return Buffer.from(await r.arrayBuffer()).equals(data);
+    };
+    const dll = path.join(BIN, 'wireguard.dll');
+    const beside = () => powershell("(Get-NetRoute -DestinationPrefix 192.0.2.77/32 -ErrorAction SilentlyContinue | ForEach-Object { $_.NextHop }) -join ','");
     try {
-      await again();
-      assert.deepEqual(one(await asPerson('ask', setup(at(good), 'a'))), refused('admin_needed'));
-      assert.deepEqual(one(await adminAsync('ask', setup(`http://${HOST}`, 'a'))), refused('invalid'));
-      assert.deepEqual(one(await adminAsync('ask', setup(at(bad), 'a'))), refused('certificate'), 'nobody this PC trusts');
-      assert.deepEqual(one(await adminAsync('ask', setup(at(good).replace(HOST, '127.0.0.1'), 'a'))), refused('certificate'), 'the name has to match');
-      assert.deepEqual(srv.asked, [], 'the key has gone nowhere');
-      // what is no answer: refused, led elsewhere, without an end
-      srv.answer = (req, res) => { res.writeHead(401); res.end(); };
-      assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('refused'));
-      srv.answer = (req, res) => { res.writeHead(302, { location: `${at(good)}/elsewhere` }); res.end(); };
-      assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('unreachable'));
-      assert.ok(!srv.asked.some((a) => a.url === '/elsewhere'));
-      srv.answer = (req, res) => { res.writeHead(200); const t = setInterval(() => res.write(Buffer.alloc(65536, 32)), 1); res.on('close', () => clearInterval(t)); };
-      assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('unreachable'));
-      // headers that never end: the limit is for the whole question, not for each step
-      srv.answer = (req) => { const t = setInterval(() => req.socket.write(' '), 3000); req.socket.write('HTTP/1.1 200 OK\r\nx: '); req.socket.on('close', () => clearInterval(t)); };
-      const asked = Date.now();
-      assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('unreachable'));
-      const took = Date.now() - asked;
-      console.log(`headers without an end: over after ${took} ms`);
-      assert.ok(took < 40000, `${took} ms`);
-      srv.answer = null;
-      assert.deepEqual((await adminAsync('ask', order('status')))[1].vpn, { state: 'not_set_up' });
-
-      // a broken file waits for an administrator, and then goes beside
-      await again('{"server":');
-      assert.deepEqual(one(await asPerson('ask', order('look'))), refused('store'));
-      srv.asked = [];
-      assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), ok);
-      assert.equal(fs.readdirSync(FOLDER).filter((n) => n.startsWith('state.broken-')).length, 1);
-      assert.deepEqual(srv.asked.map((a) => [a.method, a.url, a.headers['x-api-token'], a.headers['x-machine-fingerprint']]),
-        ['/api/v1/client/config', '/api/v1/client/policy'].map((u) => ['GET', u, key('a'), getMachineFingerprint()]), 'the same mark of the PC as the app');
-      const [, now] = await asPerson('ask', order('status'));
-      assert.deepEqual([now.vpn, now.rules], [{ state: 'ready' }, { always_on: false, kill_switch: true, admin_only: false }]);
-      assert.ok(!JSON.stringify(now).includes(HOST), 'not where it asks');
-      assert.deepEqual(await asPerson('meddle', FOLDER), [Array(6).fill(5)]);
-      assert.deepEqual(one(await adminAsync('ask', order('connect'))), refused('no_tunnel'));
-
-      // an ordinary account: a new key of the same device, and a look
-      assert.deepEqual(one(await asPerson('ask', order('renew', { key: key('b') }))), ok);
-      assert.equal(stored().key, key('b'));
-      srv.key = other;
-      assert.deepEqual(one(await asPerson('ask', order('renew', { key: key('c') }))), refused('other_device'));
-      assert.deepEqual([stored().key, stored().candidates], [key('b'), undefined]);
-      srv.key = mine;
-      Object.assign(srv, { n: 7, policy: { killSwitch: 'user', autoConnect: 'always_on' } });
-      assert.deepEqual(one(await asPerson('ask', order('look'))), ok);
-      assert.match(stored().config, /10\.8\.0\.7/);
-      assert.deepEqual(one(await adminAsync('ask', order('disconnect'))), refused('policy'));
-
-      // a start: known at once, then it asks by itself; the server away changes nothing
-      srv.asked = [];
       await stop();
-      await start();
-      for (let i = 0; i < 100 && srv.asked.length < 2; i++) await sleep(100);
-      assert.ok(srv.asked.length >= 2, 'asks by itself');
-      good.close();
-      good.closeAllConnections();
-      assert.deepEqual(one(await asPerson('ask', order('look'))), refused('unreachable'));
-      const [, gone] = await adminAsync('ask', order('status'));
-      assert.deepEqual([gone.vpn, gone.rules.always_on], [{ state: 'ready', problem: 'unreachable' }, true]);
-
-      // a server that does not answer does not hold up the state or the end
-      const mute = net.createServer((s) => { s.on('error', () => {}); }); // the service goes away in the middle of it
-      await new Promise((r) => { mute.listen(0, '127.0.0.1', r); });
-      const waiting = spawn(probe, ['ask', setup(at(mute), 'd')], { stdio: 'ignore' });
-      await sleep(1500);
-      assert.equal((await adminAsync('ask', order('status')))[1].ok, true);
-      const began = Date.now();
-      await stop();
-      assert.ok(Date.now() - began < 8000, `${Date.now() - began} ms`);
-      waiting.kill();
-      mute.close();
-    } finally {
-      console.log(powershell(`(Get-EventLog -LogName Application -Source ${SERVICE} -Newest 12 | ForEach-Object { $_.ReplacementStrings }) -join ' | '`));
-      fs.writeFileSync(hosts, before);
-      for (const s of [good, bad]) { s.close(); s.closeAllConnections(); }
-      powershell('Remove-Item "Cert:\\LocalMachine\\Root\\$(Get-Content (Join-Path $env:GC_DIR thumb))"', { GC_DIR: made });
-      if (state() === 'RUNNING') await stop();
       fs.rmSync(FOLDER, { recursive: true, force: true });
       await start();
+      assert.deepEqual((await adminAsync('ask', order('setup', { server: at(good), key: `gcs_${'a'.repeat(64)}` }))).at(-1), { ok: true });
+      assert.deepEqual(await one('connect'), refused('driver'), 'without its file');
+      assert.deepEqual(await vpn(), { state: 'connecting', waits: 'driver' });
+      fs.copyFileSync(path.join(__dirname, '..', 'resources', 'bin', 'wireguard.dll'), dll);
+      await wait('connected');
+      assert.equal(await echo(), true);
+      let now = await vpn();
+      for (let i = 0; i < 20 && now.received < data.length; i++) { await sleep(300); now = await vpn(); } // read every few seconds
+      assert.ok(now.sent > data.length && now.received > data.length, JSON.stringify(now));
+      assert.deepEqual(json("Get-NetIPInterface -InterfaceAlias gatecontrol0 -AddressFamily IPv4 | Select-Object NlMtu"), { NlMtu: 1380 });
+      assert.deepEqual(json("Get-DnsClientServerAddress -InterfaceAlias gatecontrol0 -AddressFamily IPv4 | Select-Object ServerAddresses").ServerAddresses, ['10.98.7.1']);
+
+      // a start is no disconnect; a disconnect lasts over a start
+      await stop();
+      assert.equal(adapter(), '', 'gone with the service');
+      await start();
+      await wait('connected');
+      assert.equal(await echo(), true);
+      assert.equal((await one('disconnect')).ok, true);
+      assert.deepEqual([await vpn(), adapter()], [{ state: 'off' }, '']);
+      await stop();
+      await start();
+      await sleep(2000);
+      assert.deepEqual(await vpn(), { state: 'off' });
+      const began = Date.now();
+      assert.equal((await one('connect')).ok, true);
+      console.log(`connect again: ${Date.now() - began} ms`);
+      assert.equal(await echo(), true);
+
+      // everything through the tunnel, to a server that does not answer: the way to it stays beside the tunnel
+      const router = powershell("(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).NextHop");
+      srv.config = () => wg({ allowed: '0.0.0.0/0', endpoint: '192.0.2.77:51820' });
+      assert.equal((await one('look')).ok, true);
+      for (let i = 0; i < 50 && !beside(); i++) await sleep(100);
+      assert.equal(beside(), router);
+      // the process ends without a word, and the route stays; the next one clears it away
+      spawnSync('taskkill', ['/f', '/im', 'gc-vpn-service.exe']);
+      await until('STOPPED');
+      for (let i = 0; i < 30 && adapter(); i++) await sleep(200); // Windows takes it away by itself, a moment later
+      assert.deepEqual([adapter(), beside()], ['', router]);
+      await start();
+      await wait('connecting');
+      await sleep(1500);
+      assert.equal((await one('disconnect')).ok, true);
+      assert.deepEqual([await vpn(), adapter(), beside()], [{ state: 'off' }, '', '']);
+      // somebody else's route to the server, set on purpose: used, and never taken away
+      powershell(`New-NetRoute -DestinationPrefix 192.0.2.77/32 -NextHop ${router} -InterfaceIndex (Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).InterfaceIndex -PolicyStore ActiveStore | Out-Null`);
+      try {
+        assert.equal(beside(), router);
+        const connecting = one('connect');
+        await wait('connecting');
+        await sleep(3000);
+        assert.equal(beside(), router);
+        assert.equal((await one('disconnect')).ok, true);
+        assert.deepEqual(await connecting, refused('ended'));
+        assert.deepEqual([adapter(), beside()], ['', router]);
+        await stop();
+        await start();
+        assert.equal(beside(), router);
+      } finally { powershell('Remove-NetRoute -DestinationPrefix 192.0.2.77/32 -Confirm:$false'); }
+    } finally {
+      peer.kill();
+      if (state() === 'RUNNING') await stop();
+      fs.rmSync(dll, { force: true });
+      fs.rmSync(peerExe, { force: true });
     }
-  });
+  }));
 
   it('takes nothing that is not exactly a message', () => {
     assert.deepEqual(admin('ask', '{"order":"connect","order":"status"}', '{"order":"run"}', 'x', order('status')).slice(1, 4), Array(3).fill(refused('invalid')));

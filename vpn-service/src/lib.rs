@@ -6,7 +6,10 @@ pub mod device;
 pub mod hub;
 pub mod limits;
 pub mod protocol;
+pub mod route;
 pub mod rules;
 pub mod store;
+pub mod tunnel;
 #[cfg(windows)]
 pub mod win;
+pub mod wire;
