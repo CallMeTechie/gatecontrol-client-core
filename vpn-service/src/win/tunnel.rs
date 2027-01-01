@@ -8,6 +8,7 @@ use crate::tunnel::Net;
 use crate::wire::{self, Traffic};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::os::windows::ffi::OsStringExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -17,6 +18,7 @@ use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::{IF_OPER_STATUS, NET_LUID_LH};
 use windows::Win32::Networking::WinSock::*;
 use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 const NAME: &str = "gatecontrol0";
 const KIND: &str = "GateControl";
@@ -327,10 +329,23 @@ fn flush() {
 }
 
 /// So lange darf die eigene Namensabfrage dauern
-pub const NAMES: Duration = Duration::from_secs(4);
+const NAMES: Duration = Duration::from_secs(4);
+
+/// Nach einem Namen fragen, solange die Sperre steht: ohne den Dienst von Windows, aber in derselben Reihenfolge.
+pub fn look_up(name: &str) -> Vec<IpAddr> {
+    let mut dir = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut dir)) } as usize;
+    let file = dir.get(..n).filter(|d| !d.is_empty()).map(|d| std::path::PathBuf::from(std::ffi::OsString::from_wide(d)).join(r"drivers\etc\hosts"));
+    let here = file.and_then(|f| std::fs::read(f).ok()).map(|t| dns::hosts(&String::from_utf8_lossy(&t), name)).unwrap_or_default();
+    if here.is_empty() {
+        dns::lookup(name, &name_servers(), NAMES)
+    } else {
+        here
+    }
+}
 
 /// Die Namensserver aller Adapter, die gerade etwas mit dem Netz zu tun haben, auch der des Tunnels
-pub fn name_servers() -> Vec<SocketAddr> {
+fn name_servers() -> Vec<SocketAddr> {
     let mut b = vec![0u64; 8 * 1024];
     let mut size = (b.len() * 8) as u32;
     let first = b.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
@@ -395,7 +410,7 @@ fn said(f: Failed) -> &'static str {
 impl Net for Wg {
     fn resolve(&self, name: &str, shut: bool) -> Vec<IpAddr> {
         if shut {
-            return dns::lookup(name, &name_servers(), NAMES);
+            return look_up(name);
         }
         (name, 0u16).to_socket_addrs().map(|all| all.map(|a| a.ip()).collect()).unwrap_or_default()
     }

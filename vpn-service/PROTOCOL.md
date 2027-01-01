@@ -126,8 +126,12 @@ Adresse und Port, und Namensabfragen. Woran Windows ihn erkennt: sein Programm u
 Solange sie steht, fragt der Dienst selbst nach Namen (`src/dns.rs`), zuerst nimmt er aber die Adresse, unter der der Server zuletzt
 geantwortet hat (`src/reach.rs`). Eine gefälschte Antwort öffnet nichts: Zertifikat und Schlüssel werden trotzdem geprüft.
 
-**Notausgang** (`src/win/rescue.rs`), nur mit Administratorrechten: hält den Dienst an, löscht die eigenen Filter, merkt sich das Aussetzen und
-startet ihn wieder. Er braucht dafür weder den Dienst noch etwas, was dieser sich gemerkt hat.
+**Notausgang** (gc-vpn-unblock.exe, `src/win/rescue.rs`), nur mit Administratorrechten: hält den Dienst an, löscht die eigenen Filter, merkt sich
+das Aussetzen und startet ihn wieder. Er braucht dafür weder den Dienst noch etwas, was dieser sich gemerkt hat. Das Aussetzen gilt auch nach
+einem Neustart des PCs, bis das VPN wieder einmal steht.
+
+**Ohne den Dienst keine Sperre:** Die Filter gehören für Windows zu `GateControlVpn`. Ist der Dienst entfernt oder startet er nicht von selbst,
+setzt Windows sie beim nächsten Hochfahren nicht wieder ein. Wer ihn entfernt, ruft trotzdem vorher den Notausgang auf: Bis zum Neustart gelten sie.
 
 ## Abrufen
 

@@ -235,8 +235,16 @@ pub fn on(b: &Block) -> Result<(), Failed> {
     let mut name = wide("GateControl VPN");
     let show = FWPM_DISPLAY_DATA0 { name: PWSTR(name.as_mut_ptr()), description: PWSTR::null() };
     let mut provider = PROVIDER;
+    // Gibt es den Dienst nicht mehr, oder soll er nicht von selbst starten, setzt Windows die Filter beim Hochfahren nicht wieder ein
+    let mut owner = wide(SERVICE);
     e.transaction(|| {
-        let p = FWPM_PROVIDER0 { providerKey: PROVIDER, displayData: show, flags: FWPM_PROVIDER_FLAG_PERSISTENT, ..Default::default() };
+        let p = FWPM_PROVIDER0 {
+            providerKey: PROVIDER,
+            displayData: show,
+            flags: FWPM_PROVIDER_FLAG_PERSISTENT,
+            serviceName: PWSTR(owner.as_mut_ptr()),
+            ..Default::default()
+        };
         unless("filter_provider", unsafe { FwpmProviderAdd0(e.0, &p, None) }, FWP_E_ALREADY_EXISTS)?;
         let l = FWPM_SUBLAYER0 {
             subLayerKey: LAYER,

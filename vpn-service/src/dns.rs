@@ -152,6 +152,17 @@ fn read(all: &[u8], id: u16, name: &str, kind: u16) -> Option<Reply> {
     Some(Reply::Found(found.into_iter().filter(|(o, a)| names.contains(o) && conf::usable(a)).map(|(_, a)| a).collect()))
 }
 
+/// Was in der Datei `hosts` zu diesem Namen steht. Windows sieht dort auch zuerst nach.
+pub fn hosts(text: &str, name: &str) -> Vec<IpAddr> {
+    text.lines()
+        .filter_map(|l| {
+            let mut words = l.split('#').next()?.split_whitespace();
+            let ip: IpAddr = words.next()?.parse().ok()?;
+            (words.any(|w| w.eq_ignore_ascii_case(name)) && conf::usable(&ip)).then_some(ip)
+        })
+        .collect()
+}
+
 fn exchange(server: SocketAddr, q: &[u8], id: u16, name: &str, kind: u16, until: Instant) -> Option<Vec<IpAddr>> {
     let any: SocketAddr = if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
     let s = UdpSocket::bind(any).ok()?;
@@ -329,6 +340,13 @@ mod tests {
         assert!(lookup(NAME, &[none], soon).is_empty());
         assert!(began.elapsed() < soon * 2);
         assert!(lookup("not a name", &[none], soon).is_empty() && lookup(NAME, &[], soon).is_empty());
+    }
+
+    #[test]
+    fn the_hosts_file_counts_too() {
+        let t = "# 192.0.2.9 vpn.example.com\r\n192.0.2.1\tother VPN.example.com # so\r\n127.0.0.1 vpn.example.com\r\n2001:db8::1 vpn.example.com\r\n192.0.2.2 vpn.example.com.example.org\r\nvpn.example.com\r\n";
+        assert_eq!(hosts(t, NAME), ["192.0.2.1".parse::<IpAddr>().unwrap(), "2001:db8::1".parse().unwrap()]);
+        assert!(hosts("", NAME).is_empty());
     }
 
     #[test]

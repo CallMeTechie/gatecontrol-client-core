@@ -1,9 +1,8 @@
 //! Fragen an den Server über WinHTTP. Das Zertifikat prüft Windows, ohne Ausnahme; Weiterleitungen werden nicht verfolgt.
 
-use super::tunnel::{name_servers, NAMES};
+use super::tunnel::look_up;
 use super::{failed, log, wide, Failed};
 use crate::access::{Answer, Ask, NoAnswer};
-use crate::dns;
 use crate::reach::Reach;
 use crate::store::Secret;
 use std::ffi::c_void;
@@ -125,8 +124,7 @@ impl Web {
             _ => (host, 443u16),
         };
         let go = |at: Option<IpAddr>| self.ask_at(host, port, at, path, key, etag);
-        let resolve = |name: &str| dns::lookup(name, &name_servers(), NAMES);
-        self.reach.ask(host, port, &resolve, &go, &|e| of(e) == NoAnswer::Network)
+        self.reach.ask(host, port, &look_up, &go, &|e| of(e) == NoAnswer::Network)
     }
 
     /// `at`: unter dieser Adresse, ohne nach dem Namen zu fragen. Geprüft wird das Zertifikat trotzdem für den Namen.

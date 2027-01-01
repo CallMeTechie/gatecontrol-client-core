@@ -16,11 +16,11 @@ impl Drop for Handle {
     }
 }
 
-fn service() -> Result<Handle, Failed> {
-    let name = wide(SERVICE);
+fn service(name: &str, rights: u32) -> Result<Handle, Failed> {
+    let name = wide(name);
     unsafe {
         let m = Handle(OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map_err(failed("manager"))?);
-        OpenServiceW(m.0, PCWSTR(name.as_ptr()), SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS).map(Handle).map_err(failed("service"))
+        OpenServiceW(m.0, PCWSTR(name.as_ptr()), rights).map(Handle).map_err(failed("service"))
     }
 }
 
@@ -43,16 +43,22 @@ fn stop(s: &Handle) -> Result<(), Failed> {
 /// Die Sperre ist danach weg, sonst sagt Err, woran es lag. Dass der Dienst sich nicht anhalten oder wieder starten lässt, hält es
 /// nicht auf: Dann steht das im Ergebnis. → ob er wieder läuft
 pub fn run() -> Result<bool, Failed> {
-    let s = service();
+    // ohne den Filterdienst von Windows ist keine Sperre aufzuheben
+    if let Ok(filters) = service("BFE", SERVICE_START) {
+        let _ = unsafe { StartServiceW(filters.0, None) };
+    }
+    let s = service(SERVICE, SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG);
     let stopped = s.as_ref().map_err(|f| *f).and_then(stop);
-    // zuerst merken: Sonst stellte ein Dienst, der gleich startet, sie wieder her
-    if let Ok(dir) = folder::place() {
-        let store = Store::new(&dir);
-        let _ = store.remember(&Memory { suspended: true, ..store.memory() });
+    // Zuerst merken: Sonst stellte der Dienst sie wieder her, gleich oder nach dem nächsten Hochfahren
+    let kept = folder::place().ok().map(|dir| Store::new(&dir)).is_some_and(|s| s.remember(&Memory { suspended: true, ..s.memory() }).is_ok());
+    if let (false, Ok(s)) = (kept, &s) {
+        // dann soll er gar nicht mehr von selbst starten; Windows setzt die Filter dann auch nicht wieder ein
+        let same = ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE);
+        let _ = unsafe { ChangeServiceConfigW(s.0, same, SERVICE_DEMAND_START, SERVICE_ERROR(SERVICE_NO_CHANGE), None, None, None, None, None, None, None) };
     }
     block::off()?;
     let runs = match (&s, stopped) {
-        (Ok(s), Ok(())) => unsafe { StartServiceW(s.0, None) }.is_ok(),
+        (Ok(s), Ok(())) if kept => unsafe { StartServiceW(s.0, None) }.is_ok(),
         _ => false,
     };
     if block::is_on()? {

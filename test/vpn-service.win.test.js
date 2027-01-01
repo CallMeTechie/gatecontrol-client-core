@@ -399,6 +399,8 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       s.once('connect', () => { s.destroy(); resolve('open'); }).once('error', (e) => resolve(e.code));
     });
     const firewall = () => powershell('Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction | ConvertTo-Json -Compress; (Get-NetFirewallRule).Count');
+    /** Are there filters of ours for the time before Windows starts its own? */
+    const atBoot = () => { spawnSync('netsh', ['wfp', 'show', 'boottimepolicy', `file=${path.join(BIN, 'boot.xml')}`]); const all = fs.readFileSync(path.join(BIN, 'boot.xml'), 'latin1').replace(/\0/g, ''); return /GateControl VPN|6b0f5a0e-2f0c-4c61/i.test(all); };
     const echo = async () => (await fetch('http://10.98.7.1:8080/', { method: 'POST', body: 'x', signal: AbortSignal.timeout(20000) })).text();
     const one = async (...o) => (await asPerson('ask', order(...o))).at(-1);
     const vpn = async () => { const { sent, received, ...v } = (await one('status')).vpn; return v; }; // eslint-disable-line no-unused-vars
@@ -437,11 +439,29 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       // the emergency exit, and back with the next connection
       assert.deepEqual(admin('rescue'), [{ open: true, runs: true }]);
       await until('RUNNING');
+      assert.deepEqual([await vpn(), await reach(), atBoot()], [{ state: 'off', kill_switch: true, suspended: true }, 'open', false]);
+      // it stays open over the next start, until the VPN stands
+      await stop();
+      await start();
+      await sleep(1500);
       assert.deepEqual([await vpn(), await reach()], [{ state: 'off', kill_switch: true, suspended: true }, 'open']);
       assert.equal((await one('connect')).ok, true);
       for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
-      assert.deepEqual([await vpn(), await reach(), await echo()], [{ state: 'connected', kill_switch: true, blocked: true }, 'EACCES', 'x']);
+      assert.deepEqual([await vpn(), await reach(), await echo(), atBoot()], [{ state: 'connected', kill_switch: true, blocked: true }, 'EACCES', 'x', true]);
+
+      // Windows starts its filters again, as after a start of the PC: they hold only for a service that starts by itself
+      await stop();
+      for (const [how, want] of [['auto', 'EACCES'], ['demand', 'open']]) {
+        assert.equal(sc('config', SERVICE, 'start=', how).status, 0);
+        const again = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "$ErrorActionPreference='Stop'; Restart-Service BFE -Force; Start-Service mpssvc"], { encoding: 'utf8', env });
+        console.log(`filters of Windows started again, ${how}: ${again.status} ${again.stderr.trim().slice(0, 200)}`);
+        if (again.status !== 0) break; // not every Windows lets it stop
+        const now = await reach();
+        console.log(`… ${now}`);
+        assert.equal(now, want);
+      }
     } finally {
+      sc('config', SERVICE, 'start=', 'demand');
       console.log(JSON.stringify(admin('rescue')));
       peer.kill();
       if (state() === 'RUNNING') await stop();
