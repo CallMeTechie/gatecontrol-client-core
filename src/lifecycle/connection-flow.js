@@ -29,19 +29,13 @@
  *
  * auto: not the person, the app connects by itself (auto-connect.js); `verify` is told, it may wait longer then.
  *
- * Connected with the kill switch wanted means: it blocks. When it begins to: blocksFirst(). It is looked at again afterwards (the
+ * Connected with the kill switch wanted means: it blocks. It is turned on before the tunnel, for every connect – also
+ * right after the PC has started, when there is no network yet (decided by the user) –, and looked at again afterwards (the
  * person may have turned it on meanwhile). When it does not block, or cannot be turned on, the connect has failed (code
  * 'kill_switch'; whether it blocks all the same says the kill switch itself).
  * failed(err, { aborted }) is never called for a run that disconnect() ended. aborted: the tunnel was taken away in another way;
  * that is no error to report and is not tried again.
  */
-
-/**
- * The one place that says when the kill switch begins to block: before the tunnel, for every connect – also right after the PC
- * has started, when there is no network yet. Otherwise (false) as soon as the server has answered, before „connected“.
- * @param {{ kind: 'connect'|'reconnect', auto: boolean }} _run
- */
-const blocksFirst = (_run) => true;
 
 class Outdated extends Error {
   constructor() { super('Connection run is out of date'); this.outdated = true; }
@@ -106,7 +100,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
   async function up(run) {
     // `wanted` is asked in the step itself: the person may have changed it a moment ago.
     // Restoring a connection: the configuration is the same, rules that are there stay.
-    await run.step(() => (blocksFirst(run) && killSwitch.wanted() && !(run.kind === 'reconnect' && killSwitch.enabled()) ? block() : undefined));
+    await run.step(() => (killSwitch.wanted() && !(run.kind === 'reconnect' && killSwitch.enabled()) ? block() : undefined));
     try {
       await run.step(() => { isUp = false; return tunnel.connect(); }); // until here the tunnel before is still there
       // Not when restoring: without a network there is no answer, and the tunnel comes back by itself once there is one.
