@@ -888,6 +888,8 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       search:       (query) => ipcRenderer.invoke('mail:search', { ...(query || {}) }),
       // „Mit KI“ (feature `aiSearch`): a sentence → { filters, recipients }
       understand:   (q) => ipcRenderer.invoke('mail:search:understand', { q }),
+      // „Antwort aus den Treffern“: { question, ids (≤ 5), to: me.aiSearch.recipients } → { answer, dropped, sent, recipients }
+      answerFromMails: (input) => ipcRenderer.invoke('mail:search:answer', { ...(input || {}) }),
       thread:       (id) => ipcRenderer.invoke('mail:thread', { id }),
       message:      (id, opts) => ipcRenderer.invoke('mail:message', { id, markRead: !(opts && opts.markRead === false) }),
       allowImages:  (id, allow) => ipcRenderer.invoke('mail:images', { id, allow }),

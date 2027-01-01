@@ -326,6 +326,19 @@ describe('MailService', () => {
     srv.state.understood = { code: 'ai_unavailable', reason: 'budget' };
     await assert.rejects(svc.understand('noch ein Satz'), (e) => e.code === 'ai_unavailable' && e.detail.reason === 'budget');
     await assert.rejects(svc.understand('ab'), { code: 'invalid' });
+    // „Antwort aus den Treffern“: these mails, and who the person was shown; fetched while the AI works; a foreign source falls out
+    const me = await svc.me();
+    assert.deepEqual([me.aiSearch.recipients, me.aiSearch.answerMax, me.aiSearch.accounts.length > 0], [[{ name: 'Beispiel KI', local: false }], 5, true]);
+    srv.state.answerPending = 2;
+    const ans = await svc.answerFromMails({ question: 'Wann läuft er aus?', ids: [101, 102], to: me.aiSearch.recipients });
+    assert.deepEqual([ans.answer[0].source, ans.answer.length], [101, 1]);
+    const asked = srv.state.requests.filter((x) => /search\/(answer|ai)/.test(x.path));
+    assert.deepEqual([asked.length, asked[0].body.ids, asked[0].body.to, Object.keys(asked[0].body).sort()], [3, [101, 102], [{ name: 'Beispiel KI', local: false }], ['ids', 'question', 'to', 'today']]);
+    srv.state.answered = { answer: [{ text: 'x', source: 999, quote: 'abc' }, { text: 'ohne Zitat', source: 101 }], dropped: 1 };
+    assert.equal((await svc.answerFromMails({ question: 'Und dann?', ids: [101], to: null })).answer, null);
+    srv.state.answered = { code: 'recipients_changed', recipients: [{ name: 'Andere', local: false }] };
+    await assert.rejects(svc.answerFromMails({ question: 'Und dann?', ids: [101], to: null }), { code: 'recipients_changed' });
+    for (const ids of [[], [101, 101], [1, 2, 3, 4, 5, 6], ['x']]) await assert.rejects(svc.answerFromMails({ question: 'Und dann?', ids }), { code: 'invalid' });
     srv.state.searchSuperseded = true;
     await assert.rejects(svc.search({ q: 'rechnung', stage: 'quick', sid: 'w1' }), (e) => e.code === 'superseded');
     srv.state.searchSuperseded = false;

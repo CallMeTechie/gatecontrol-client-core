@@ -84,7 +84,9 @@ const FEATURES = Object.freeze(['mail', 'ai', 'microsoft', 'drive', 'familyCalen
   // Mail 1.19.0: the AI's to-dos are suggestions — POST ai/<id>/todo/<n> { action: 'task' | 'untask' }, `taken` per to-do
   'todoTasks',
   // Mail 1.21.0: GET search?stage=quick|text|far — the search while typing
-  'searchLive']);
+  'searchLive',
+  // „Mit KI“: POST search/understand, search/answer; me.aiSearch says who gets what goes out
+  'aiSearch']);
 const INVITES = Object.freeze(['request', 'cancel', 'reply', 'counter']);
 const PIM_STATES = Object.freeze(['ok', 'syncing', 'auth_failed', 'unreachable', 'consent_required', 'none', 'off']);
 const SCOPE_RE = /^[A-Za-z0-9_.:/-]{1,100}$/;
@@ -327,6 +329,9 @@ function normalizeMe(v) {
     accounts: arr(o.accounts).map(normalizeAccount).filter(Boolean).slice(0, 50),
     unread: { all: count(u.all) || 0, byAccount },
     settings: normalizeSettings(o.settings),
+    // „Mit KI“ in the search: who gets what goes to the AI (null: the server does not say), the accounts whose mail may
+    aiSearch: features.includes('aiSearch') && obj(o.aiSearch)
+      ? { recipients: aiRecipients(o.aiSearch.recipients), accounts: arr(o.aiSearch.accounts).map(posId).filter(Boolean).slice(0, 50), answerMax: Math.min(count(o.aiSearch.answerMax) || 0, 5) } : null,
   };
 }
 
@@ -723,6 +728,17 @@ function searchChoice(v) {
   if (!o) return null;
   const list = (l, max) => arr(l).map((w) => line(w, SEARCH_WORD_MAX)).filter((w) => w && [...w].length >= 2).slice(0, max);
   return { words: arr(o.words).map((g) => list(g, 8)).filter((g) => g.length).slice(0, 8), from: list(o.from, 8) };
+}
+
+/**
+ * POST search/answer → { answer: [{ text, source: message id, quote }] | null, dropped, sent, recipients }. Only mails that were
+ * asked about count as a source.
+ */
+function normalizeAnswer(v, ids) {
+  const o = obj(v) || {};
+  const answer = arr(o.answer).map(obj).filter((x) => x && line(x.text, 500) && line(x.quote, 400) && ids.includes(posId(x.source))).slice(0, 6)
+    .map((x) => ({ text: line(x.text, 500), source: posId(x.source), quote: line(x.quote, 400) }));
+  return { answer: answer.length ? answer : null, dropped: count(o.dropped) || 0, sent: count(o.sent) || ids.length, recipients: aiRecipients(o.recipients) };
 }
 
 const searchDay = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) ? v : null);
@@ -1409,6 +1425,7 @@ module.exports = {
   searchQuery,
   normalizeUnderstood,
   aiRecipients,
+  normalizeAnswer,
   recipients,
   parseAddress,
   splitAddresses,

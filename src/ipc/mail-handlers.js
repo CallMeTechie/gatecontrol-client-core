@@ -24,6 +24,8 @@
  *                          stage 'quick' | 'text' | 'far' (feature `searchLive`): also { stage, more, far }; code `superseded`: overtaken by a newer one of `sid`
  *                          f { words: [[…]], from: […] }: filters with a choice (one of each list has to be found)
  *   mail:search:understand ({ q }) → { ok, filters, recipients } („Mit KI“, feature `aiSearch`; only the sentence goes to the AI)
+ *   mail:search:answer     ({ question, ids (≤ 5), to }) → { ok, answer: [{ text, source, quote }] | null, dropped, sent, recipients }
+ *                          (the text of these mails goes to the AI; 409 recipients_changed: not to whom the person was shown)
  *   mail:thread            ({ id }) → { ok, items: [Message + doc + docDark] }
  *   mail:message           ({ id, markRead? }) → { ok, message, doc, docDark, offline? }
  *   mail:images            ({ id, allow: 'once' | 'sender' }) → { ok, message, doc }
@@ -226,6 +228,7 @@ function registerMailHandlers(handle, { mail: s, getMainWindow, log }) {
     stage: a.stage, sid: a.sid, ...(a.f && typeof a.f === 'object' ? { f: a.f } : {}),
   }) : invalid())));
   handle('mail:search:understand', wrap(async (a) => (isStr(a.q, 300) ? s.understand(a.q) : invalid())));
+  handle('mail:search:answer', wrap(async (a) => (isStr(a.question, 300) && Array.isArray(a.ids) && a.ids.length <= 5 && a.ids.every(isId) ? s.answerFromMails({ question: a.question, ids: a.ids, to: a.to }) : invalid())));
   handle('mail:thread', byId(async (a) => s.thread(a.id)));
   handle('mail:message', byId(async (a) => s.message(a.id, { markRead: a.markRead !== false })));
   handle('mail:images', byId(async (a) => (a.allow === 'once' || a.allow === 'sender' ? s.allowImages(a.id, a.allow) : invalid())));
