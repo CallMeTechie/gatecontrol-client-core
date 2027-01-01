@@ -19,6 +19,7 @@ const { registerBaseHandlers, CONFIG_WRITABLE_KEYS, NOTIFY_EVENTS } = require('.
 const { performCleanShutdown } = require('../src/lifecycle/app-events');
 const NotificationCenter = require('../src/services/notification-center');
 const { createMemoryStore } = require('./fixtures/memory-store');
+const withProbe = require('./fixtures/api-client-fake');
 
 const log = { info() {}, warn() {}, error() {}, debug() {} };
 const NOTIFY_CHANNELS = ['notify:action', 'notify:dnd', 'notify:email', 'notify:email:set', 'notify:list', 'notify:open', 'notify:prefs:get', 'notify:prefs:set', 'notify:quiet', 'notify:quiet:open', 'notify:read', 'notify:routes', 'notify:routes:set', 'notify:status', 'notify:test'];
@@ -55,12 +56,12 @@ function setup(extra = {}) {
     getMainWindow: () => window,
     store,
     wgService: { writeConfig: async () => {} },
-    apiClient: {
+    apiClient: withProbe({
       clientVersion: '1.0.0', clientPlatform: 'windows',
       configure() {}, setPeerId() {},
       register: async () => ({ peerId: 7 }),
       ping: async () => ({ ok: true }),
-    },
+    }),
     log,
     connectTunnel() {}, disconnectTunnel() {}, toggleKillSwitch() {}, installUpdate() {}, getTunnelState: () => ({}),
     wgConfigFile: 'wg.conf',

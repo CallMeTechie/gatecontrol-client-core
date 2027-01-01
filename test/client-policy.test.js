@@ -18,6 +18,7 @@ const cp = require('../src/utils/client-policy');
 const ClientPolicyService = require('../src/services/client-policy');
 const { registerBaseHandlers, applyPolicyToStore } = require('./fixtures/ipc');
 const ApiClient = require('../src/services/api-client');
+const withProbe = require('./fixtures/api-client-fake');
 
 const silent = { info() {}, warn() {}, error() {}, debug() {} };
 
@@ -264,7 +265,7 @@ describe('IPC policy guards', () => {
     };
     registerBaseHandlers({ handle: (c, fn) => { handlers[c] = fn; }, on() {} }, {
       app: {}, dialog: {}, getMainWindow: () => null, store: memStore(), wgService: {},
-      apiClient: { configure() {}, ping: async () => ({}), register: async () => ({ peerId: 3 }), setPeerId() {} },
+      apiClient: withProbe({ configure() {}, ping: async () => ({}), register: async () => ({ peerId: 3 }), setPeerId() {} }),
       killSwitch: {}, log: silent,
       connectTunnel: async () => order.push('connect'), disconnectTunnel: async () => order.push('disconnect'),
       toggleKillSwitch() {}, installUpdate() {}, getTunnelState: () => ({}), wgConfigFile: 'wg.conf',

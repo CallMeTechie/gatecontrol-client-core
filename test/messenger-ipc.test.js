@@ -27,6 +27,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gc-chat-ipc-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 const { watchMarks, reallyMarked } = require('./fixtures/marks');
+const withProbe = require('./fixtures/api-client-fake');
 
 function fakeMessenger() {
   const m = new EventEmitter();
@@ -80,7 +81,7 @@ function setup(extra = {}) {
     getMainWindow: () => extra.window || ({ isDestroyed: () => false, webContents: { send: (ch, p) => sent.push([ch, p]) } }),
     store: createMemoryStore(),
     wgService: { writeConfig: async () => {} },
-    apiClient: { configure() {}, setPeerId() {}, register: async () => ({ peerId: 7 }), ping: async () => ({ ok: true }) },
+    apiClient: withProbe({ configure() {}, setPeerId() {}, register: async () => ({ peerId: 7 }), ping: async () => ({ ok: true }) }),
     shell: { openPath: async (p) => { opened.push(p); return ''; }, openExternal() {}, showItemInFolder() {} },
     log,
     connectTunnel() {}, disconnectTunnel() {}, toggleKillSwitch() {}, installUpdate() {}, getTunnelState: () => ({}),
@@ -166,6 +167,22 @@ describe('messenger IPC', () => {
     messenger.emit('unread', 4);
     notifier.emit('navigate', { conversationId: 12 });
     assert.deepEqual(sent, [['chat:messages', { conversationId: 12, reason: 'new' }], ['chat:unread', 4], ['chat:navigate', { conversationId: 12 }]]);
+  });
+
+  it('messages not sent after a change of the server: told once, also to a window that comes later', async () => {
+    let loading = true;
+    const got = [];
+    const { call, messenger } = setup({ window: { isDestroyed: () => false, webContents: { isLoading: () => loading, send: (ch, p) => got.push([ch, p]) } } });
+    let count = 0;
+    messenger.status = () => ({ state: 'available' });
+    messenger.takeDropped = () => { const n = count; count = 0; return n; };
+    const drop = (n) => { count += n; messenger.emit('dropped', { count: n }); };
+    drop(2);
+    drop(1);
+    assert.deepEqual([got, await call('chat:status'), await call('chat:status')], [[], { state: 'available', dropped: 3 }, { state: 'available' }]);
+    loading = false;
+    drop(4);
+    assert.deepEqual([got, await call('chat:status')], [[['chat:dropped', { count: 4 }]], { state: 'available' }]);
   });
 
   it('a chat toast that started the app: its navigation waits for the loaded page', () => {

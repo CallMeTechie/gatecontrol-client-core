@@ -72,12 +72,17 @@ class ApiClient {
    * Konfiguration aktualisieren
    */
   /**
-   * While another server is only being tried (server:setup), the plugin services go on with the access of before (`held`, read by
-   * MessengerApi): hold() before configure(), release() once the new one counts or the one before is back.
+   * Another server to be tried (server:setup): a client of its own, this one and everything that asks it stay as they are.
+   * adopt(): from now on it is the server.
    */
-  hold() { this.held = { client: this.client, serverUrl: this.serverUrl, scopeUrl: this.scopeUrl, apiKey: this.apiKey }; }
+  probe(url, apiKey) {
+    return new this.constructor(url, apiKey, this.log, this.peerId, { clientVersion: this.clientVersion, clientPlatform: this.clientPlatform, clientType: this.clientType });
+  }
 
-  release() { this.held = null; }
+  adopt(probe) {
+    this.configure(probe.serverUrl, probe.apiKey, probe.peerId);
+    this.configHash = probe.configHash;
+  }
 
   configure(url, apiKey, peerId = null) {
     this.serverUrl = url;

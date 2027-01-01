@@ -224,7 +224,12 @@ function registerMessengerHandlers(handle, {
   };
   const invalid = () => ({ ok: false, code: 'invalid', error: 'invalid argument' });
 
-  handle('chat:status', () => m.status());
+  // `dropped`: messages not sent after a change of the server, while there was no window that could hear of it
+  const taken = () => (typeof m.takeDropped === 'function' ? m.takeDropped() : 0);
+  handle('chat:status', () => {
+    const n = taken();
+    return n ? { ...m.status(), dropped: n } : m.status();
+  });
   handle('chat:check', wrap(async () => m.check({ force: true })));
   handle('chat:update-hint:dismiss', wrap(async () => ({ ok: m.dismissUpdateHint() })));
   handle('chat:conversations', wrap(async (a) => {
@@ -571,12 +576,23 @@ function registerMessengerHandlers(handle, {
     return { ok: true, ...(await maps.reverse(a.lat, a.lon, { lang: lang(a.lang) })) };
   }));
 
+  /** Is there a window whose page has loaded? */
+  const listens = () => {
+    const win = getMainWindow && getMainWindow();
+    const wc = win && !(typeof win.isDestroyed === 'function' && win.isDestroyed()) ? win.webContents : null;
+    return !!wc && !(typeof wc.isLoading === 'function' && wc.isLoading());
+  };
   const send = (channel, payload) => {
     const win = getMainWindow && getMainWindow();
     if (!win || (typeof win.isDestroyed === 'function' && win.isDestroyed()) || !win.webContents) return;
     try { win.webContents.send(channel, payload); } catch (err) { log.debug(`${channel} not delivered: ${err.message}`); }
   };
-  for (const [event, channel] of Object.entries(CHAT_EVENTS)) m.on(event, (payload) => send(channel, payload));
+  for (const [event, channel] of Object.entries(CHAT_EVENTS)) {
+    m.on(event, (payload) => {
+      if (event !== 'dropped') send(channel, payload);
+      else if (listens()) { const count = taken(); if (count) send(channel, { count }); }
+    });
+  }
   if (chatNotifier && typeof chatNotifier.on === 'function') {
     chatNotifier.on('navigate', (payload) => {
       // a chat toast that started the app: the page is still loading, its listener is there once it has loaded

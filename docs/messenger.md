@@ -696,7 +696,7 @@ args)`, `cardImage` (`{ mime, data: Uint8Array }`), 1.6: `noticeImage(path)`
 1.17: `bridgeHistory(days)`, `fetchFile(id)`, 1.18: `newChatContacts(network, q)`,
 `bridgeContactChat(network, contact)`, `storage`, `clearCache`, 1.23: `bridgeRecognition(allowed, network?)`,
 `bridgeHandoff(network, target)`, `bridgeHandoffEnd(network)`, 1.25: `bridgedStorySeen(id)`, `bridgedStoryReply(id, { text | emoji })`, 1.27: `setReplyPref(id, pref)`; events `onState`, `onConversations`, `onMessages`, `onTyping`,
-`onUnread`, `onOutbox`, `onDropped` (`{ count }`: not sent when another server or token was set up), `onNavigate` (`{ conversationId }`, toast click),
+`onUnread`, `onOutbox`, `onDropped` (`{ count }`: not sent when another server or token was set up; `dropped` in `status()` when the window came later), `onNavigate` (`{ conversationId }`, toast click),
 `onFeed`, `onLists`, `onReminders`, 1.23: `onHandoff`. Arguments and answers:
 `src/ipc/messenger-handlers.js`. Every call resolves; failures are
 `{ ok: false, code, error }` — `chat.error.<code>` has the text.

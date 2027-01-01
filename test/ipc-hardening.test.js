@@ -19,6 +19,7 @@ const ApiClient = require('../src/services/api-client');
 const { registerBaseHandlers } = require('./fixtures/ipc');
 const { isSafeExternalUrl } = require('../src/utils/external-url');
 const { toServerOrigin } = require('../src/utils/enrollment');
+const withProbe = require('./fixtures/api-client-fake');
 
 // ipcMain double that behaves like Electron: a second handle() on the same
 // channel throws.
@@ -43,13 +44,13 @@ function makeCtx(extra = {}) {
     getMainWindow: () => ({}),
     store: { set: (k, v) => { stored[k] = v; }, get: (k) => stored[k], store: stored },
     wgService: { writeConfig: async () => {} },
-    apiClient: {
+    apiClient: withProbe({
       clientVersion: '1.0.0', clientPlatform: 'windows',
       configure: (url, key) => calls.configure.push({ url, key }),
       setPeerId() {},
       register: async () => { calls.register++; return { peerId: 7 }; },
       ping: async () => ({ ok: true }),
-    },
+    }),
     log: {
       info() {}, warn() {}, error() {}, debug() {},
       transports: { file: { getFile: () => ({ path: 'C:\\logs\\main.log' }) } },

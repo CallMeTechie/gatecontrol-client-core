@@ -128,14 +128,16 @@ describe('same origin', () => {
       await Promise.all(asked);
       assert.deepEqual([api.serverUrl, api.peerId, api.configHash, api.scopeUrl, told], ['https://other.test', 77, null, null, []]);
 
-      // while another server is only tried, the services keep their account
+      // while another server is only tried, the services keep their account; then it is the new one
       const again = (await gate()).api;
       await again.ping();
       const plugins = new MessengerApi({ apiClient: again, log });
       const scope = plugins.scope();
-      again.hold();
-      again.configure('https://other.test', 'gc_other');
-      assert.equal(plugins.scope(), scope);
+      const probe = again.probe('https://other.test', 'gc_other');
+      assert.deepEqual([plugins.scope(), probe.serverUrl, probe.buildHeaders()['X-API-Token']], [scope, 'https://other.test', 'gc_other']);
+      Object.assign(probe, { peerId: 9, configHash: 'n' });
+      again.adopt(probe);
+      assert.deepEqual([plugins.scope(), again.peerId, again.configHash, again.scopeUrl], ['https://other.test\ngc_other', 9, 'n', null]);
     });
 
     it('not without a valid certificate, nor when something else answers there', async () => {

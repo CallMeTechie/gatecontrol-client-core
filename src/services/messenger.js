@@ -229,7 +229,8 @@ class MessengerService extends EventEmitter {
       this.emit('send-failed', { conversationId: entry.conversationId, clientId: entry.clientId, error, source: entry.body && entry.body.source, ...(entry.finding ? { finding: entry.finding } : {}) });
       this.emit('messages', { conversationId: entry.conversationId, reason: 'outbox' });
     });
-    this.outbox.on('dropped', (e) => this.emit('dropped', e));
+    this._dropped = 0;               // not told to the person yet (takeDropped)
+    this.outbox.on('dropped', (e) => { this._dropped += e.count; this.emit('dropped', e); });
     this.outbox.on('change', ({ conversationId }) => {
       this.emit('outbox', { conversationId });
       this.emit('messages', { conversationId, reason: 'outbox' });
@@ -410,6 +411,13 @@ class MessengerService extends EventEmitter {
    *   stale, version, label, me: { user, prefs, features, limits, license } | null,
    *   unread, live, outbox, updateHint: { features, key } | null }
    */
+  /** How many messages were not sent after a change of the server, once: whoever shows it takes it. */
+  takeDropped() {
+    const n = this._dropped;
+    this._dropped = 0;
+    return n;
+  }
+
   status() {
     return {
       state: this._avail.state,

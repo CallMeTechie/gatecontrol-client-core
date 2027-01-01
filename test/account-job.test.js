@@ -14,6 +14,7 @@ const MessengerOutbox = require('../src/services/messenger-outbox');
 const MessengerService = require('../src/services/messenger');
 const NotesService = require('../src/services/notes');
 const DriveApi = require('../src/services/drive-api');
+const PrintService = require('../src/services/print');
 const DriveOps = require('../src/services/drive-ops');
 const DriveService = require('../src/services/drive');
 const MailService = require('../src/services/mail');
@@ -148,20 +149,6 @@ describe('a change of the account', () => {
     assert.deepEqual([box.list()[0].attempts, box.size(), dropped], [attempts, 1, []]);
   });
 
-  it('server:setup: until the new server counts the services go on with the one before', async () => {
-    const { a, b, apiClient, change } = await two();
-    const api = new MessengerApi({ apiClient, log });
-    const scope = api.scope();
-    apiClient.hold();
-    change();
-    await accountJob(api, () => api.me());
-    await api.me();
-    assert.deepEqual([api.scope(), a.state.requests.length, b.state.requests.length], [scope, 2, 0]);
-    apiClient.release();
-    await api.me();
-    assert.deepEqual([api.scope() === scope, b.state.requests.length], [false, 1]);
-  });
-
   it('a story, a new chat with a picture: uploaded and made with one access', async () => {
     const { a, b, apiClient, change } = await two(() => messengerServer({ features: FEATURES_14 }));
     const m = new MessengerService({ apiClient, store: createMemoryStore(), log });
@@ -183,6 +170,22 @@ describe('a change of the account', () => {
       assert.deepEqual(writes(b), []);
       apiClient.configure(a.url, 'gc_token');
     }
+  });
+
+  it('Drucken: a job that waits in the row is for the access it was given with', async () => {
+    const { b, apiClient, change } = await two();
+    const svc = new PrintService({ apiClient, log });
+    const g = gate();
+    const began = [];
+    svc._runTransfer = async (tr) => { began.push(tr.id); await g.open; tr.phase = 'done'; };
+    for (const id of ['t1', 't2']) svc._transfers.push({ id, name: 'x', phase: 'waiting', canceled: false, scope: svc._scope, src: {}, opts: { deviceId: 1 } });
+    const [, waits] = svc._transfers;
+    const pumped = svc._pump();
+    await until(() => began.length === 1);
+    change();
+    g.go();
+    await pumped;
+    assert.deepEqual([began, waits.phase, waits.code, writes(b)], [['t1'], 'failed', 'server_changed', []]);
   });
 
   it('Drive: a job that runs here ends with its account, nobody waits for it', async () => {

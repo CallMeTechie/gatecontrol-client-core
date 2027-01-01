@@ -16,6 +16,7 @@ Module._resolveFilename = function (request, ...rest) {
 
 const ApiClient = require('../src/services/api-client');
 const { registerBaseHandlers } = require('./fixtures/ipc');
+const withProbe = require('./fixtures/api-client-fake');
 
 function makeCtx(overrides = {}) {
   const handlers = {};
@@ -28,13 +29,13 @@ function makeCtx(overrides = {}) {
     getMainWindow: () => ({}),
     store: { set: (k, v) => { stored[k] = v; }, get: (k) => stored[k], store: stored },
     wgService: { writeConfig: async (file, content) => { written.push({ file, content }); } },
-    apiClient: {
+    apiClient: withProbe({
       clientVersion: '1.21.0', clientPlatform: 'windows',
       configure: (url, key) => calls.configure.push({ url, key }),
       setPeerId: () => {},
       register: async () => { calls.register++; return { peerId: 99 }; },
       ping: async () => ({ ok: true }),
-    },
+    }),
     updater: { configure() {} },
     log: { info() {}, warn() {}, error() {} },
     connectTunnel() {}, disconnectTunnel() {}, toggleKillSwitch() {}, installUpdate() {}, getTunnelState() {},
@@ -82,20 +83,66 @@ describe('another server: its configuration is not taken over', () => {
     });
   });
 
-  it('the services go on with the access of before until the new one counts, or the old one is back', async () => {
-    for (const fails of [false, true]) {
-      await withFile(async (file) => {
-        const { handlers, stored, ctx } = makeCtx({ file });
-        Object.assign(stored, OLD);
-        const order = [];
-        ctx.apiClient.hold = () => order.push('hold');
-        ctx.apiClient.release = () => order.push('release');
-        ctx.apiClient.configure = () => order.push('configure');
-        ctx.apiClient.register = async () => { order.push('register'); if (fails) throw new Error('timeout'); return { peerId: 9 }; };
-        await handlers['server:setup']({}, KEY);
-        assert.deepEqual(order, ['hold', 'configure', 'register', ...(fails ? ['configure', 'release'] : ['release'])]);
+  it('nothing changes, and nothing is stored, before the new server has taken this PC', async () => {
+    await withFile(async (file, there) => {
+      const { handlers, stored, ctx, calls } = makeCtx({ file });
+      Object.assign(stored, OLD);
+      const seen = [];
+      const look = (at) => seen.push([at, stored['server.url'], calls.configure.length, there()]);
+      ctx.apiClient.ping = async () => { look('ping'); return { ok: true }; };
+      ctx.apiClient.register = async () => { look('register'); return { peerId: 9 }; };
+      await handlers['server:setup']({}, KEY);
+      look('done');
+      assert.deepEqual(seen, [['ping', OLD['server.url'], 0, true], ['register', OLD['server.url'], 0, true], ['done', KEY.url, 1, false]]);
+    });
+  });
+
+  it('two at once: one after the other, what is stored is what is used', async () => {
+    for (const [first, second] of [[true, true], [true, false], [false, true], [false, false]]) {
+      const { handlers, stored, ctx, calls } = makeCtx();
+      Object.assign(stored, OLD);
+      let running = 0;
+      const fine = { 'https://b.example.com': first, 'https://c.example.com': second };
+      ctx.apiClient.probe = (serverUrl, apiKey) => ({
+        serverUrl, apiKey, ping: async () => ({ ok: true }),
+        register: async () => {
+          assert.equal(++running, 1);
+          await new Promise((r) => { setTimeout(r, 10); });
+          running--;
+          if (!fine[serverUrl]) throw new Error('timeout');
+          return { peerId: 9 };
+        },
       });
+      const r = await Promise.all(['b', 'c'].map((x) => handlers['server:setup']({}, { url: `https://${x}.example.com`, apiKey: `gc_${x}` })));
+      assert.deepEqual(r.map((x) => x.success), [first, second]);
+      const want = second ? 'https://c.example.com' : first ? 'https://b.example.com' : OLD['server.url'];
+      assert.deepEqual([stored['server.url'], (calls.configure.at(-1) || { url: OLD['server.url'] }).url], [want, want]);
     }
+  });
+
+  it('it cannot be stored: the server of before stays', async () => {
+    const { handlers, stored, ctx, calls } = makeCtx();
+    Object.assign(stored, OLD);
+    const { set } = ctx.store;
+    ctx.store.set = (k, v) => { if (k === 'server.apiKey' && v === KEY.apiKey) throw new Error('disk full'); set(k, v); };
+    assert.deepEqual(await handlers['server:setup']({}, KEY), { success: false, error: 'disk full' });
+    assert.deepEqual([stored, calls.configure], [OLD, []]);
+  });
+
+  it('a spent code whose device cannot be registered: the new server counts, and everything hears of it', async () => {
+    const original = ApiClient.redeemSetupCode;
+    ApiClient.redeemSetupCode = async () => ({ ok: true, token: 'gc_minted', peerId: null, config: null });
+    try {
+      const { handlers, stored, ctx } = makeCtx();
+      Object.assign(stored, OLD);
+      let resets = 0;
+      ctx.onServerChanged = () => { resets++; };
+      registerBaseHandlers({ handle: (ch, f) => { handlers[ch] = f; }, on() {} }, ctx);
+      ctx.apiClient.register = async () => { throw new Error('timeout'); };
+      assert.deepEqual(await handlers['server:setup']({}, { url: KEY.url, apiKey: 'ab12 cd34 ef56 7890' }), { success: false, error: 'timeout' });
+      await new Promise((r) => { setImmediate(r); });
+      assert.deepEqual([stored['server.url'], stored['server.apiKey'], resets], [KEY.url, 'gc_minted', 1]);
+    } finally { ApiClient.redeemSetupCode = original; }
   });
 
   it('it did not (no answer, wrong key, no device): all is as before', async () => {
@@ -109,8 +156,7 @@ describe('another server: its configuration is not taken over', () => {
         assert.deepEqual(await handlers['server:setup']({}, KEY), { success: false, error: 'timeout' });
         assert.equal(there(), true);
         assert.deepEqual(stored, OLD);
-        assert.deepEqual(calls.configure.at(-1), { url: OLD['server.url'], key: 'gc_old' });
-        assert.deepEqual(updater.at(-1), [OLD['server.url'], 'gc_old']);
+        assert.deepEqual([calls.configure, updater], [[], []]);
       });
     }
   });

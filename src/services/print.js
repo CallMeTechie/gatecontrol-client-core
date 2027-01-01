@@ -553,7 +553,10 @@ class PrintService extends EventEmitter {
       for (;;) {
         const tr = this._transfers.find((t) => t.phase === 'waiting' && !t.canceled);
         if (!tr) break;
-        await accountJob(this.api, () => this._runTransfer(tr), { anew: true });
+        // a job that has waited is for the access it was given with
+        try { await accountJob(this.api, () => this._runTransfer(tr), { anew: true, scope: tr.scope }); } catch (err) {
+          this._touch(tr, { phase: 'failed', code: err.code || 'failed', error: null });
+        }
       }
     } finally {
       this._pumping = false;
