@@ -18,7 +18,7 @@ Module._resolveFilename = function (request, ...rest) {
 
 const qa = require('../src/utils/quick-actions');
 const QuickActionsService = require('../src/services/quick-actions');
-const { registerBaseHandlers } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers } = require('./fixtures/ipc');
 
 const log = { info() {}, warn() {}, debug() {}, error() {} };
 const FLAME = 'M12 2c3 4 6 6 6 11a6 6 0 0 1-12 0c0-3 2-5 3-7';

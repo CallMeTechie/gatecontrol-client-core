@@ -170,14 +170,17 @@ test('input: the koffi backend describes INPUT for SendInput (structure only, no
 function fakeElectron() {
   const sent = [];
   let ipcHandler = null;
+  const event = {}; // from the page itself
   const wc = new EventEmitter();
+  wc.mainFrame = {};
+  Object.assign(event, { sender: wc, senderFrame: wc.mainFrame });
   wc.ipc = { on: (ch, fn) => { if (ch === 'gc-capture:event') ipcHandler = fn; } };
   wc.send = (ch, m) => { sent.push(m); };
   wc.setWindowOpenHandler = () => {};
   const perms = {};
   class BrowserWindow {
     constructor(o) { this.opts = o; this.webContents = wc; this.destroyed = false; }
-    loadFile() { setImmediate(() => ipcHandler(null, { t: 'ready' })); return Promise.resolve(); }
+    loadFile() { setImmediate(() => ipcHandler(event, { t: 'ready' })); return Promise.resolve(); }
     isDestroyed() { return this.destroyed; }
     destroy() { this.destroyed = true; }
   }
@@ -190,7 +193,7 @@ function fakeElectron() {
     },
     desktopCapturer: { getSources: async () => [{ id: 'screen:1:0', display_id: '1' }, { id: 'screen:2:0', display_id: '2' }] },
   };
-  return { electron, sent, emit: (m) => ipcHandler(null, m), perms };
+  return { electron, sent, emit: (m) => ipcHandler(event, m), perms };
 }
 
 test('capture: displays in physical pixels, the main one first to share, start waits for the encoder; output as events', async () => {

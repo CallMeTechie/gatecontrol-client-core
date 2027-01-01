@@ -22,6 +22,7 @@ const clientPolicyUtil = require('../utils/client-policy');
 const { createSupportBundleSender } = require('../support/sender');
 const { NOTIFICATION_WRITABLE_KEYS } = require('../utils/notify-schema');
 const { parseLogText, filterByPeriod } = require('../utils/log-parse');
+const { guardIpc } = require('./sender');
 const { registerMessengerHandlers } = require('./messenger-handlers');
 const { registerSchoolHandlers } = require('./school-handlers');
 const { registerFamilieHandlers } = require('./familie-handlers');
@@ -125,7 +126,7 @@ const NOTIFY_EVENTS = {
 /**
  * Register base IPC handlers shared by all GateControl clients.
  *
- * @param {Electron.IpcMain} ipcMain
+ * @param {Electron.IpcMain} electronIpc
  * @param {object} ctx - Dependency context
  * @param {Electron.App} ctx.app
  * @param {Electron.Dialog} ctx.dialog
@@ -154,6 +155,8 @@ const NOTIFY_EVENTS = {
  * @param {string} ctx.wgConfigFile - Path to the WireGuard config file
  * @param {Iterable<string>} [ctx.extraWritableKeys] - additional config keys
  *   the renderer may write via config:set
+ * @param {(channel: string) => object|object[]|null} [ctx.alsoFrom] - other windows of the app that may call this channel
+ *   besides the main window (the quick search of the Vault)
  * @param {Object<string, Function>} [ctx.overrides] - ipcMain.handle handlers
  *   that replace the core handler of the same channel (e.g. a client-specific
  *   autostart implementation) or add client-only channels. Each channel is
@@ -241,7 +244,7 @@ const NOTIFY_EVENTS = {
  *   the app runs as another Windows user (logs:save, dialogs, system:run-as)
  * @returns {string[]} the channels registered via ipcMain.handle
  */
-function registerBaseHandlers(ipcMain, ctx) {
+function registerBaseHandlers(electronIpc, ctx) {
   const {
     app, dialog, getMainWindow, store, wgService, apiClient,
     log, connectTunnel, disconnectTunnel,
@@ -254,6 +257,8 @@ function registerBaseHandlers(ipcMain, ctx) {
   const overrides = ctx.overrides || {};
   const skip = new Set(ctx.skip || []);
   const registered = [];
+  // every channel only from the page of the main window, or of one the app names for it
+  const ipcMain = guardIpc(electronIpc, (channel) => [getMainWindow && getMainWindow(), ...[].concat((ctx.alsoFrom && ctx.alsoFrom(channel)) || [])], { log });
   const clientPolicy = ctx.clientPolicy || null;
   const notificationCenter = ctx.notificationCenter || null;
   const messenger = ctx.messenger || null;

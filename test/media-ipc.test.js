@@ -16,7 +16,7 @@ Module._resolveFilename = function (request, ...rest) {
 };
 
 const { registerMediaHandlers, MEDIA_EVENTS } = require('../src/ipc/media-handlers');
-const { registerBaseHandlers } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers } = require('./fixtures/ipc');
 const { createMediaBridge } = require('../src/preload/bridge');
 
 function fakeMedia() {

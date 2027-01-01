@@ -134,8 +134,10 @@ class RemoteFiles {
     return this.attach({ ref: t.ref, deviceId, deviceName: t.device && t.device.name, files: t.files, server });
   }
 
-  /** The area behind a ticket → its local id. The ref stays in here. */
-  /** server: whose ticket it is (RemoteTerm.filesTicket names it); the app is set up with another one: „ended“. */
+  /**
+   * The area behind a ticket → its local id. The ref stays in here. server: whose ticket it is (RemoteTerm.filesTicket
+   * names it); the app is set up with another one: „ended“.
+   */
   attach({ ref, deviceId = null, deviceName = '', files, server = this._server() }) {
     if (server !== this._server()) throw fault('ended');
     const f = filesOf(files);

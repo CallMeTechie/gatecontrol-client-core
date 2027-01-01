@@ -15,7 +15,7 @@ Module._resolveFilename = function (request, ...rest) {
 };
 
 const { createBridgeApi, createSubscriber } = require('../src/preload/bridge');
-const { registerBaseHandlers } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers } = require('./fixtures/ipc');
 const i18n = require('../src/i18n');
 
 function fakeIpcRenderer() {
