@@ -2000,7 +2000,7 @@ module.exports = {
   localRefusalOf,
   LOCAL_STATES,
   normalizeItems,
-  normalizeFolder,
+  normalizeFolder, crumbsOf,
   normalizeMe,
   normalizeVersions,
   normalizeUploadCheck,

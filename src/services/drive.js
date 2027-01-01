@@ -181,7 +181,7 @@ const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 const { buildSearchablePdf, pagesText } = require('../utils/searchable-pdf');
-const { accountJob, sharedCheck, serverKey, ownerOf, whose } = require('../utils/account-job');
+const { accountJob, sharedCheck, serverKey, ownerOf, whose, whyUnsure } = require('../utils/account-job');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -2605,7 +2605,7 @@ class DriveService extends EventEmitter {
 
   /**
    * The files that waited at a change go on for the same person, into the same folder; those of somebody else are told as not
-   * sent ('dropped'). When it is not certain that it is the same person, they wait for an answer: 'ask' ({ count, was, now }:
+   * sent ('dropped'). When it is not certain that it is the same person, they wait for an answer: 'ask' ({ count, was, now, why }:
    * the names) → answerHeld(). `sure`: they said so.
    */
   async _settleHeld({ sure = false } = {}) {
@@ -2631,7 +2631,7 @@ class DriveService extends EventEmitter {
     if (!held.jobs.length) this._held = null;
     else if (!held.asked) {
       held.asked = true;
-      this.emit('ask', { count: held.jobs.length, was: held.jobs[0].owner ? held.jobs[0].owner.name : '', now: this._person ? this._person.name : '' });
+      this.emit('ask', { count: held.jobs.length, was: held.jobs[0].owner ? held.jobs[0].owner.name : '', now: this._person ? this._person.name : '', why: whyUnsure(held.jobs[0].owner, this._person) });
     }
     this._pump();
   }

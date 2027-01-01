@@ -365,6 +365,15 @@ class DriveApi {
     return same(n.name, was.name) && (a.kind === 'mine' || same(a.label, was.area));
   }
 
+  /** Folder `id` and the names of the folders above it below its area's top one: { node, above }; above null: not told. */
+  async nodeAbove(id) {
+    const r = await this.api('GET', `nodes/${this._id(id)}`);
+    const node = drive.normalizeNode(r.node);
+    if (!node) throw new DriveError('bad node answer', { code: 'bad_response' });
+    const c = drive.crumbsOf(r.node.crumbs || r.crumbs).filter((x) => x.id !== node.id);
+    return { node, above: node.parentId === null ? [] : c.length ? c.slice(1).map((x) => x.name) : null };
+  }
+
   /** The place of folder `id` to compare with later (isPlace). */
   async placeOf(id) {
     const n = await this.node(id);

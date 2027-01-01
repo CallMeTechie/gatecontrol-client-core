@@ -1174,6 +1174,74 @@ describe('DriveSync: control', () => {
       });
     }
 
+    for (const mode of ['backup', 'sync']) {
+      it(`moved in its area: goes on, the place shown is the new one; into another one: stands still and asks (${mode})`, async () => {
+        const t = await moved(mode);
+        const f = () => t.sync._folder(t.folder.id);
+        const run = async () => { t.sync.sync(t.folder.id, { full: true }); await t.sync.idle(); };
+        const target = t.srv.state.nodes.get(f().target.nodeId);
+        const areaOf = (id, areaId) => { const n = t.srv.state.nodes.get(id); n.areaId = areaId; for (const c of t.srv.state.nodes.values()) if (c.parentId === id) areaOf(c.id, areaId); };
+        const before = { parentId: target.parentId, areaId: target.areaId };
+        const local = () => fs.readdirSync(t.root, { recursive: true }).sort();
+        const here = local();
+
+        target.parentId = 1;
+        await run();
+        assert.deepEqual([t.view().state, f().target.label, t.stopped], ['idle', `Meine Dateien › ${target.name}`, []]);
+
+        // into „Familie“: no account has changed
+        target.parentId = 2;
+        areaOf(target.id, 'family:1');
+        write(t.root, 'geheim.txt', 'nur für mich');
+        const n = t.writes();
+        await run();
+        t.sync.syncAll({ full: true });
+        await t.sync.idle();
+        assert.deepEqual([t.view().state, t.view().reason, t.view().moved, t.view().canContinue, t.writes()], ['error', 'moved_area', { areaId: 'family:1', area: 'Familie Muster' }, true, n]);
+        assert.deepEqual(t.stopped.map((e) => [e.reason, e.area]), [['moved_area', 'Familie Muster']], 'once');
+        assert.equal(f().target.label, `Meine Dateien › ${target.name}`);
+        assert.deepEqual(local(), [...here, 'geheim.txt'].sort());
+        const S = require('../src/utils/drive-sync');
+        assert.deepEqual(S.normalizeFolder(JSON.parse(JSON.stringify(f()))).moved, f().moved, 'kept for the next start');
+
+        // an answer to another question does not count
+        assert.equal((await t.sync.continueFolder(t.folder.id, { area: 'team:1' })).code, 'changed');
+        assert.equal(t.writes(), n);
+
+        // back where it was: nothing was decided, it goes on by itself
+        Object.assign(target, before);
+        areaOf(target.id, before.areaId);
+        await run();
+        assert.deepEqual([t.view().state, t.view().moved], ['idle', null]);
+
+        target.parentId = 2;
+        areaOf(target.id, 'family:1');
+        write(t.root, 'noch.txt', 'auch');
+        await run();
+        assert.equal(t.view().reason, 'moved_area');
+        assert.deepEqual(await t.sync.continueFolder(t.folder.id, { area: 'family:1' }), { ok: true });
+        await t.sync.idle();
+        assert.deepEqual([t.view().state, t.view().target.label, t.view().target.areaId], ['idle', `Familie Muster › ${target.name}`, 'family:1']);
+        const noch = [...t.srv.state.nodes.values()].find((x) => x.name === 'noch.txt' && !x.deleted);
+        assert.deepEqual([noch.parentId, noch.areaId, t.trashed], [target.id, 'family:1', []]);
+        assert.deepEqual(local(), [...here, 'geheim.txt', 'noch.txt'].sort());
+      });
+    }
+
+    it('moved into another area while it uploads: no more goes there, the question comes', async () => {
+      const t = await moved('backup');
+      const f = t.sync._folder(t.folder.id);
+      const target = t.srv.state.nodes.get(f.target.nodeId);
+      for (let i = 0; i < 6; i++) write(t.root, `n${i}.txt`, `n${i}`);
+      const commit = t.sync.api.commit.bind(t.sync.api);
+      let commits = 0;
+      t.sync.api.commit = async (...a) => { if (++commits === 2) { target.areaId = 'family:1'; target.parentId = 2; } return commit(...a); };
+      t.sync.sync(t.folder.id, { full: true });
+      await t.sync.idle();
+      assert.ok(commits < 6, String(commits));
+      assert.equal(t.view().reason, 'moved_area');
+    });
+
     it('a whole area: "Weiter sichern" only into the area it was', async () => {
       const t = await moved('sync');
       const f = t.sync._folder(t.folder.id);

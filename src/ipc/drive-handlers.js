@@ -164,7 +164,8 @@
  *   drive:sync:deletes    ({ id, decision: 'apply' | 'restore', both?, sum? }) → status
  *   drive:sync:suspect    ({ id, decision: 'upload' | 'keep' }) → status   the answer to "ungewöhnliche Änderungen"
  *   drive:sync:open       ({ id }) → { ok }                     the folder in the Explorer
- *   drive:sync:continue   ({ id }) → { ok } | { ok: false, code: 'target_other' }   "Weiter sichern" with a new access ('unsure')
+ *   drive:sync:continue   ({ id, area? }) → { ok } | { ok: false, code: 'target_other' | 'changed' }   "Weiter sichern" with a new access
+ *                         ('unsure'), or into the area its folder in Drive was moved to ('moved_area', area: moved.areaId)
  *
  * Events to the main window: drive:state, drive:transfers, drive:changed, drive:remote
  * ({ areas, seq }: Drive changed elsewhere), drive:guard (guard state), drive:vault ({ vault, event, device,
@@ -575,7 +576,7 @@ function registerDriveHandlers(handle, { drive: s, sync = null, maps = null, str
       return isFolderId(a.id) ? sync.sync(a.id, { full: true, byHand: true }) : invalid();
     }));
     handle('drive:sync:deletes', wrap(async (a) => (isFolderId(a.id) && (a.decision === 'apply' || a.decision === 'restore') ? sync.confirmDeletes(a.id, a.decision, { both: a.both === true, sum: typeof a.sum === 'string' ? a.sum : null }) : invalid())));
-    handle('drive:sync:continue', wrap(async (a) => (isFolderId(a.id) ? sync.continueFolder(a.id) : invalid())));
+    handle('drive:sync:continue', wrap(async (a) => (isFolderId(a.id) && (a.area === undefined || a.area === null || drive.areaIdOf(a.area)) ? sync.continueFolder(a.id, { area: a.area || null }) : invalid())));
     handle('drive:sync:open', wrap(async (a) => (isFolderId(a.id) ? sync.openFolder(a.id) : invalid())));
     handle('drive:sync:suspect', wrap(async (a) => (isFolderId(a.id) && (a.decision === 'upload' || a.decision === 'keep') ? sync.confirmSuspect(a.id, a.decision) : invalid())));
   }

@@ -21,7 +21,7 @@ const MailService = require('../src/services/mail');
 const CamerasService = require('../src/services/cameras');
 const FamilieService = require('../src/services/familie');
 const SchoolService = require('../src/services/school');
-const { accountJob, sharedCheck, ownerOf, storedOwner, whose } = require('../src/utils/account-job');
+const { accountJob, sharedCheck, ownerOf, storedOwner, whose, whyUnsure } = require('../src/utils/account-job');
 const { messengerServer, API, FEATURES_14 } = require('./fixtures/messenger-server');
 const { driveServer } = require('./fixtures/drive-server');
 const { createMemoryStore } = require('./fixtures/memory-store');
@@ -439,9 +439,11 @@ describe('whose something is', () => {
     for (const [now, expected, before] of [
       [{}, 'same'], [{ name: 'Anna' }, 'unsure'], [{ user: 3 }, 'person'], [{ server: 'e'.repeat(16) }, 'server'],
       [{ installation: A }, 'same'], [{ installation: A, name: 'Anna' }, 'unsure'],
-      [{ installation: A, name: 'Anna' }, 'same', { installation: A }], [{ installation: B }, 'server', { installation: A }],
+      [{ installation: A, name: 'Anna' }, 'same', { installation: A }], [{ installation: B }, 'unsure', { installation: A }],
+      [{ installation: B, name: 'Anna' }, 'server', { installation: A }], [{ installation: B, user: 3 }, 'server', { installation: A }],
       [{ installation: A, user: 3 }, 'person', { installation: A }], [{ name: '' }, 'unsure', { name: '' }],
     ]) assert.equal(whose({ ...was, ...before }, { ...was, ...now }), expected, JSON.stringify([before, now]));
+    assert.deepEqual([[null, was], [was, { ...was, name: 'Anna' }], [was, { ...was, installation: B }], [was, { ...was, name: '' }]].map((x) => whyUnsure(...x)), ['unknown', 'name', 'installation', 'unknown']);
     assert.deepEqual([whose(null, was), whose(was, null)], ['unsure', 'unsure']);
     assert.deepEqual(storedOwner(JSON.parse(JSON.stringify(was))), was);
     assert.deepEqual([storedOwner(null), storedOwner({ ...was, user: 0 }), storedOwner({ ...was, server: 'x' })], [null, null, null]);

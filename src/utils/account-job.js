@@ -107,16 +107,24 @@ function storedOwner(v) {
 
 /**
  * Is it the same person? 'same', 'server' (another server), 'person' (somebody else there) or 'unsure': not known, or the same
- * number with another name. A server set up anew at the same address gives its numbers to others, so a number alone says
+ * number with another name or at another installation. A server set up anew at the same address gives its numbers to others, so a number alone says
  * nothing. Only when the server tells which installation it is (ApiClient.installation) may a person have a new name.
  */
 function whose(was, now) {
   if (!was || !now) return 'unsure';
   if (was.server !== now.server) return 'server';
   const told = !!was.installation && !!now.installation;
-  if (told && was.installation !== now.installation) return 'server';
+  const named = !!was.name && was.name === now.name;
+  // set up anew, or from a backup that did not know its installation yet: the person decides
+  if (told && was.installation !== now.installation) return was.user === now.user && named ? 'unsure' : 'server';
   if (was.user !== now.user) return 'person';
-  return told || (!!was.name && was.name === now.name) ? 'same' : 'unsure';
+  return told || named ? 'same' : 'unsure';
 }
 
-module.exports = { accountJob, accountChanged, sharedCheck, serverKey, ownerOf, storedOwner, whose, INSTALLATION_RE, jobOf };
+/** Why it is 'unsure': 'installation' (the server was set up anew or restored), 'name' (another one) or 'unknown'. */
+function whyUnsure(was, now) {
+  if (!was || !now || !was.name || !now.name) return 'unknown';
+  return was.name === now.name ? 'installation' : 'name';
+}
+
+module.exports = { accountJob, accountChanged, sharedCheck, serverKey, ownerOf, storedOwner, whose, whyUnsure, INSTALLATION_RE, jobOf };

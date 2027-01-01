@@ -232,6 +232,8 @@ function normalizeFolder(raw) {
     owner: storedOwner(r.owner),
     doubt: HASH_RE.test(String(r.doubt)) ? r.doubt : null, // the access with which its Drive folder was not found again
     adopted: bool(r.adopted, false), // goes on with a new access: until both sides were compared once, what is newer in Drive stays
+    // its Drive folder lies in another area now: nothing goes there until the person says so
+    moved: obj(r.moved) && drive.areaIdOf(r.moved.areaId) ? { areaId: r.moved.areaId, area: drive.line(r.moved.area, 200) || r.moved.areaId } : null,
     told: HASH_RE.test(String(r.told)) ? r.told : null, // the access for which the person heard that it stands still
     paused: bool(r.paused, false),
     undo: bool(r.undo, false), // "Rückgängig machen" was decided and is not noted in the state yet
