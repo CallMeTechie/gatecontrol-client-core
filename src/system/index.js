@@ -40,7 +40,8 @@
  *     state()                       → { ok, up }
  *     stats()                       → { ok, stats: { connected, endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } | null }
  *                                     no keys
- *     codes: off (no configuration) · source · bad_config · dll (not there) · adapter; with `detail`, a text
+ *     codes: off (no configuration) · source · bad_config · dll (not there) · adapter · aborted; with `detail`, a text
+ *     One after the other; disconnect() ends a connect() that runs or waits: aborted.
  *     The app uses it through services/tunnel-control.js.
  *
  * `source` is where an area gets what an order must not carry (addresses, names, configurations). One that throws: code
@@ -152,7 +153,7 @@ function killSwitch(log, edition, source, parts) {
 
 function tunnel(log, resourcesPath, source) {
   const service = later(() => new (require('./wireguard-native'))(log || quiet, { resourcesPath }));
-  const codes = ['off', 'source', 'bad_config', 'dll', 'adapter'];
+  const codes = ['off', 'source', 'bad_config', 'dll', 'adapter', 'aborted'];
   const answer = (run) => async () => {
     try {
       return { ok: true, ...(await run(service())) };
@@ -164,7 +165,7 @@ function tunnel(log, resourcesPath, source) {
     log,
     name: 'tunnel',
     orders: {
-      connect: { codes, run: answer(async (wg) => { await wg.connect(() => ask(source, 'config', log), await ask(source, 'split', log)); }) },
+      connect: { codes, run: answer(async (wg) => { await wg.connect(() => ask(source, 'config', log), () => ask(source, 'split', log)); }) },
       disconnect: { codes, run: answer(async (wg) => { await wg.disconnect(); }) },
       state: { codes, run: answer(async (wg) => ({ up: await wg.isConnected() })) },
       stats: {

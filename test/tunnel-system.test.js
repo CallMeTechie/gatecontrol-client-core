@@ -6,6 +6,7 @@
 const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const dns = require('node:dns');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -66,6 +67,99 @@ describe('tunnel through src/system', () => {
       const count = (name) => fake.log.filter((l) => l.startsWith(name)).length;
       assert.equal(count('WireGuardCreateAdapter'), count('WireGuardCloseAdapter'), 'the adapter is closed');
     }
+  });
+
+  describe('one after the other', () => {
+    const lookup = dns.promises.lookup;
+    afterEach(() => { dns.promises.lookup = lookup; });
+    const NAMED = fake.config('vpn.example.com:51820', '0.0.0.0/0');
+    const open = (failed = 0) => fake.log.filter((l) => l.startsWith('WireGuardCreateAdapter')).length - failed - fake.log.filter((l) => l.startsWith('WireGuardCloseAdapter')).length;
+    /** The routes that are there now: added and not removed. */
+    const routes = () => {
+      const there = new Set();
+      for (const l of fake.log) {
+        const r = / (add|delete) route (\S+) (\S+)/.exec(l);
+        if (r) there[r[1]](`${r[2]} ${r[3]}`);
+      }
+      return [...there].filter((r) => r.includes('interface=')); // those of the adapter go with it
+    };
+    /** The n-th question for a name does not get an answer until release(). */
+    function hold(n) {
+      const h = { asked: null, release: null };
+      const answer = new Promise((r) => { h.release = r; });
+      h.asked = new Promise((r) => { let k = 0; dns.promises.lookup = async (...a) => { if (++k === n) { r(); await answer; } return lookup(...a); }; });
+      return h;
+    }
+
+    it('disconnect ends a connect that waits for a name, at once and at every place', async () => {
+      for (const n of [1, 2]) {
+        fake.log.length = 0;
+        const h = hold(n);
+        const t = make({ config: () => NAMED });
+        const connecting = t.connect();
+        await h.asked;
+        const began = Date.now();
+        assert.deepEqual(await t.disconnect(), { ok: true });
+        assert.ok(Date.now() - began < 1000, 'the name is not waited for');
+        const a = await connecting;
+        assert.deepEqual([a.ok, a.code], [false, 'aborted']);
+        assert.deepEqual(await t.state(), { ok: true, up: false });
+        const done = () => fake.log.filter((l) => !l.startsWith('lookup')).length;
+        const after = done();
+        h.release();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(done(), after, 'nothing happens afterwards');
+        assert.deepEqual([open(), routes()], [0, []]);
+      }
+    });
+
+    it('disconnect also ends the ones that wait; a connect after it counts', async () => {
+      const t = make({ config: () => NAMED });
+      const h = hold(1);
+      const first = t.connect();
+      await h.asked;
+      const second = t.connect();
+      const off = t.disconnect();
+      const third = t.connect();
+      assert.deepEqual([(await first).code, (await second).code, (await off).ok, (await third).ok], ['aborted', 'aborted', true, true]);
+      assert.deepEqual([open(), (await t.state()).up], [1, true]);
+      h.release();
+    });
+
+    it('a connect that fails late does not touch the next one', async () => {
+      let config = NAMED.replace('10.8.0.5/24', '10.8.0.999/24');
+      const t = make({ config: () => config });
+      const h = hold(1);
+      const bad = t.connect();
+      await h.asked;
+      config = NAMED;
+      const good = t.connect();
+      h.release();
+      assert.equal((await bad).code, 'bad_config');
+      assert.equal((await good).ok, true);
+      assert.deepEqual([open(), (await t.state()).up], [1, true]);
+    });
+
+    it('the route to the server of the tunnel before goes, whatever fails, and stays for the same server', async () => {
+      const A = fake.config('192.0.2.50:51820', '0.0.0.0/0');
+      const B = fake.config('192.0.2.60:51820', '0.0.0.0/0');
+      for (const f of ['WireGuardCreateAdapter', 'WireGuardSetConfiguration', 'WireGuardSetAdapterState', null]) {
+        fake.log.length = 0;
+        let config = A;
+        const t = make({ config: () => config });
+        await t.connect();
+        assert.deepEqual(routes(), ['192.0.2.50/32 interface=12']);
+        await t.connect();
+        assert.deepEqual(routes(), ['192.0.2.50/32 interface=12'], 'the same server');
+        config = B;
+        if (f) fake.fails.add(f);
+        assert.equal((await t.connect()).ok, !f);
+        fake.fails.clear();
+        assert.deepEqual(routes(), f ? [] : ['192.0.2.60/32 interface=12'], f || 'another server');
+        await t.disconnect();
+        assert.deepEqual([open(f === 'WireGuardCreateAdapter' ? 1 : 0), routes()], [0, []]);
+      }
+    });
   });
 
   it('the app: what it shows about the tunnel, without any key; errors as before', async () => {
