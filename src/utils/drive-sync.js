@@ -79,6 +79,8 @@ function isInside(rel) {
 // ── What is left out ───────────────────────────────────────
 
 const TEMP_NAMES = new Set(['thumbs.db', 'desktop.ini', '.ds_store', 'ehthumbs.db', 'ehthumbs_vista.db']);
+// names Windows keeps for devices, also with an extension
+const DEVICE_NAME_RE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?$/i;
 const DEV_DIRS = new Set(['node_modules', '.git']);
 
 /** Temporary files: `~$*` (Office), `*.tmp`, `Thumbs.db`, `desktop.ini`, `.DS_Store`, our own downloads. */
@@ -111,6 +113,12 @@ function excluded(rel, { dir = false, size = 0 } = {}, settings = DEFAULT_SETTIN
   }
   if (!dir && settings.maxFileBytes > 0 && Number(size) > settings.maxFileBytes) return 'too_large';
   return null;
+}
+
+/** The folders and the file in `rel` with a name Windows keeps for a device → their paths ('a/nul/con.txt' → ['a/nul', 'a/nul/con.txt']). */
+function devicePaths(rel) {
+  const parts = String(rel || '').split('/');
+  return parts.flatMap((p, i) => (DEVICE_NAME_RE.test(p) ? [parts.slice(0, i + 1).join('/')] : []));
 }
 
 // ── Names ──────────────────────────────────────────────────
@@ -679,6 +687,7 @@ module.exports = {
   under,
   isInside,
   isTempName,
+  devicePaths,
   excluded,
   conflictName,
   freeName,

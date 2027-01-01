@@ -1685,6 +1685,8 @@
       "hint": "The server does not offer the School plugin to this device right now."
     },
     "err": {
+      "disk_full": "There is no free space left on this PC.",
+      "file_access": "The file on this PC could not be read or written.",
       "title": "Timetable not reachable",
       "network": "No connection to the server.",
       "timeout": "The server does not answer.",
@@ -2257,6 +2259,8 @@
       "failed": "Printing failed."
     },
     "err": {
+      "disk_full": "There is no free space left on this PC.",
+      "file_access": "The file on this PC could not be read or written.",
       "network": "No connection to GateControl.",
       "timeout": "The server does not answer.",
       "not_configured": "GateControl is not set up on this PC yet.",

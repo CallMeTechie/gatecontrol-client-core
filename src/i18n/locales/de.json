@@ -1685,6 +1685,8 @@
       "hint": "Der Server bietet das Schule-Plugin für dieses Gerät gerade nicht an."
     },
     "err": {
+      "disk_full": "Auf diesem PC ist kein Speicherplatz mehr frei.",
+      "file_access": "Die Datei auf diesem PC ließ sich nicht lesen oder schreiben.",
       "title": "Stundenplan nicht erreichbar",
       "network": "Keine Verbindung zum Server.",
       "timeout": "Der Server antwortet nicht.",
@@ -2257,6 +2259,8 @@
       "failed": "Drucken fehlgeschlagen."
     },
     "err": {
+      "disk_full": "Auf diesem PC ist kein Speicherplatz mehr frei.",
+      "file_access": "Die Datei auf diesem PC ließ sich nicht lesen oder schreiben.",
       "network": "Keine Verbindung zu GateControl.",
       "timeout": "Der Server antwortet nicht.",
       "not_configured": "GateControl ist auf diesem PC noch nicht eingerichtet.",
