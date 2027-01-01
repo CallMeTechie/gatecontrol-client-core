@@ -1,6 +1,6 @@
 'use strict';
 
-// GateDrop firewall check (services/gatedrop-firewall.js): which Windows
+// GateDrop firewall check (system/gatedrop-firewall.js): which Windows
 // Firewall state blocks the LAN listener, what gets repaired (block rules of
 // the own exe from the "Windows-Sicherheitswarnung", the allow rule) and
 // what only the user can change. PowerShell is replaced by a fake.
@@ -8,7 +8,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const GateDropFirewall = require('../src/services/gatedrop-firewall');
+const GateDropFirewall = require('../src/system/gatedrop-firewall');
 const editions = require('../src/services/editions');
 
 const { planFirewall } = GateDropFirewall;

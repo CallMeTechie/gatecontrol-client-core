@@ -13,7 +13,6 @@ const SRC = path.join(__dirname, '..', 'src');
 // Not moved yet. Every step takes some away; none is added.
 const TO_MOVE = [
   'services/dns-policy.js',
-  'services/gatedrop-firewall.js',
   'services/killswitch.js',
   'services/rdp-allow.js',
   'services/rdp-session-firewall.js',
@@ -34,6 +33,9 @@ const NAMES_ONLY = {
   'services/remote-host.js': 'a word in its report to the server',
   'utils/autostart-task.js': 'the task of the app, started by the app',
 };
+
+// Exported as before until both apps use createSystem.
+const UNTIL_THE_APPS = ['index.js: ./system/gatedrop-firewall'];
 
 const STARTS = /require\(\s*['"](?:node:)?child_process['"]\s*\)/;
 const CHANGES = /\b(?:advfirewall|netsh|schtasks)\b|Net(?:Firewall|Route|IPAddress)|DnsClient|CreateIpForward|SetIpForward|WireGuard(?:Create|Set|Open)|Fwpm/;
@@ -64,7 +66,7 @@ describe('src/system is the only way to what needs administrator rights', () => 
 
   it('the modules of src/system are loaded only there', () => {
     const inner = outside.flatMap((f) => [...f.text.matchAll(SYSTEM)].filter((m) => !/(?:^|\/)system(?:\/index(?:\.js)?)?\/?$/.test(m[1])).map((m) => `${f.name}: ${m[1]}`));
-    assert.deepEqual(inner, []);
+    assert.deepEqual(inner.sort(), UNTIL_THE_APPS);
   });
 
   it('the patterns find what they are for', () => {

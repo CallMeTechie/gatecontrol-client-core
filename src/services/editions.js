@@ -76,7 +76,7 @@ function rdpAllowRuleName(id) {
 /**
  * z.B. "GateControl Pro GateDrop" – eingehende Freigabe für GateDrop (TCP 47731).
  * Muss zu GC_GATEDROP_RULE in build/installer.nsh der jeweiligen App passen
- * (die App legt die Regel bei Bedarf selbst neu an, services/gatedrop-firewall.js).
+ * (die App legt die Regel bei Bedarf selbst neu an, system/gatedrop-firewall.js).
  */
 function gatedropRuleName(id) {
   return `GateControl ${getEdition(id).name} GateDrop`;

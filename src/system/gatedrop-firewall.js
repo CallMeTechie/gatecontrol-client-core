@@ -38,7 +38,7 @@
 const { execFile } = require('child_process');
 const { systemExe, powershellEnv, PS_MODULES } = require('../utils/windows-paths');
 const gd = require('../utils/gatedrop');
-const editions = require('./editions');
+const editions = require('../services/editions');
 
 const INSPECT_PS = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
@@ -94,9 +94,9 @@ ConvertTo-Json -InputObject @($res) -Compress
 
 const CATEGORY_PROFILE = { public: 'Public', private: 'Private', domainauthenticated: 'Domain' };
 
-function runPowerShell(script, env, timeoutMs) {
+function runPowerShell(script, env, timeoutMs, start = execFile) {
   return new Promise((resolve) => {
-    execFile(systemExe('powershell'), [
+    start(systemExe('powershell'), [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
       '-EncodedCommand', Buffer.from(PS_MODULES + script, 'utf16le').toString('base64'),
     ], { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env: powershellEnv(env) }, (err, stdout, stderr) => {
@@ -182,15 +182,16 @@ class GateDropFirewall {
    * @param {number} [opts.port=47731]
    * @param {string} [opts.platform=process.platform]
    * @param {(script: string, env: object, timeoutMs: number) => Promise<{ err, stdout, stderr }>} [opts.run]
+   * @param {Function} [opts.execFile] - instead of run: what starts the programs (tests)
    * @param {number} [opts.timeoutMs=30000]
    */
-  constructor({ log, edition = null, ruleName = null, exePath = process.execPath, port = gd.PORT, platform = process.platform, run = runPowerShell, timeoutMs = 30000 } = {}) {
+  constructor({ log, edition = null, ruleName = null, exePath = process.execPath, port = gd.PORT, platform = process.platform, run = null, execFile: start, timeoutMs = 30000 } = {}) {
     this.log = log || { info() {}, warn() {}, debug() {} };
     this.ruleName = ruleName || editions.gatedropRuleName(edition || 'pro');
     this.exePath = exePath;
     this.port = port;
     this.platform = platform;
-    this.run = run;
+    this.run = run || ((script, env, ms) => runPowerShell(script, env, ms, start));
     this.timeoutMs = timeoutMs;
     this._running = null;
   }
