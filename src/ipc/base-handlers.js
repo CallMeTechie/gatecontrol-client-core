@@ -400,7 +400,7 @@ function registerBaseHandlers(electronIpc, ctx) {
       endpoint: store.get('server.url', '') || tunnelState.endpoint,
       killSwitch: store.get('tunnel.killSwitch', false),
       // whether the firewall blocks now: after an error, or while the tunnel is down, not the same as the setting
-      blocking: !!(ctx.killSwitch && ctx.killSwitch.enabled),
+      ...(ctx.killSwitch ? { blocking: ctx.killSwitch.enabled === true } : {}),
       rdpAllow: store.get('tunnel.rdpAllow', false),
     };
   });

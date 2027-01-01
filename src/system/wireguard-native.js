@@ -24,12 +24,15 @@ const { validateIp, validateCidr, validateInt, validateIfaceName, IPV4_RE } = re
 const { validateWgConfig } = require('@callmetechie/gatecontrol-config-hash');
 const tunnelConfig = require('../utils/tunnel-config');
 
+// Ein hängendes Programm darf Verbinden und Trennen nicht aufhalten.
+const PROGRAM_TIMEOUT_MS = 30000;
+
 /** Fehler mit fester Kennung für die Schnittstelle (index.js). */
 const fail = (reason, message) => Object.assign(new Error(message), { reason });
 
 // Shell-safe netsh execution via execFile (no shell, argument array)
 function netsh(...args) {
-  return execFileAsync(systemExe('netsh'), args);
+  return execFileAsync(systemExe('netsh'), args, { timeout: PROGRAM_TIMEOUT_MS });
 }
 
 // ── Adapter State Enum ──────────────────────────────────────
@@ -81,6 +84,9 @@ class WireGuardNative {
     this.tunnelName = 'gatecontrol0';
     this.adapter = null;
     this.lib = null;
+    this._queue = Promise.resolve(); // Verbinden und Trennen nacheinander
+    this._turns = new Set();         // wartende und laufende Verbinden
+    this._turn = null;               // das laufende Verbinden
 
     this._resourcesPath = options.resourcesPath || null;
     this._loadLibrary();
@@ -123,9 +129,7 @@ class WireGuardNative {
     }
 
     // ── Funktionen binden ──────────────────────────────────
-    // Adapter handle ist ein opaker Pointer
-    const AdapterHandle = koffi.pointer('WIREGUARD_ADAPTER_HANDLE', koffi.opaque());
-
+    // Der Adapter ist ein opaker Pointer (void*), ohne eigenen Typ: Einen benannten nimmt koffi je Prozess nur einmal an.
     this._createAdapter = this.lib.func(
       'void* __stdcall WireGuardCreateAdapter(const char16_t*, const char16_t*, void*)'
     );
@@ -232,7 +236,7 @@ class WireGuardNative {
     // Resolve hostname to IP if not already an IPv4 address
     if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
       try {
-        const { address } = await dns.lookup(host, { family: 4 });
+        const { address } = await this._wait(() => dns.lookup(host, { family: 4 }));
         this.log.info(`Endpoint resolved: ${host} -> ${address}`);
         host = address;
       } catch (err) {
@@ -409,15 +413,70 @@ class WireGuardNative {
   // ── Tunnel Lifecycle ────────────────────────────────────────
 
   /**
+   * Verbinden und Trennen laufen nacheinander. Ein Trennen bricht jedes Verbinden ab, das vorher kam: Es endet dann mit
+   * „aborted“, spätestens nach dem Schritt, der gerade läuft.
+   */
+  _serial(fn) {
+    const run = this._queue.then(fn, fn);
+    this._queue = run.catch(() => {});
+    return run;
+  }
+
+  _newTurn() {
+    const turn = { gone: false, stop: null, stopped: null };
+    turn.stopped = new Promise((_resolve, reject) => {
+      turn.stop = () => { turn.gone = true; reject(fail('aborted', 'Verbinden abgebrochen')); };
+    });
+    turn.stopped.catch(() => {}); // meist wartet niemand darauf
+    return turn;
+  }
+
+  /** Hat inzwischen jemand getrennt, endet das laufende Verbinden hier. */
+  _still() {
+    if (this._turn && this._turn.gone) throw fail('aborted', 'Verbinden abgebrochen');
+  }
+
+  /** Auf etwas warten, das nichts verändert (Namen, Abfragen): Ein Trennen beendet das Warten sofort. */
+  async _wait(start) {
+    this._still();
+    const result = await (this._turn ? Promise.race([start(), this._turn.stopped]) : start());
+    this._still();
+    return result;
+  }
+
+  /** netsh beim Verbinden: angefangen wird nur, solange niemand getrennt hat. */
+  async _do(...args) {
+    this._still();
+    await netsh(...args);
+  }
+
+  /**
    * Tunnel verbinden
    * @param {string|(() => Promise<string|null>)} from - Pfad der Konfiguration oder wer sie liefert
-   * @param {string|null} [splitTunnelRoutes] - Netze und Namen, je Zeile einer; null: was die Konfiguration sagt
+   * @param {string|null|(() => Promise<string|null>)} [splitTunnelRoutes] - Netze und Namen, je Zeile einer, oder wer sie liefert;
+   *   null: was die Konfiguration sagt
    */
-  async connect(from, splitTunnelRoutes = null) {
+  connect(from, splitTunnelRoutes = null) {
+    const turn = this._newTurn();
+    this._turns.add(turn);
+    return this._serial(async () => {
+      this._turn = turn;
+      try {
+        await this._connect(from, splitTunnelRoutes);
+      } finally {
+        this._turn = null;
+        this._turns.delete(turn);
+      }
+    });
+  }
+
+  async _connect(from, splitTunnelRoutes) {
+    this._still();
     if (!from) throw fail('off', 'Kein Konfigurationspfad angegeben');
 
-    const content = typeof from === 'function' ? await from() : await this.readConfig(from);
+    const content = await this._wait(() => (typeof from === 'function' ? from() : this.readConfig(from)));
     if (!content) throw fail('off', typeof from === 'function' ? 'Keine WireGuard-Konfiguration' : `Konfigurationsdatei nicht gefunden: ${from}`);
+    const routes = typeof splitTunnelRoutes === 'function' ? await this._wait(splitTunnelRoutes) : splitTunnelRoutes;
 
     // Fail-closed: validate raw config text before bringing up the tunnel.
     const validation = validateWgConfig(content);
@@ -432,7 +491,10 @@ class WireGuardNative {
     if (!parsed.privateKey) throw fail('bad_config', 'PrivateKey fehlt in der Konfiguration');
     if (parsed.peers.length === 0) throw fail('bad_config', 'Kein Peer in der Konfiguration');
 
-    // Bestehenden Adapter schließen
+    // Ab hier gibt es den bisherigen Tunnel nicht mehr. Die Route zu seinem Server bleibt, bis feststeht, ob der neue sie braucht.
+    const before = this._endpointRoute || null;
+    const replaces = !!this.adapter || !!before;
+    this._endpointRoute = null;
     if (this.adapter) {
       try {
         this._closeAdapter(this.adapter);
@@ -440,26 +502,37 @@ class WireGuardNative {
       this.adapter = null;
     }
 
-    // Adapter erstellen
-    this.log.info(`Creating WireGuard adapter: ${this.tunnelName}`);
-    const nameUtf16 = Buffer.from(this.tunnelName + '\0', 'utf16le');
-    const typeUtf16 = Buffer.from('GateControl\0', 'utf16le');
-
-    this.adapter = this._createAdapter(nameUtf16, typeUtf16, null);
-    if (!this.adapter) {
-      throw new Error('WireGuard-Adapter konnte nicht erstellt werden (Admin-Rechte?)');
-    }
-
-    this.log.info('Adapter created, applying configuration...');
     try {
-      await this._bringUp(parsed, splitTunnelRoutes);
+      // Adapter erstellen
+      this.log.info(`Creating WireGuard adapter: ${this.tunnelName}`);
+      const nameUtf16 = Buffer.from(this.tunnelName + '\0', 'utf16le');
+      const typeUtf16 = Buffer.from('GateControl\0', 'utf16le');
+
+      this.adapter = this._createAdapter(nameUtf16, typeUtf16, null);
+      if (!this.adapter) {
+        throw new Error('WireGuard-Adapter konnte nicht erstellt werden (Admin-Rechte?)');
+      }
+
+      this.log.info('Adapter created, applying configuration...');
+      await this._bringUp(parsed, routes);
+      this._still();
     } catch (err) {
-      // Ein halber Tunnel gilt als keiner: Adapter zu, angefangene Routen weg.
-      if (this.adapter) await this.disconnect().catch(() => {});
+      // Ein halber Tunnel gilt als keiner: Adapter zu, angefangene Routen weg, auch die vom Tunnel davor.
+      const now = this._endpointRoute;
+      if (this.adapter || replaces) await this._disconnect().catch(() => {});
+      if (before && !(now && now.endpointIP === before.endpointIP)) await this._deleteEndpointRoute(before);
       throw err;
     }
+    if (before && !(this._endpointRoute && this._endpointRoute.endpointIP === before.endpointIP)) await this._deleteEndpointRoute(before);
 
     this.log.info('Tunnel connection established');
+  }
+
+  async _deleteEndpointRoute({ endpointIP, ifIndex }) {
+    try {
+      await netsh('interface', 'ip', 'delete', 'route', `${validateIp(endpointIP)}/32`, `interface=${validateInt(ifIndex)}`);
+      this.log.info(`Endpoint route removed: ${endpointIP}`);
+    } catch { /* Route ggf. schon weg */ }
   }
 
   /** Der Adapter ist da: Konfiguration setzen, einschalten, Adresse, DNS und Routen. */
@@ -469,8 +542,9 @@ class WireGuardNative {
       configBuffer = await this._buildConfigBuffer(parsed);
       if (parsed.address) validateIp(parsed.address.split(',')[0].trim().split('/')[0]);
     } catch (err) {
-      throw Object.assign(err, { reason: 'bad_config' });
+      throw Object.assign(err, { reason: err.reason || 'bad_config' });
     }
+    this._still();
     const success = this._setConfiguration(this.adapter, configBuffer, configBuffer.length);
     if (!success) {
       this._closeAdapter(this.adapter);
@@ -503,7 +577,7 @@ class WireGuardNative {
     this.log.info(`Configuring network: ${ip}/${cidr}`);
 
     try {
-      await netsh('interface', 'ip', 'set', 'address', ifName, 'static', ip, mask);
+      await this._do('interface', 'ip', 'set', 'address', ifName, 'static', ip, mask);
     } catch (err) {
       this.log.warn(`IP configuration failed: ${err.message}`);
     }
@@ -522,16 +596,16 @@ class WireGuardNative {
       }
 
       try {
-        await netsh('interface', 'ip', 'set', 'dns', ifName, 'static', validateIp(dnsServers[0]));
+        await this._do('interface', 'ip', 'set', 'dns', ifName, 'static', validateIp(dnsServers[0]));
         for (let i = 1; i < dnsServers.length; i++) {
-          await netsh('interface', 'ip', 'add', 'dns', ifName, validateIp(dnsServers[i]), `index=${i + 1}`);
+          await this._do('interface', 'ip', 'add', 'dns', ifName, validateIp(dnsServers[i]), `index=${i + 1}`);
         }
       } catch (err) {
         this.log.warn(`DNS configuration failed: ${err.message}`);
       }
 
       try {
-        await execFileAsync(systemExe('ipconfig'), ['/flushdns']);
+        await this._wait(() => execFileAsync(systemExe('ipconfig'), ['/flushdns'], { timeout: PROGRAM_TIMEOUT_MS }));
         this.log.info('DNS cache flushed');
       } catch {}
     }
@@ -549,7 +623,7 @@ class WireGuardNative {
           // Hostname → DNS-Resolution (wie _encodeEndpoint)
           if (!IPV4_RE.test(endpointIP)) {
             try {
-              const { address } = await dns.lookup(endpointIP, { family: 4 });
+              const { address } = await this._wait(() => dns.lookup(endpointIP, { family: 4 }));
               this.log.info(`Endpoint resolved for route: ${endpointIP} -> ${address}`);
               endpointIP = address;
             } catch (err) {
@@ -563,14 +637,14 @@ class WireGuardNative {
           if (endpointIP) {
             try {
               // Single PowerShell call instead of two — saves ~3-5s of .NET cold-start
-              const { stdout } = await execFileAsync(systemExe('powershell'), ['-NoProfile', '-NonInteractive', '-Command',
-                PS_MODULES + '$r = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1; "$($r.NextHop)|$($r.InterfaceIndex)"'], { windowsHide: true, env: powershellEnv() });
+              const { stdout } = await this._wait(() => execFileAsync(systemExe('powershell'), ['-NoProfile', '-NonInteractive', '-Command',
+                PS_MODULES + '$r = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1; "$($r.NextHop)|$($r.InterfaceIndex)"'], { windowsHide: true, env: powershellEnv(), timeout: PROGRAM_TIMEOUT_MS }));
               const [gwStr, ifStr] = stdout.trim().split('|');
               const gateway = validateIp(gwStr);
               if (gateway && gateway !== '0.0.0.0') {
                 const ifIndex = validateInt(ifStr);
                 this._endpointRoute = { endpointIP, gateway, ifIndex };
-                await netsh('interface', 'ip', 'add', 'route', `${endpointIP}/32`, `interface=${ifIndex}`, `nexthop=${gateway}`, 'metric=1');
+                await this._do('interface', 'ip', 'add', 'route', `${endpointIP}/32`, `interface=${ifIndex}`, `nexthop=${gateway}`, 'metric=1');
                 this.log.info(`Endpoint route: ${endpointIP} via ${gateway} (if=${ifIndex})`);
               }
             } catch (err) {
@@ -581,7 +655,7 @@ class WireGuardNative {
       }
 
       try {
-        await netsh('interface', 'ip', 'add', 'route', '0.0.0.0/0', ifName, ip, 'metric=5');
+        await this._do('interface', 'ip', 'add', 'route', '0.0.0.0/0', ifName, ip, 'metric=5');
       } catch (err) {
         this.log.debug(`Route configuration: ${err.message}`);
       }
@@ -609,7 +683,7 @@ class WireGuardNative {
           } else if (/^[a-zA-Z0-9][a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(entry)) {
             // Domain — DNS-Auflösung
             try {
-              const addresses = await dns.resolve4(entry);
+              const addresses = await this._wait(() => dns.resolve4(entry));
               for (const addr of addresses) {
                 targets.push(`${validateIp(addr)}/32`);
               }
@@ -624,7 +698,7 @@ class WireGuardNative {
           }
 
           for (const routeTarget of targets) {
-            await netsh('interface', 'ip', 'add', 'route', routeTarget, ifName, ip, 'metric=5');
+            await this._do('interface', 'ip', 'add', 'route', routeTarget, ifName, ip, 'metric=5');
             this._splitRoutes.push(routeTarget);
             this.log.info(`Split route: ${routeTarget} -> Tunnel`);
           }
@@ -635,7 +709,7 @@ class WireGuardNative {
 
       const vpnSubnet = validateIp(parsed.address.split('/')[0]).split('.').slice(0, 3).join('.') + '.0/24';
       try {
-        await netsh('interface', 'ip', 'add', 'route', validateCidr(vpnSubnet), ifName, ip, 'metric=5');
+        await this._do('interface', 'ip', 'add', 'route', validateCidr(vpnSubnet), ifName, ip, 'metric=5');
         this._splitRoutes.push(vpnSubnet);
       } catch {}
 
@@ -644,7 +718,7 @@ class WireGuardNative {
         if (epMatch && IPV4_RE.test(epMatch[1])) {
           const endpointIP = validateIp(epMatch[1]);
           try {
-            await netsh('interface', 'ip', 'add', 'route', `${endpointIP}/32`, ifName, ip, 'metric=5');
+            await this._do('interface', 'ip', 'add', 'route', `${endpointIP}/32`, ifName, ip, 'metric=5');
             this._splitRoutes.push(`${endpointIP}/32`);
           } catch {}
         }
@@ -666,9 +740,14 @@ class WireGuardNative {
   }
 
   /**
-   * Tunnel trennen
+   * Tunnel trennen; ein laufendes oder wartendes Verbinden endet
    */
-  async disconnect() {
+  disconnect() {
+    for (const turn of this._turns) turn.stop();
+    return this._serial(() => this._disconnect());
+  }
+
+  async _disconnect() {
     this.log.info('Disconnecting tunnel...');
 
     if (this.adapter) {
@@ -699,15 +778,11 @@ class WireGuardNative {
       this._splitRoutes = null;
     }
 
-    try { await execFileAsync(systemExe('ipconfig'), ['/flushdns']); } catch {}
+    try { await execFileAsync(systemExe('ipconfig'), ['/flushdns'], { timeout: PROGRAM_TIMEOUT_MS }); } catch {}
 
     // Endpoint-Route aufräumen
     if (this._endpointRoute) {
-      try {
-        const { endpointIP, ifIndex } = this._endpointRoute;
-        await netsh('interface', 'ip', 'delete', 'route', `${validateIp(endpointIP)}/32`, `interface=${validateInt(ifIndex)}`);
-        this.log.info(`Endpoint route removed: ${endpointIP}`);
-      } catch { /* Route ggf. schon weg */ }
+      await this._deleteEndpointRoute(this._endpointRoute);
       this._endpointRoute = null;
     }
 

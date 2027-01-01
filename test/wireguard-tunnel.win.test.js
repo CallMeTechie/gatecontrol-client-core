@@ -179,6 +179,33 @@ describe('wireguard.dll on Windows: a tunnel, and the driver after an update', {
     assert.equal(await wg.isConnected(), false);
   });
 
+  it('a connect that fails, and one that is ended by disconnect: nothing is left, the next one works', async () => {
+    const p = await peer(2);
+    const good = fs.readFileSync(p.configPath, 'utf8');
+    let config = good.replace(/^Address = .*$/m, 'Address = 10.98.2.999/24');
+    const wg = new TunnelControl(createSystem({ edition: 'pro', resourcesPath: NEW, source: { config: () => config } }).tunnel);
+    const adapter = () => Object.keys(os.networkInterfaces()).includes('gatecontrol0');
+    try {
+      await assert.rejects(wg.connect(), (e) => e.code === 'bad_config');
+      assert.equal(await wg.isConnected(), false);
+      assert.equal(adapter(), false, 'no adapter is left');
+
+      config = good;
+      const connecting = wg.connect();
+      const ended = assert.rejects(connecting, (e) => e.code === 'aborted');
+      await wg.disconnect();
+      await ended;
+      assert.equal(await wg.isConnected(), false);
+      assert.equal(adapter(), false);
+
+      await wg.connect();
+      assert.equal(await waitForHandshake(() => wg.getStats(), { timeoutMs: 10000 }), true, 'handshake');
+      await transfers(p.address, 1024);
+    } finally {
+      await wg.disconnect();
+    }
+  });
+
   it('update with the old adapter closed: the new driver replaces 1.0, the tunnel works', async () => {
     const { old, createMs } = await connectedWithOld();
     await old.ask('disconnect');

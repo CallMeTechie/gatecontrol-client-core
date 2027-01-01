@@ -136,6 +136,14 @@ describe('registerBaseHandlers hooks', () => {
   });
 });
 
+describe('tunnel:status', () => {
+  it('blocking: what the kill switch says; unknown is left out, never „not blocking“', async () => {
+    const ask = async (extra) => makeCtx(extra).handlers['tunnel:status']({});
+    for (const enabled of [true, false]) assert.equal((await ask({ killSwitch: { enabled } })).blocking, enabled);
+    assert.equal('blocking' in await ask({}), false);
+  });
+});
+
 describe('shell:open-external', () => {
   it('opens http(s) links only', async () => {
     const { handlers, calls } = makeCtx();
