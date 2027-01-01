@@ -123,7 +123,7 @@ function parseVault(o) {
   }
   return {
     id, kind, ownerId: int(o, 'ownerId') || 0, nameEnc, role, keyRev, sealedKey, pending,
-    needsRekey: o.needsRekey === true, members, updatedAt: optStr(o, 'updatedAt'),
+    needsRekey: o.needsRekey === true, members, updatedAt: optStr(o, 'updatedAt'), created: optStr(o, 'created'),
   };
 }
 
@@ -159,7 +159,7 @@ function parseSync(o) {
   // 1.8.1: changes when the plugin's data came back from a backup
   return { seq, account, vaults: o.vaults.map(parseVault).filter(Boolean), items: parseItems(o.items), more: o.more === true, next, epoch: optStr(o, 'epoch'),
     // 1.8.2: vaults that ended for this person (deleted, or no member any more); null: this server does not say
-    ended: Array.isArray(o.ended) ? o.ended.filter((e) => isObj(e) && isId(e.id)).map((e) => e.id) : null };
+    ended: Array.isArray(o.ended) ? o.ended.filter((e) => isObj(e) && isId(e.id) && optStr(e, 'created')).map((e) => ({ id: e.id, created: e.created })) : null };
 }
 
 function parsePeople(o) {
@@ -277,13 +277,25 @@ function emptyState() {
 }
 
 /**
+ * Which vault it is: its id and when it was made (plugin 1.8.2). `sure` holds the marks of vaults whose key is known here
+ * (the service sets it): only then an end the server names counts, and another vault under the same id is told apart.
+ */
+const vaultMark = (v) => `${v.id}|${v.created}`;
+
+/**
  * Applies one page of GET sync. The vault list is always complete: a vault
  * missing now goes to `lost` with its entries and unsent saves (only the unsent
- * ones when the server says that it ended). A tombstone drops
+ * ones when the server says that this very vault ended, see vaultMark). A tombstone drops
  * the entry and an unsent change of it. An older copy of an entry (lower seq
  * or revision) never replaces a newer one.
  */
 function mergePage(state, page, nowMs) {
+  // another vault under an id known here (an id can be used again): not that one, left out
+  // (the personal vault is made again with the account, restoreAccount(); it keeps its key anyway)
+  const sure = state.sure || [];
+  const known = [...state.vaults, ...(state.lost || []).map((l) => l.vault)];
+  const other = new Set(page.vaults.filter((v) => v.created && known.some((k) => k.kind !== 'personal' && k.id === v.id && k.created && k.created !== v.created && sure.includes(vaultMark(k)))).map((v) => v.id));
+  if (other.size) page = { ...page, vaults: page.vaults.filter((v) => !other.has(v.id)), items: page.items.filter((i) => !other.has(i.vaultId)) };
   const vaultIds = new Set(page.vaults.map((v) => v.id));
   const had = new Set(state.vaults.map((v) => v.id));
   // after the first full sync (seq > 0) a new vault's older entries are not in `since` pages: remember to fetch them
@@ -296,12 +308,13 @@ function mergePage(state, page, nowMs) {
   let outbox = state.outbox.filter((o) => vaultIds.has(o.vaultId));
   // a vault the server does not list any more: what is here stays (`lost`), unless the server says that it ended — then
   // only what this device never sent, until the person has seen it
-  const ended = new Set(page.ended || []);
+  const over = new Set((page.ended || []).map(vaultMark));
+  const isOver = (v) => !!v.created && sure.includes(vaultMark(v)) && over.has(vaultMark(v));
   const lost = (state.lost || []).filter((l) => !vaultIds.has(l.vault.id))
-    .map((l) => (ended.has(l.vault.id) && !l.ended ? { ...l, items: [], ended: true } : l)).filter((l) => l.items.length || l.outbox.length);
+    .map((l) => (isOver(l.vault) && !l.ended ? { ...l, items: [], ended: true } : l)).filter((l) => l.items.length || l.outbox.length);
   for (const v of state.vaults) {
     if (vaultIds.has(v.id)) continue;
-    const end = ended.has(v.id);
+    const end = isOver(v);
     const mine = end ? [] : [...state.items.values()].filter((i) => i.vaultId === v.id);
     const unsent = state.outbox.filter((o) => o.vaultId === v.id);
     if (mine.length || unsent.length) lost.push({ vault: v, items: mine, outbox: unsent, ended: end, at: nowMs, take: null });
@@ -362,6 +375,7 @@ function stateToJson(state, owner) {
     fresh: state.fresh || [],
     back: state.back || [],
     lost: state.lost || [],
+    sure: state.sure || [],
     gone: state.gone || null,
     kept: state.kept || null,
     hadKeys: state.hadKeys === true,
@@ -399,6 +413,7 @@ function stateFromJson(o, owner) {
     // vaults whose entries are still to be compared with a server brought back from a backup
     back: (Array.isArray(o.back) ? o.back : []).filter(isId),
     // the server does not know this account: 'none' | 'other'; the record that last opened here
+    sure: (Array.isArray(o.sure) ? o.sure : []).filter((x) => typeof x === 'string' && x.length < 200),
     gone: o.gone === 'none' || o.gone === 'other' ? o.gone : null,
     kept: o.kept ? parseAccount(o.kept) : null,
     lost: (Array.isArray(o.lost) ? o.lost : []).map(parseLost).filter(Boolean),
@@ -2537,7 +2552,7 @@ module.exports = {
   parseKdf, parseAccount, parseAccountAnswer, parseVault, parseItem, parseSync, parsePeople, parseSaveResults,
   parseHistory, parseEmergency, parseEmergencyList, parseAccess, parseItemsPage, parseSaveItem,
   saveItemBytes, batches, wantedKeyRev, canWrite, canManage,
-  emptyState, mergePage, queueSave, stateToJson, stateFromJson, ownerKey,
+  emptyState, mergePage, vaultMark, queueSave, stateToJson, stateFromJson, ownerKey,
   normalizeEntry, isKnownType, entryUsername, entrySubtitle, entrySummary, entryValue,
   APIKEY_FIELDS, APIKEY_ENVIRONMENTS, APIKEY_PRESETS, REMIND_CHOICES, REMIND_DEFAULT, TYPE_FIELDS,
   isoDay, localDay, addDays, remindDays, expiryInfo, keyIdHint, envText, keystoreBase64, detectSecret, maskSecret, noteSecrets, noteWithout,

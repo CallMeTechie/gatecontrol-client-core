@@ -207,6 +207,55 @@ describe('Vault: a vault the server does not list any more', () => {
     for (const it of srv.items.values()) assert.equal(opens(other, it), false);
   });
 
+  it('the new vault seen with another key before: written to only with the key that belongs to it', async () => {
+    const { srv, marc, fam, restore } = await lostFamily();
+    const tablet = await open(device(srv, 3, 'tablet'));
+    restore();
+    await marc.sync();
+    const { vaultId } = await marc.takeLost(fam);
+    await marc.sync();
+    const m = srv.vaults.get(vaultId).members.get(3);
+    const [right, rightName] = [m.sealedKey, srv.vaults.get(vaultId).nameEnc];
+    const other = vc.newVaultKey();
+    const show = (key) => { m.sealedKey = key ? vc.sealKey(key, srv.accounts.get(3).publicKey) : right; srv.vaults.get(vaultId).nameEnc = key ? vc.encryptName(key, vaultId, 'x') : rightName; srv.seq++; };
+    show(other);
+    await tablet.sync();
+    show(null);
+    const real = tablet._req;
+    tablet._req = async function req(method, route, o) {
+      if (method === 'POST' && route === 'items') show(other);
+      return real.call(this, method, route, o);
+    };
+    await tablet.takeLost(fam).catch(() => {});
+    for (let i = 0; i < 3; i++) await tablet.sync().catch(() => {});
+    for (const c of srv.calls) for (const it of (c.body && c.body.items) || []) assert.equal(opens(other, { ...it, rev: it.baseRev + 1 }), false);
+  });
+
+  it('two devices, and the server takes no more entries: nothing of the second one goes before it is there', async () => {
+    const { srv, marc, fam, restore } = await lostFamily();
+    const tablet = await open(device(srv, 3, 'tablet'));
+    restore();
+    await marc.sync();
+    await tablet.sync();
+    const { vaultId } = await tablet.takeLost(fam); // (without the changes Marc never sent)
+    await tablet.sync();
+    const real = marc._req;
+    let full = true;
+    marc._req = async function req(method, route, o) {
+      const r = await real.call(this, method, route, o);
+      if (!full || method !== 'POST' || route !== 'items') return r;
+      return { ...r, results: r.results.map((x, i) => { if (!x.ok) return x; srv.items.delete(o.body.items[i].id); return { id: x.id, ok: false, code: 'limit' }; }) };
+    };
+    await marc.takeLost(fam);
+    for (let i = 0; i < 2; i++) await marc.sync();
+    assert.ok((await passwords(marc, fam)).some((x) => x.endsWith('=Ungesendet-1')), 'still here');
+    full = false;
+    await marc.takeLost(fam);
+    for (let i = 0; i < 2; i++) await marc.sync();
+    assert.equal(await view(marc, fam), undefined);
+    assert.deepEqual(await passwords(marc, vaultId), ['Bank=Geheim-123!', 'Neu=Ungesendet-2', 'Router (Konflikt)=Ungesendet-1', 'Router=Alt-Alt-1']);
+  });
+
   it('the server has it again: back in its place, the unsent changes go out', async () => {
     const { srv, marc, fam, restore } = await lostFamily();
     const now = copyOf(srv);
@@ -250,6 +299,38 @@ describe('Vault: a vault that ended for the person', () => {
       assert.equal(await view(marc, fam), undefined);
     });
   }
+
+  it('another vault under the same id, then deleted: the copy of the one known here stays', async () => {
+    for (const locked of [false, true]) {
+      const { srv, marc, fam, restore } = await lostFamily();
+      await marc.flush();
+      restore();
+      if (locked) marc.lock();
+      const key = vc.newVaultKey();
+      const pk = srv.accounts.get(3).publicKey;
+      const second = { id: fam, kind: 'shared', ownerId: 2, nameEnc: vc.encryptName(key, fam, 'Familie'), keyRev: 1, pendingKeyRev: null, needsRekey: false, created: '2027-02-02T00:00:00.000Z', updatedAt: null, members: new Map([[3, { role: 'write', sealedKey: vc.sealKey(key, pk), pendingKey: null }]]) };
+      srv.vaults.set(fam, second);
+      srv.seq += 1000;
+      for (let i = 0; i < 2; i++) await marc.sync();
+      srv.ended.set(3, new Map([[fam, second.created]]));
+      srv.vaults.delete(fam);
+      for (let i = 0; i < 2; i++) await marc.sync();
+      const s = locked ? await open(device(srv, 3, 'marc', marc.dir)) : marc;
+      assert.deepEqual([(await view(s, fam)).lost.ended, await passwords(s, fam)], [false, ALL]);
+      for (const c of srv.calls) for (const it of (c.body && c.body.items) || []) assert.equal(opens(key, { ...it, rev: it.baseRev + 1 }), false);
+    }
+  });
+
+  it('a vault never seen with a key known here: an end is not believed, a person decides', async () => {
+    const { srv, marc, fam } = await lostFamily();
+    const c = marc._state;
+    marc._state = { ...c, sure: [], vaults: c.vaults.map((v) => ({ ...v, created: null })) };
+    const created = srv.vaults.get(fam).created;
+    srv.vaults.delete(fam);
+    srv.ended.set(3, new Map([[fam, created]]));
+    await marc.sync();
+    assert.equal((await view(marc, fam)).lost.ended, false);
+  });
 
   it('a vault left or deleted here asks nothing', async () => {
     const { anna, fam } = await lostFamily();

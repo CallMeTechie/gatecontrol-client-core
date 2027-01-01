@@ -751,7 +751,9 @@ class VaultService extends EventEmitter {
     });
     for (const v of vaults) if (v.kind !== 'personal') for (const p of [v, v.pending]) dirty = (p && this._proven(v.id, p.keyRev, p.sealedKey)) || dirty;
     if (dirty) this._saveTrust();
-    const noted = s.hadKeys && !s.before ? s : { ...s, hadKeys: true, before: null };
+    let noted = s.hadKeys && !s.before ? s : { ...s, hadKeys: true, before: null };
+    const marks = vaults.filter((v) => v.created && this._writeKey(v)).map(vault.vaultMark).filter((m) => !(s.sure || []).includes(m));
+    if (marks.length) noted = { ...noted, sure: [...(s.sure || []), ...marks].slice(-1000) };
     return vaults.every((v, i) => v === s.vaults[i]) ? noted : { ...noted, vaults };
   }
 
@@ -1759,7 +1761,8 @@ class VaultService extends EventEmitter {
         }
       } else if (res.code === 'conflict' && res.current) {
         // 1.8.0: only backup codes ticked on both sides (a shared vault): both merged and sent again, no copy
-        const merged = !rekey && this._keys && this._sameAs(queued || sent, res.current) ? { save: null } : !rekey && this._keys ? this._backupMerged(sent, queued, res.current, items.get(sent.id)) : null;
+        const taken = !rekey && this._state.lost.some((l) => l.take && Object.values(l.take.sent).includes(sent.id)); // (_settleTaken() sees to ours)
+        const merged = !rekey && !taken && this._keys && this._sameAs(queued || sent, res.current) ? { save: null } : !rekey && this._keys ? this._backupMerged(sent, queued, res.current, items.get(sent.id)) : null;
         // both versions stay: the server's as the entry, ours as a copy
         items.set(sent.id, res.current);
         if (merged) {
@@ -1771,7 +1774,7 @@ class VaultService extends EventEmitter {
         // locked meanwhile (no keys for the copy): ours stays queued and meets the conflict again once unlocked
         if (!rekey && this._keys) {
           outbox = outbox.filter((o) => o.id !== sent.id);
-          const copy = this._conflictCopy(queued || sent);
+          const copy = taken ? null : this._conflictCopy(queued || sent);
           if (copy) {
             outbox = [...outbox, copy];
             this._notice('conflict');
@@ -2005,8 +2008,8 @@ class VaultService extends EventEmitter {
     const began = l.take && trust.keysOf(this._trust, l.take.id).find((k) => k.rev === 1);
     if (began) { id = l.take.id; key = began.key; }
     for (let tries = 0; ; tries++) {
-      // known before the server answers: only a vault with exactly this key is written to
-      trust.add(this._trust, id, 1, key);
+      // known before the server answers, and the only one: whatever key was seen under this id before opens at most
+      trust.confirm(this._trust, id, 1, key);
       this._saveTrust();
       if (!this._vault(id)) {
         try {
@@ -2041,16 +2044,14 @@ class VaultService extends EventEmitter {
     const l = this._state.lost.find((x) => x.vault.id === vaultId);
     const v = this._vault(id);
     if (!l || !v) return;
-    const old = this._lostVault(l);
     const sent = l.take && l.take.id === id ? { ...l.take.sent } : {};
     let outbox = this._state.outbox;
     const has = (x) => outbox.some((o) => o.id === x);
     const idOf = (...p) => vc.b64(crypto.createHash('sha256').update(['gcv1:take', id, ...p].join(':')).digest().subarray(0, 16));
     for (const oldId of new Set([...l.outbox, ...l.items].map((x) => x.id))) {
-      if (sent[oldId] && (has(sent[oldId]) || this._confirmed(id, sent[oldId]))) continue;
-      const o = l.outbox.find((x) => x.id === oldId);
-      const it = l.items.find((x) => x.id === oldId);
-      const data = o ? this._decryptBlob(old, o.id, o.baseRev + 1, o.keyRev, o.blob) : this._decryptBlob(old, it.id, it.rev, it.keyRev, it.blob);
+      if (sent[oldId] && has(sent[oldId])) continue;
+      const data = this._lostData(l, oldId);
+      if (data && sent[oldId] && this._confirmed(id, sent[oldId]) && this._sameTaken(id, sent[oldId], data)) continue;
       if (!data) continue; // (not readable: stays where it is)
       let to = idOf(oldId);
       let what = data;
@@ -2060,7 +2061,7 @@ class VaultService extends EventEmitter {
         const now = this._decryptBlob(v, cur.id, cur.rev, cur.keyRev, cur.blob);
         if (!now || !vault.sameEntry(now, data)) {
           to = idOf(oldId, JSON.stringify(data));
-          what = { ...data, title: `${data.title} ${t('vault.conflictSuffix')}`.trim() };
+          what = this._takenCopy(data);
         }
       }
       if (!has(to) && !this._state.items.has(to)) {
@@ -2078,14 +2079,38 @@ class VaultService extends EventEmitter {
   _confirmed(vaultId, id) {
     const it = this._state.items.get(id);
     const v = this._vault(vaultId);
-    return !!(it && v && it.vaultId === vaultId && it.state !== 'purged' && !this._state.outbox.some((o) => o.id === id) && this._decryptBlob(v, it.id, it.rev, it.keyRev, it.blob));
+    return !!(it && v && it.vaultId === vaultId && it.state !== 'purged' && !this._state.outbox.some((o) => o.id === id) && this._decryptBlob(v, it.id, it.rev, it.keyRev, it.blob, true));
   }
+
+  /** An entry of a lost vault as it is here, its unsent change first. */
+  _lostData(l, id) {
+    const old = this._lostVault(l);
+    const o = l.outbox.find((x) => x.id === id);
+    const it = o ? null : l.items.find((x) => x.id === id);
+    return o ? this._decryptBlob(old, o.id, o.baseRev + 1, o.keyRev, o.blob) : it ? this._decryptBlob(old, it.id, it.rev, it.keyRev, it.blob) : null;
+  }
+
+  /** What the server has in the new vault is this very entry (or our copy of it, by its title). */
+  _sameTaken(vaultId, to, data) {
+    const it = this._state.items.get(to);
+    const now = it && this._decryptBlob(this._vault(vaultId), it.id, it.rev, it.keyRev, it.blob, true);
+    return !!now && (vault.sameEntry(now, data) || vault.sameEntry(now, this._takenCopy(data)));
+  }
+
+  _takenCopy(data) { return { ...data, title: `${data.title} ${t('vault.conflictSuffix')}`.trim() }; }
 
   /** What was taken over and is confirmed leaves the lost vault; the last one takes it along. */
   async _settleTaken() {
-    for (const l of this._state.lost) {
-      if (!l.take) continue;
-      const done = new Set(Object.keys(l.take.sent).filter((x) => this._confirmed(l.take.id, l.take.sent[x])));
+    for (const x of this._state.lost) {
+      if (!x.take) continue;
+      const is = (l, id) => { const d = this._lostData(l, id); return !!d && this._confirmed(l.take.id, l.take.sent[id]) && this._sameTaken(l.take.id, l.take.sent[id], d); };
+      // the server has another version under that id (another device was first): ours goes next to it, then it counts
+      if (Object.keys(x.take.sent).some((id) => this._lostData(x, id) && this._confirmed(x.take.id, x.take.sent[id]) && !is(x, id))) {
+        this._queueTaken(x.vault.id, x.take.id);
+        await this._flushLocked();
+      }
+      const l = this._state.lost.find((y) => y.vault.id === x.vault.id);
+      const done = new Set(Object.keys(l.take.sent).filter((id) => is(l, id)));
       if (!done.size) continue;
       const trashed = l.items.filter((i) => done.has(i.id) && i.state === 'trash' && !l.outbox.some((o) => o.id === i.id)).map((i) => l.take.sent[i.id]);
       const items = l.items.filter((i) => !done.has(i.id));
