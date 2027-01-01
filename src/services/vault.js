@@ -1664,6 +1664,23 @@ class VaultService extends EventEmitter {
     return run;
   }
 
+  /**
+   * Before saves go out: are their vaults on the server still the ones known here? Otherwise the pull comes first and sorts
+   * it out (a vault missing, another one under its id, a backup brought back); the outbox follows at the end of the sync.
+   */
+  async _listFits() {
+    const { outbox, seq, epoch } = this._state;
+    if (!outbox.length || !this._keys) return true;
+    const page = vault.parseSync(await this._req('GET', 'sync', { params: { since: seq, limit: 1 } }));
+    if (!page) throw fail('invalid_answer');
+    if (page.seq < seq || (epoch && page.epoch && page.epoch !== epoch)) return false;
+    return [...new Set(outbox.map((o) => o.vaultId))].every((id) => {
+      const here = this._vault(id);
+      const there = page.vaults.find((v) => v.id === id);
+      return !here || (!!there && !(here.created && there.created && here.created !== there.created));
+    });
+  }
+
   async _syncLocked() {
     this._misses.forEach((n, id) => { if (!this._state.outbox.some((o) => o.id === id)) this._misses.delete(id); });
     if (this._trust && this._trust.hold) {
@@ -1677,7 +1694,7 @@ class VaultService extends EventEmitter {
       if (!this._takeAccount(a.account)) return;
     }
     try {
-      await this._flushLocked();
+      if (await this._listFits()) await this._flushLocked();
     } catch (err) {
       if (!err || err.code !== 'no_account') throw err;
       this._takeAccount(null);
@@ -3476,6 +3493,7 @@ class VaultService extends EventEmitter {
     if (!vault.SHARE_TARGETS.includes(target) || !(vault.SHARE_DURATIONS.includes(duration) || duration === 'keep')) throw fail('invalid');
     const { e, w } = this._wifiEntry(id);
     if (e.trashed) throw fail('conflict');
+    if (this._state.outbox.some((o) => o.id === id)) await this.sync(); // (saved a moment ago: the server has to know it)
     const r = await this._req('POST', 'wifi-shares', { body: { itemId: id, target, duration, ssid: w.ssid, security: w.security, password: w.password, hidden: w.hidden } });
     const share = vault.parseShare(r && r.share);
     if (!share) throw fail('invalid_answer');
