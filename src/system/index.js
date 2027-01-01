@@ -60,8 +60,9 @@
  *     state()                       → { ok, seq, ready, downloading, problem, offered, announced, info, policy }
  *                                     offered: the version the server named; announced: how often one was found ready;
  *                                     info, policy: as getUpdateInfo() and getUpdatePolicy() of services/update-control.js
- *     next({ seq })                 → the same, as soon as it is another one than `seq`, at the latest after 25 s
- *     watch({ on })                 → { ok }   looks by itself: soon, then every 6 hours
+ *     next({ run, seq })            → the same, as soon as it is another one than `seq` of `run`, at the latest after 25 s
+ *                                     run: another one after a restart, its seq begins anew
+ *     watch({ on })                 → { ok, run }   looks by itself: soon, then every 6 hours
  *     check() · ensure()            → state()   looks now · until a checked one is there, if there is one
  *     prepare()                     → { ok, version }   the installer is still the checked one; changes nothing
  *     launch()                      → { ok, via }       checks again, starts it, watches it for a moment
@@ -76,6 +77,7 @@
  *   split()  → networks and names for the tunnel, one in each line | null (what the configuration says)
  */
 
+const { randomUUID } = require('crypto');
 const { rulesFor } = require('../utils/dns-rules');
 const { SESSION_KEY_RE } = require('../utils/rdp-session');
 const { IPV4_RE } = require('../utils/validation');
@@ -260,18 +262,20 @@ function remoteDesktop(log, edition, source, parts) {
 }
 
 const NEXT_MS = 25000;
+const FOLDER_RE = /(?:[A-Za-z]:|\\\\[^\\/:*?"<>|\s]+)\\(?:[^\\/:*?"<>|\r\n]*[^\\/:*?"<>|\s]\\)*/g; // C:\folder\ and \\pc\folder\; no folder ends with a space
 
 function update(log, edition, source, publicKey, parts) {
   let seq = 1;
   let announced = 0;
   let last = '';
-  let wake = [];
+  const run = randomUUID(); // seq and announced count within it: a service that started again is another one
+  const wake = new Set();
   const changed = () => {
     const now = JSON.stringify(stand());
     if (now === last) return;
     last = now;
     seq += 1;
-    for (const w of wake.splice(0)) w();
+    for (const w of [...wake]) w();
   };
   const service = later(() => {
     const u = new (require('./updater'))({ log: log || quiet, product: edition, publicKey, server: () => ask(source, 'server', log), onChange: () => changed(), ...parts });
@@ -286,30 +290,31 @@ function update(log, edition, source, publicKey, parts) {
       announced, info: u.getUpdateInfo(), policy: u.getUpdatePolicy(),
     };
   };
-  const state = () => { const s = stand(); changed(); return { ok: true, seq, ...s }; };
+  const state = () => { const s = stand(); changed(); return { ok: true, run, seq, ...s }; };
   const codes = ['not_ready', 'busy', 'verify_failed', 'launch_failed', 'exited'];
-  // the message of Windows names the file; its folder is nobody's business
-  const told = (r) => (r.ok ? r : { ok: false, code: r.code, detail: String(r.message || '').replace(/[A-Za-z]:\\[^"*<>|]*\\/g, '') });
+  // the message of Windows names the file; its folder is nobody's business. Each path for itself: what is between them stays
+  const told = (r) => (r.ok ? r : { ok: false, code: r.code, detail: String(r.message || '').replace(FOLDER_RE, '') });
   return area({
     log,
     name: 'update',
     orders: {
       state: { run: async () => state() },
       next: {
-        takes: { seq: 'number' },
-        async run({ seq: known }) {
+        takes: { run: 'text', seq: 'number' },
+        async run({ run: of, seq: known }) {
           state();
-          if (known === seq) {
+          if (of === run && known === seq) {
             await new Promise((r) => {
-              const t = setTimeout(r, NEXT_MS);
+              const go = () => { clearTimeout(t); wake.delete(go); r(); };
+              const t = setTimeout(go, parts?.nextMs ?? NEXT_MS);
               t.unref?.();
-              wake.push(() => { clearTimeout(t); r(); });
+              wake.add(go);
             });
           }
           return state();
         },
       },
-      watch: { takes: { on: 'flag' }, run: async ({ on }) => { const u = service(); u.stop(); if (on) u.start(u.onUpdateReady); return { ok: true }; } },
+      watch: { takes: { on: 'flag' }, run: async ({ on }) => { const u = service(); u.stop(); if (on) u.start(u.onUpdateReady); return { ok: true, run }; } },
       check: { run: async () => { await service().check(); return state(); } },
       ensure: { run: async () => { await service().ensureUpdate(); return state(); } },
       prepare: { codes, run: async () => { const r = await service().prepareInstall(); changed(); return told(r); } },
