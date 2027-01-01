@@ -126,14 +126,18 @@ er läuft. Geändert werden sie in einem Schritt, ohne Lücke; scheitert das, bl
 | die Person will sie, und der Tunnel soll stehen | ja, auch beim Hochfahren und solange noch verbunden wird |
 | die Person will sie, hat aber bewusst getrennt | nein, bis wieder verbunden wird |
 | der Notausgang hat sie ausgesetzt | nein, bis das Verbinden wieder einmal gelingt |
+| die Ablage ist nicht zu lesen oder kam beiseite | unverändert, bis sie gelesen oder neu eingerichtet ist. Der Notausgang öffnet auch dann |
 
 Erlaubt bleiben: dieser PC selbst, alles durch den Tunnel, das Heimnetz (10/8, 172.16/12, 192.168/16), das Netz des PCs (höchstens /24
-und /64), die Adresse vom Router (DHCP) und die Nachbarsuche von IPv6. **Nur für diesen Dienst:** die Gegenstelle des VPN und der Server, je genau
+und /64, dazu fe80::/10), die Adresse vom Router (DHCP, auch mit IPv6) und die Nachbarsuche von IPv6. **Nur für diesen Dienst:** die Gegenstelle des VPN und der Server, je genau
 Adresse und Port, und Namensabfragen. Woran Windows ihn erkennt: sein Programm und seine Dienstkennung. Die hat er nur mit
 `sidtype unrestricted`; ohne sie setzt er keine Sperre.
 
 Solange sie steht, fragt der Dienst selbst nach Namen (`src/dns.rs`), zuerst nimmt er aber die Adresse, unter der der Server zuletzt
 geantwortet hat (`src/reach.rs`). Eine gefälschte Antwort öffnet nichts: Zertifikat und Schlüssel werden trotzdem geprüft.
+
+**Was sie nicht aufhält:** Fragt ein Programm den Router im Heimnetz nach einem Namen, fragt der am Tunnel vorbei weiter. Und Verkehr, den der
+PC nur weiterleitet (WSL2, virtuelle PCs, Hotspot), läuft an diesen Filtern vorbei.
 
 **Notausgang** (gc-vpn-unblock.exe, `src/win/rescue.rs`), nur mit Administratorrechten: hält den Dienst an, löscht die eigenen Filter, merkt sich
 das Aussetzen und startet ihn wieder. Er braucht dafür weder den Dienst noch etwas, was dieser sich gemerkt hat. Das Aussetzen gilt auch nach

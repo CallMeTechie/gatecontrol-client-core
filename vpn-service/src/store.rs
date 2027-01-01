@@ -167,9 +167,12 @@ impl Store {
         serde_json::from_slice(&b).map_err(|_| Broken::Content)
     }
 
-    /// Eine beschädigte Datei beiseite, damit neu eingerichtet werden kann. Gelöscht wird sie nicht.
-    pub fn set_aside(&self) -> std::io::Result<()> {
-        std::fs::rename(self.dir.join(FILE), self.dir.join(format!("state.broken-{}", any_name())))
+    /// Eine beschädigte Datei beiseite, damit neu eingerichtet werden kann. Gelöscht wird sie nicht, und bis dahin steht an ihrer Stelle,
+    /// dass hier etwas war.
+    pub fn set_aside(&self) -> std::io::Result<Kept> {
+        std::fs::copy(self.dir.join(FILE), self.dir.join(format!("state.broken-{}", any_name())))?;
+        let k = Kept { moved: true, ..Kept::default() };
+        self.save(&k).map(|()| k)
     }
 
     pub fn save(&self, k: &Kept) -> std::io::Result<()> {
@@ -279,9 +282,10 @@ mod tests {
         let d = Dir::new("aside");
         let s = Store::new(&d.0);
         std::fs::write(d.0.join(FILE), "{").unwrap();
-        s.set_aside().unwrap();
-        assert_eq!(s.load(), Ok(Kept::default()));
-        assert_eq!(std::fs::read_dir(&d.0).unwrap().count(), 1);
+        let k = s.set_aside().unwrap();
+        assert!(k.moved && s.load() == Ok(k));
+        let aside = std::fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().path()).find(|p| p.to_string_lossy().contains("broken-")).unwrap();
+        assert_eq!(std::fs::read(aside).unwrap(), b"{");
         assert_ne!(any_name(), any_name());
     }
 }

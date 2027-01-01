@@ -489,6 +489,26 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
       assert.deepEqual([await reach(), await one('killswitch', { on: false })], ['EACCES', refused('policy')]);
 
+      // what it knows cannot be read: it stays shut, over the start as well. The emergency exit opens all the same.
+      const file = path.join(FOLDER, 'state.json');
+      const kept = fs.readFileSync(file);
+      await stop();
+      fs.writeFileSync(file, '{');
+      await start();
+      for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
+      assert.deepEqual([await vpn(), await reach()], [{ state: 'not_set_up', problem: 'store', blocked: true }, 'EACCES']);
+      assert.deepEqual(admin('rescue'), [{ open: true, runs: true }]);
+      await until('RUNNING');
+      await sleep(1500);
+      assert.deepEqual([await vpn(), await reach()], [{ state: 'not_set_up', problem: 'store' }, 'open']);
+      await stop();
+      fs.writeFileSync(file, kept);
+      const memory = path.join(FOLDER, 'tunnel.json');
+      fs.writeFileSync(memory, JSON.stringify({ ...JSON.parse(fs.readFileSync(memory, 'utf8')), suspended: undefined }));
+      await start();
+      for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
+      assert.equal(await reach(), 'EACCES');
+
       // the emergency exit, and back with the next connection
       assert.deepEqual(admin('rescue'), [{ open: true, runs: true }]);
       await until('RUNNING');

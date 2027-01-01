@@ -489,6 +489,9 @@ impl Net for Wg {
     fn own(&self) -> Vec<conf::Net> {
         block::own_nets(self.luid()).unwrap_or_default()
     }
+    fn blocked(&self) -> Option<bool> {
+        block::is_on().ok()
+    }
     fn block(&self, b: Option<&Block>) -> Result<(), &'static str> {
         let r = match b {
             Some(b) => block::on(b),

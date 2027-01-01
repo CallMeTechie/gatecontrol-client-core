@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 const MOST_V4: u8 = 24;
 const MOST_V6: u8 = 64;
 
-/// Adresse und Länge, wie Windows sie nennt → das Netz für den Filter. None: ohne Bedeutung oder schon im Heimnetz enthalten.
+/// Adresse und Länge, wie Windows sie nennt → das Netz für den Filter. None: ohne Bedeutung, oder ohnehin erlaubt (`block.rs`).
 pub fn own(ip: IpAddr, prefix: u8) -> Option<(IpAddr, u8)> {
     match ip {
         IpAddr::V4(a) => {
