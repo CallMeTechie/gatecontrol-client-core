@@ -12,7 +12,6 @@ const SRC = path.join(__dirname, '..', 'src');
 
 // Not moved yet. Every step takes some away; none is added.
 const TO_MOVE = [
-  'services/dns-policy.js',
   'services/killswitch.js',
   'services/rdp-allow.js',
   'services/rdp-session-firewall.js',
@@ -35,7 +34,7 @@ const NAMES_ONLY = {
 };
 
 // Exported as before until both apps use createSystem.
-const UNTIL_THE_APPS = ['index.js: ./system/gatedrop-firewall'];
+const UNTIL_THE_APPS = ['index.js: ./system/gatedrop-firewall', 'services/dns-policy.js: ../system/dns-policy'];
 
 const STARTS = /require\(\s*['"](?:node:)?child_process['"]\s*\)/;
 const CHANGES = /\b(?:advfirewall|netsh|schtasks)\b|Net(?:Firewall|Route|IPAddress)|DnsClient|CreateIpForward|SetIpForward|WireGuard(?:Create|Set|Open)|Fwpm/;

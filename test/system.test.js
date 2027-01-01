@@ -9,7 +9,8 @@ const crypto = require('node:crypto');
 const { createSystem } = require('../src/system');
 const { area, TEXT_MAX } = require('../src/system/area');
 const GateDropService = require('../src/services/gatedrop');
-const { systemExe } = require('../src/utils/windows-paths');
+const { covers } = require('../src/utils/dns-rules');
+const { systemExe, PS_MODULES } = require('../src/utils/windows-paths');
 
 describe('area: plain data in, plain data out', () => {
   const lines = [];
@@ -144,5 +145,54 @@ describe('gatedrop: what GateDropService makes of the answer', () => {
     assert.deepEqual((await check(async () => ({ ok: true, checked: true, issues: [], repaired: [] }))).checked, true);
     assert.deepEqual(await check(async () => ({ ok: false, code: 'failed' })), { checked: false, issues: [{ code: 'firewall_unknown', detail: 'failed' }] });
     assert.deepEqual(await check(async () => { throw new Error('x'); }), { checked: false, issues: [{ code: 'firewall_unknown', detail: 'x' }] });
+  });
+});
+
+describe('names', () => {
+  const wgConfig = '[Interface]\nAddress = 10.44.0.7/32\nDNS = 10.44.0.1\n';
+  const on = (domains) => ({ internalDns: { domain: domains[0], server: '10.44.0.1', domains }, wgConfig });
+
+  function setup(first) {
+    const calls = [];
+    const at = { now: first };
+    const execFile = (file, args, opts, done) => { calls.push([file, args, opts.timeout, opts.windowsHide]); done(null, '', ''); };
+    const system = createSystem({ source: { names: async () => { if (at.now instanceof Error) throw at.now; return at.now; } }, parts: { names: { execFile } } });
+    return { at, calls, names: system.names };
+  }
+  const call = (script) => [systemExe('powershell'), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_MODULES + script], 8000, true];
+  const others = (keep) => call(`$keep = @(${keep}); Get-DnsClientNrptRule | Where-Object { $_.Comment -like 'GateControl*' -and $keep -notcontains $_.Comment } | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }`);
+  const set = (ns) => [
+    call(`Get-DnsClientNrptRule | Where-Object { $_.Namespace -contains '${ns}' -and $_.Comment -like 'GateControl*' } | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }`),
+    call(`Add-DnsClientNrptRule -Namespace '${ns}' -NameServers '10.44.0.1' -Comment 'GateControl:${ns}'`),
+  ];
+
+  it('the same PowerShell calls as ever, in the same order', async () => {
+    const { at, calls, names } = setup(on(['vpn.home', 'gc.internal']));
+    assert.deepEqual(await names.update({ force: true }), { ok: true, zones: ['.vpn.home', '.gc.internal'] });
+    assert.deepEqual(calls.splice(0), [others("'GateControl:.vpn.home','GateControl:.gc.internal'"), ...set('.vpn.home'), ...set('.gc.internal')]);
+    await names.update({ force: false });
+    assert.deepEqual(calls, [], 'nothing changed');
+    at.now = on(['neu.home', 'gc.internal']);
+    assert.deepEqual(await names.update({ force: false }), { ok: true, zones: ['.gc.internal', '.neu.home'] });
+    assert.deepEqual(calls.splice(0), [others("'GateControl:.neu.home','GateControl:.gc.internal'"), ...set('.neu.home')]);
+    assert.deepEqual(await names.clear(), { ok: true });
+    assert.deepEqual(calls, [call("Get-DnsClientNrptRule | Where-Object { $_.Comment -like 'GateControl*' } | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }")]);
+  });
+
+  it('nothing from the source: nothing done; an order carries no names', async () => {
+    const { at, calls, names } = setup(null);
+    assert.deepEqual(await names.update({ force: true }), { ok: false, code: 'off' });
+    at.now = new Error('no');
+    assert.deepEqual(await names.update({ force: true }), { ok: false, code: 'failed' });
+    assert.deepEqual(await names.update({ force: true, nameServer: '192.0.2.1' }), { ok: false, code: 'invalid' });
+    assert.deepEqual(await createSystem().names.update({ force: true }), { ok: false, code: 'off' });
+    assert.deepEqual(calls, []);
+  });
+});
+
+describe('dns-rules', () => {
+  it('covers: a name below a zone with a rule', () => {
+    assert.equal(covers('Laptop.vpn.home', ['.vpn.home']), true);
+    for (const n of ['vpn.home', 'laptop.other.home', 'x.evilvpn.home', "a'.vpn.home", null]) assert.equal(covers(n, ['.vpn.home']), false, String(n));
   });
 });
