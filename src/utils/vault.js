@@ -362,6 +362,8 @@ function stateToJson(state, owner) {
     fresh: state.fresh || [],
     back: state.back || [],
     lost: state.lost || [],
+    gone: state.gone || null,
+    kept: state.kept || null,
     hadKeys: state.hadKeys === true,
     before: state.before || null,
     epoch: state.epoch || null,
@@ -396,6 +398,9 @@ function stateFromJson(o, owner) {
     fresh: Array.isArray(o.fresh) ? o.fresh.filter(isId) : [],
     // vaults whose entries are still to be compared with a server brought back from a backup
     back: (Array.isArray(o.back) ? o.back : []).filter(isId),
+    // the server does not know this account: 'none' | 'other'; the record that last opened here
+    gone: o.gone === 'none' || o.gone === 'other' ? o.gone : null,
+    kept: o.kept ? parseAccount(o.kept) : null,
     lost: (Array.isArray(o.lost) ? o.lost : []).map(parseLost).filter(Boolean),
     // known keys (vault-trust.js): made on this device before; `before`: the vaults as an earlier version left them
     hadKeys: o.hadKeys === true,

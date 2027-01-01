@@ -541,6 +541,9 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       createVault:      (name) => ipcRenderer.invoke('vault:createVault', { name }),
       renameVault:      (id, name) => ipcRenderer.invoke('vault:renameVault', { id, name }),
       deleteVault:      (id) => ipcRenderer.invoke('vault:deleteVault', { id }),
+      // the server does not know this account (status().gone): set up again from the copy / the copy here goes
+      accountRestore:   () => ipcRenderer.invoke('vault:account:restore'),
+      copyDrop:         (confirmed) => ipcRenderer.invoke('vault:account:drop-copy', { confirmed: confirmed === true }),
       // a vault the server does not list any more (vaults()[].lost): into a new vault / the copy here goes
       lostTake:         (vaultId) => ipcRenderer.invoke('vault:lost:take', { vaultId }),
       lostRemove:       (vaultId, confirmed) => ipcRenderer.invoke('vault:lost:remove', { vaultId, confirmed: confirmed === true }),

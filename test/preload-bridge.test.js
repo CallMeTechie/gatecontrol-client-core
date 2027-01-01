@@ -119,7 +119,7 @@ describe('createBridgeApi', () => {
       'signin:cancel', 'signin:methods', 'signin:microsoft', 'signin:password', 'support:send', 'system:run-as', 'traffic:stats',
       'tunnel:connect', 'tunnel:disconnect', 'tunnel:reconnect', 'tunnel:status', 'update:check', 'update:install',
       'update:policy',
-      'vault:addMember', 'vault:backup:files', 'vault:backup:mark', 'vault:backup:offer', 'vault:backup:parse', 'vault:backup:pick',
+      'vault:account:drop-copy', 'vault:account:restore', 'vault:addMember', 'vault:backup:files', 'vault:backup:mark', 'vault:backup:offer', 'vault:backup:parse', 'vault:backup:pick',
       'vault:backup:save', 'vault:backup:takeover', 'vault:backup:trash', 'vault:changePassword', 'vault:check', 'vault:completeRecovery', 'vault:confirmKeys', 'vault:convert-note', 'vault:copy', 'vault:createVault',
       'vault:deleteAccount', 'vault:deleteVault', 'vault:detect', 'vault:emergency', 'vault:emergencyAdd', 'vault:emergencyOpen',
       'vault:emergencyRemove', 'vault:emergencyStep', 'vault:entries', 'vault:entry', 'vault:generate', 'vault:hello:check',

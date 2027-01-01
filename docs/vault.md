@@ -561,6 +561,17 @@ back), `_catchUp()` takes the server's entries, sends entries it does not have a
 or as a new one. As long as a question about a vault's key is open (or the record is not readable), its entries here
 stay as they are and nothing of it is sent (`back` in the copy: the vaults still to be compared).
 
+### The server does not know the account
+
+"No account", or an account with another key, never removes the copy: `status().gone` = `'none'` | `'other'`, the copy
+stays readable with its own master password, also after a restart. Is the account there again, all goes on.
+
+- `restoreAccount()` (`'none'`, unlocked): the same record and personal vault are set up again, so the master password and
+  the recovery key stay; the entries follow, shared vaults stay as below. Emergency access has to be set up anew.
+- `dropCopy({ confirm: true })`: the copy on this device goes, after the page asked. Only this and `deleteAccount()` remove it.
+- A record of the same account that replaces the one that last opened here keeps that one beside it (`kept`); it opens the
+  copy as long as the server's is not newer.
+
 ### A vault the server does not list any more
 
 `GET sync` names the vaults that ended for this person (`ended: [{ id, at }]`, plugin 1.8.2: deleted, or no member any

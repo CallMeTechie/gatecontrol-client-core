@@ -258,3 +258,109 @@ describe('Vault: a vault that ended for the person', () => {
     assert.equal(await view(anna, fam), undefined);
   });
 });
+
+describe('Vault: the server does not know the account any more', () => {
+  const onDisk = (dir) => JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir).find((f) => /^vault-/.test(f))), 'utf8'));
+  /** The server from before Marc set up Vault. */
+  async function lostAccount() {
+    const r = await lostFamily();
+    await r.marc.save({ vaultId: personal(r.marc), data: login('Eigenes', 'Eigen-1') });
+    await r.marc.sync();
+    return { ...r, drop: () => { for (const [id, v] of r.srv.vaults) if (v.members.has(3)) { v.members.delete(3); if (!v.members.size) r.srv.vaults.delete(id); } r.srv.accounts.delete(3); for (const [id, i] of r.srv.items) if (!r.srv.vaults.has(i.vaultId)) r.srv.items.delete(id); r.srv.ended = new Map(); r.srv.seq = 1; r.srv.epoch = 'b'; } };
+  }
+
+  it('the copy stays, readable, also after a lock and a restart; nothing is set up anew over it', async () => {
+    const { srv, marc, drop } = await lostAccount();
+    const pid = personal(marc);
+    drop();
+    for (const ask of ['sync', 'refreshAccount', 'check']) await marc[ask]().catch(() => {});
+    assert.deepEqual([marc.status().account, marc.status().gone, marc.status().unlocked], ['ready', 'none', true]);
+    assert.deepEqual(await titles(marc, pid), ['Eigenes']);
+    await assert.rejects(marc.setup({ password: PW }), code('exists'));
+    await marc.flush();
+    marc.lock();
+    const s = device(srv, 3, 'marc', marc.dir);
+    await s.check();
+    await s.unlock({ password: PW });
+    await s.sync().catch(() => {});
+    assert.equal(s.status().gone, 'none');
+    assert.deepEqual(await passwords(s, pid), ['Eigenes=Eigen-1']);
+  });
+
+  it('set up again from the copy: the same master password, recovery key and entries; shared vaults stay to be taken over', async () => {
+    const { srv, marc, fam, drop } = await lostAccount();
+    const pid = personal(marc);
+    await marc.save({ vaultId: pid, data: login('Danach', 'Eigen-2') });
+    drop();
+    await marc.sync().catch(() => {});
+    await marc.save({ vaultId: pid, data: login('Wartet', 'Eigen-3') });
+    await marc.restoreAccount();
+    for (let i = 0; i < 2; i++) await marc.sync();
+    assert.deepEqual([marc.status().gone, marc.status().pending], [null, 0]);
+    const other = await open(device(srv, 3, 'handy'));
+    assert.deepEqual(await passwords(other, pid), ['Danach=Eigen-2', 'Eigenes=Eigen-1', 'Wartet=Eigen-3']);
+    assert.ok((await view(marc, fam)).lost);
+    await assert.rejects(marc.restoreAccount(), code('exists'));
+  });
+
+  it('it is there again: everything goes on', async () => {
+    const { srv, marc, drop } = await lostAccount();
+    const now = copyOf(srv);
+    drop();
+    await marc.sync().catch(() => {});
+    assert.equal(marc.status().gone, 'none');
+    Object.assign(srv, structuredClone(now), { epoch: 'c' });
+    for (let i = 0; i < 3; i++) await marc.sync();
+    assert.deepEqual([marc.status().gone, marc.status().pending, await titles(marc, personal(marc))], [null, 0, ['Eigenes']]);
+  });
+
+  it('another account instead: the copy and its password stay; the other one only after a confirmation', async () => {
+    const { srv, marc, drop } = await lostAccount();
+    const pid = personal(marc);
+    drop();
+    const tablet = device(srv, 3, 'tablet');
+    await tablet.check();
+    await tablet.setup({ password: 'Ganz-anderes-Passwort-9' });
+    await tablet.confirmSetup();
+    await tablet.sync();
+    for (let i = 0; i < 2; i++) await marc.sync().catch(() => {});
+    assert.equal(marc.status().gone, 'other');
+    await assert.rejects(marc.restoreAccount(), code('exists'));
+    await marc.flush();
+    marc.lock();
+    const s = device(srv, 3, 'marc', marc.dir);
+    await s.check();
+    await s.unlock({ password: PW });
+    assert.deepEqual(await titles(s, pid), ['Eigenes']);
+    await assert.rejects(s.dropCopy({}), code('invalid'));
+    await s.dropCopy({ confirm: true });
+    assert.deepEqual([s.status().unlocked, s.status().account, s.status().gone], [false, 'ready', null]);
+    await s.unlock({ password: 'Ganz-anderes-Passwort-9' });
+  });
+
+  it('the same account with a wrap that does not open: the one that opened stays', async () => {
+    const { srv, marc } = await lostAccount();
+    const acc = srv.accounts.get(3);
+    const junk = vc.b64(vc.newVaultKey());
+    srv.accounts.set(3, { ...acc, userKeyPw: junk + junk + junk, seq: ++srv.seq });
+    await marc.sync();
+    await marc.flush();
+    marc.lock();
+    const s = device(srv, 3, 'marc', marc.dir);
+    await s.check();
+    await s.unlock({ password: PW });
+    assert.deepEqual(await titles(s, personal(s)), ['Eigenes']);
+    await assert.rejects(s.unlock({ password: 'falsch-falsch-1' }), code('wrong_password'));
+  });
+
+  it('the copy goes when the person says so', async () => {
+    const { marc, drop } = await lostAccount();
+    drop();
+    await marc.sync().catch(() => {});
+    await marc.dropCopy({ confirm: true });
+    assert.deepEqual([marc.status().account, marc.status().gone], ['none', null]);
+    await marc.flush();
+    assert.deepEqual([onDisk(marc.dir).items.length, onDisk(marc.dir).account], [0, null]);
+    assert.ok(!fs.readdirSync(marc.dir).some((f) => f.startsWith('known-')));
+  });
+});
