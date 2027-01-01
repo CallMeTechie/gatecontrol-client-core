@@ -14,6 +14,7 @@ mod service {
     use gc_vpn::access::Access;
     use gc_vpn::device::Device;
     use gc_vpn::hub::Hub;
+    use gc_vpn::reach::Reach;
     use gc_vpn::route::Ledger;
     use gc_vpn::store::{Kept, Store};
     use gc_vpn::win::http::Web;
@@ -68,7 +69,7 @@ mod service {
     }
 
     /// Der geschützte Ordner und was darin steht. Stimmt etwas nicht, läuft der Dienst trotzdem, nur ohne VPN.
-    fn open(anew: bool) -> Result<Access<Web>, &'static str> {
+    fn open(anew: bool, reach: &Arc<Reach>) -> Result<Access<Web>, &'static str> {
         let (dir, moved) = folder::place().and_then(|d| folder::prepare(&d).map(|n| (d, n > 0))).map_err(|f| {
             log::warn("Der geschützte Ordner ließ sich nicht anlegen", f);
             "folder"
@@ -80,13 +81,13 @@ mod service {
         }
         let kept = match store.load() {
             Ok(k) => k,
-            Err(_) if anew => store.set_aside().map(|()| Kept::default()).map_err(|_| "store")?,
+            Err(_) if anew => store.set_aside().map_err(|_| "store")?,
             Err(b) => {
                 log::warn("Was der Dienst sich gemerkt hat, ist nicht zu lesen", Failed("store", b as u32));
                 return Err("store");
             }
         };
-        let web = Web::new().map_err(|f| {
+        let web = Web::new(reach.clone()).map_err(|f| {
             log::warn("Der Server lässt sich nicht fragen", f);
             "network"
         })?;
@@ -96,8 +97,10 @@ mod service {
     unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
         let name = wide(SERVICE);
         let Ok(stop) = Owned::event().map(Arc::new) else { return };
+        let reach = Arc::new(Reach::default());
+        let r = reach.clone();
         let ledger = Arc::new(Ledger::default());
-        let hub = Arc::new(Hub::new(Device::new(Box::new(open), Wg::new(ledger.clone()), ledger)));
+        let hub = Arc::new(Hub::new(Device::new(Box::new(move |anew| open(anew, &r)), Wg::new(ledger.clone()), reach, ledger)));
         let _ = STOP.set((hub.clone(), stop.clone()));
         let Ok(handle) = (unsafe { RegisterServiceCtrlHandlerExW(PCWSTR(name.as_ptr()), Some(handler), None) }) else { return };
         STATUS.store(handle.0, Ordering::SeqCst);

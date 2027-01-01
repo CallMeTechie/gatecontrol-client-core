@@ -1,15 +1,19 @@
 //! Fragen an den Server über WinHTTP. Das Zertifikat prüft Windows, ohne Ausnahme; Weiterleitungen werden nicht verfolgt.
 
+use super::tunnel::look_up;
 use super::{failed, log, wide, Failed};
 use crate::access::{Answer, Ask, NoAnswer};
+use crate::reach::Reach;
 use crate::store::Secret;
 use std::ffi::c_void;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Duration;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Networking::WinHttp::*;
+use windows::Win32::Networking::WinSock::SOCKADDR_INET;
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
 
@@ -58,6 +62,7 @@ pub struct Web {
     machine: String,
     /// Woran die letzte Frage scheiterte (Fehlercode von Windows), 0: an nichts
     last: AtomicU32,
+    reach: Arc<Reach>,
 }
 // SAFETY: Eine WinHTTP-Sitzung darf aus mehreren Threads benutzt werden
 unsafe impl Send for Web {}
@@ -95,7 +100,7 @@ fn set(h: &Http, option: u32, value: u32) -> windows::core::Result<()> {
 }
 
 impl Web {
-    pub fn new() -> Result<Web, Failed> {
+    pub fn new(reach: Arc<Reach>) -> Result<Web, Failed> {
         let machine = machine()?;
         // der Proxy des Systems, nicht der einer Person
         let h = unsafe { WinHttpOpen(w!("gc-vpn-service"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0) };
@@ -107,7 +112,7 @@ impl Web {
             .or_else(|_| set(&session, WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2))
             .map_err(failed("http_tls"))?;
         unsafe { WinHttpSetTimeouts(session.0, STEP_MS, STEP_MS, STEP_MS, STEP_MS) }.map_err(failed("http_time"))?;
-        Ok(Web { session, machine, last: AtomicU32::new(0) })
+        Ok(Web { session, machine, last: AtomicU32::new(0), reach })
     }
 
     fn ask(&self, server: &str, path: &str, key: &Secret, etag: Option<&str>) -> windows::core::Result<Answer> {
@@ -118,10 +123,20 @@ impl Web {
             Some((h, p)) if !p.ends_with(']') => (h, p.parse().map_err(|_| gone())?),
             _ => (host, 443u16),
         };
-        let (host, path) = (wide(host), wide(path));
+        let go = |at: Option<IpAddr>| self.ask_at(host, port, at, path, key, etag);
+        self.reach.ask(host, port, &look_up, &go, &|e| of(e) == NoAnswer::Network)
+    }
+
+    /// `at`: unter dieser Adresse, ohne nach dem Namen zu fragen. Geprüft wird das Zertifikat trotzdem für den Namen.
+    fn ask_at(&self, name: &str, port: u16, at: Option<IpAddr>, path: &str, key: &Secret, etag: Option<&str>) -> windows::core::Result<Answer> {
+        let (host, path) = (wide(name), wide(path));
         unsafe {
             let c = handle(WinHttpConnect(self.session.0, PCWSTR(host.as_ptr()), port, 0))?;
             let r = handle(WinHttpOpenRequest(c.0, w!("GET"), PCWSTR(path.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE))?;
+            if let Some(at) = at {
+                let at: Vec<u8> = wide(at.to_string()).iter().flat_map(|c| c.to_ne_bytes()).collect();
+                WinHttpSetOption(Some(r.0), WINHTTP_OPTION_RESOLUTION_HOSTNAME, Some(&at))?;
+            }
             set(&r, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER)?;
             set(&r, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_REDIRECTS)?;
             // Sperrlisten, wenn sie zu haben sind. Ein Windows, das „nicht erreichbar“ nicht übergehen kann, fragt sie nicht ab.
@@ -137,6 +152,9 @@ impl Web {
             WinHttpSendRequest(r.get()?, Some(&head), None, 0, 0, 0)?;
             WinHttpReceiveResponse(r.get()?, std::ptr::null_mut())?;
 
+            if let Some((ip, _)) = remote(r.get()?).filter(|(_, p)| *p == port) {
+                self.reach.answered(name, ip); // nicht über einen Proxy
+            }
             let mut status = 0u32;
             let mut n = 4u32;
             let what = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
@@ -186,21 +204,34 @@ impl Ask for Web {
         if self.last.swap(code, Ordering::SeqCst) != code && code != 0 {
             log::warn("Der Server ist nicht zu fragen", Failed("http", code));
         }
-        r.map_err(|_| {
-            let certificate = [
-                ERROR_WINHTTP_SECURE_FAILURE,
-                ERROR_WINHTTP_SECURE_INVALID_CERT,
-                ERROR_WINHTTP_SECURE_INVALID_CA,
-                ERROR_WINHTTP_SECURE_CERT_DATE_INVALID,
-                ERROR_WINHTTP_SECURE_CERT_CN_INVALID,
-                ERROR_WINHTTP_SECURE_CERT_REVOKED,
-                ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE,
-            ];
-            if certificate.contains(&code) {
-                NoAnswer::Certificate
-            } else {
-                NoAnswer::Network
-            }
-        })
+        r.map_err(|e| of(&e))
     }
+}
+
+fn of(e: &windows::core::Error) -> NoAnswer {
+    let certificate = [
+        ERROR_WINHTTP_SECURE_FAILURE,
+        ERROR_WINHTTP_SECURE_INVALID_CERT,
+        ERROR_WINHTTP_SECURE_INVALID_CA,
+        ERROR_WINHTTP_SECURE_CERT_DATE_INVALID,
+        ERROR_WINHTTP_SECURE_CERT_CN_INVALID,
+        ERROR_WINHTTP_SECURE_CERT_REVOKED,
+        ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE,
+    ];
+    if certificate.contains(&(e.code().0 as u32 & 0xffff)) {
+        NoAnswer::Certificate
+    } else {
+        NoAnswer::Network
+    }
+}
+
+/// Mit wem wirklich gesprochen wurde
+fn remote(r: *mut c_void) -> Option<(IpAddr, u16)> {
+    let mut i = WINHTTP_CONNECTION_INFO { cbSize: std::mem::size_of::<WINHTTP_CONNECTION_INFO>() as u32, ..Default::default() };
+    let mut n = i.cbSize;
+    unsafe { WinHttpQueryOption(r, WINHTTP_OPTION_CONNECTION_INFO, Some((&raw mut i).cast()), &mut n) }.ok()?;
+    // SAFETY: SOCKADDR_STORAGE nimmt jede Form auf
+    let a = unsafe { &*(&raw const i.RemoteAddress).cast::<SOCKADDR_INET>() };
+    let port = u16::from_be(unsafe { a.Ipv4.sin_port }); // bei IPv6 an derselben Stelle
+    super::tunnel::address(a).map(|ip| (ip, port))
 }

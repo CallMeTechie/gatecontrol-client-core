@@ -1,8 +1,7 @@
 # gc-vpn-service: Protokoll
 
 Ein Dienst für das VPN, der als System läuft. Die App braucht dann für Verbinden und Trennen keine Administratorrechte. Bisher
-gibt es den Zugang (der Dienst holt Konfiguration und Richtlinie selbst) und den Tunnel, noch nicht den Kill-Switch
-(`no_kill_switch`). Keine App liefert ihn aus.
+gibt es den Zugang (der Dienst holt Konfiguration und Richtlinie selbst), den Tunnel und den Kill-Switch. Keine App liefert ihn aus.
 
 ## Verbindung
 
@@ -23,7 +22,7 @@ und die vorige; sonst `{"ok":false,"code":"version","versions":[älteste, neuest
 
 | Auftrag | Antwort |
 |---|---|
-| `{"order":"status"}` | `{"ok":true,"vpn":{"state","waits","problem","sent","received"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
+| `{"order":"status"}` | `{"ok":true,"vpn":{"state","waits","problem","sent","received","kill_switch","blocked","suspended","block_problem"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
 | `{"order":"connect"}` | `{"ok":true,"n"}`, sobald der Server geantwortet hat; sonst nach höchstens 20 Sekunden eine Ablehnung, versucht wird es weiter |
 | `{"order":"disconnect"}` | `{"ok":true,"n"}`; beendet ein laufendes Verbinden (dort `ended`) |
 | `{"order":"killswitch","on":true}` oder `false` | `{"ok":true,"n"}` |
@@ -33,7 +32,9 @@ und die vorige; sonst `{"ok":false,"code":"version","versions":[älteste, neuest
 
 `state` ist `not_set_up`, `off`, `connecting` oder `connected`. `sent` und `received` sind die Bytes seit dem Verbinden. `waits` sagt,
 warum es noch nicht steht: `name` (der Name des Servers lässt sich nicht auflösen), `no_answer` (er antwortet nicht), `driver` (wireguard.dll
-oder ihr Treiber geht nicht), `windows` (etwas anderes in Windows). `problem` betrifft den Zugang und fehlt, wenn alles stimmt:
+oder ihr Treiber geht nicht), `windows` (etwas anderes in Windows). `kill_switch`: Die Person will ihn. `blocked`: Die Sperre steht.
+`suspended`: Der Notausgang hat sie ausgesetzt. `block_problem`: Windows lehnt die letzte Änderung daran ab, es gilt weiter, was vorher
+war. Diese vier fehlen, wenn es nicht so ist. `problem` betrifft den Zugang und fehlt, wenn alles stimmt:
 
 | `problem` | Bedeutung |
 |---|---|
@@ -67,7 +68,6 @@ Ablehnung: `{"ok":false,"code"}`, nie mit Texten von Windows, Pfaden oder Adress
 | `other_device` | `renew`: Der Schlüssel gehört zu einem anderen Gerät, oder es hat neue WireGuard-Schlüssel | bleibt |
 | `store` | es lässt sich nichts speichern | bleibt |
 | `name`, `no_answer`, `driver`, `windows` | `connect`: noch nicht verbunden, wie `waits`. Der Dienst versucht es weiter, bis jemand trennt | bleibt |
-| `no_kill_switch` | den Kill-Switch gibt es noch nicht | bleibt |
 | `ended` | ein Trennen kam dazwischen, oder der Dienst hält an | bleibt |
 | `not_set_up` | noch kein Zugang eingerichtet | bleibt |
 
@@ -105,6 +105,38 @@ nach einem Neustart; das Ende des Dienstes oder ein Update zählen nicht als Tre
   Programme. Führt eine Route den Weg zum Server in den Tunnel, bekommt er eine eigene daran vorbei, und sie folgt dem Netz des PCs. Mit dem
   Trennen ist alles weg. Welche Route ihm gehört, steht in `tunnel.json`: Nur diese löscht der Dienst, nach einem Absturz beim nächsten Start.
   Hat jemand anderes eine Route genau zum Server gesetzt, benutzt er sie und lässt sie stehen.
+
+## Kill-Switch
+
+Die Sperre (`src/block.rs`, `src/win/block.rs`) sind eigene Filter in der Filterplattform von Windows. Die Einstellungen und Regeln der
+Windows-Firewall bleiben, wie sie sind. Die Filter gelten weiter, wenn der Dienst endet oder abstürzt, und beim Hochfahren schon, bevor
+er läuft. Geändert werden sie in einem Schritt, ohne Lücke; scheitert das, bleibt, was war.
+
+| Lage | Sperre |
+|---|---|
+| eine Richtlinie schreibt sie vor | immer, auch ohne Tunnel |
+| die Person will sie, und der Tunnel soll stehen | ja, auch beim Hochfahren und solange noch verbunden wird |
+| die Person will sie, hat aber bewusst getrennt | nein, bis wieder verbunden wird |
+| der Notausgang hat sie ausgesetzt | nein, bis das Verbinden wieder einmal gelingt |
+| die Ablage ist nicht zu lesen oder kam beiseite | unverändert, bis sie gelesen oder neu eingerichtet ist. Der Notausgang öffnet auch dann |
+
+Erlaubt bleiben: dieser PC selbst, alles durch den Tunnel, das Heimnetz (10/8, 172.16/12, 192.168/16), das Netz des PCs (höchstens /24
+und /64, dazu fe80::/10), die Adresse vom Router (DHCP, auch mit IPv6) und die Nachbarsuche von IPv6. **Nur für diesen Dienst:** die Gegenstelle des VPN und der Server, je genau
+Adresse und Port, und Namensabfragen. Woran Windows ihn erkennt: sein Programm und seine Dienstkennung. Die hat er nur mit
+`sidtype unrestricted`; ohne sie setzt er keine Sperre.
+
+Solange sie steht, fragt der Dienst selbst nach Namen (`src/dns.rs`), zuerst nimmt er aber die Adresse, unter der der Server zuletzt
+geantwortet hat (`src/reach.rs`). Eine gefälschte Antwort öffnet nichts: Zertifikat und Schlüssel werden trotzdem geprüft.
+
+**Was sie nicht aufhält:** Fragt ein Programm den Router im Heimnetz nach einem Namen, fragt der am Tunnel vorbei weiter. Und Verkehr, den der
+PC nur weiterleitet (WSL2, virtuelle PCs, Hotspot), läuft an diesen Filtern vorbei.
+
+**Notausgang** (gc-vpn-unblock.exe, `src/win/rescue.rs`), nur mit Administratorrechten: hält den Dienst an, löscht die eigenen Filter, merkt sich
+das Aussetzen und startet ihn wieder. Er braucht dafür weder den Dienst noch etwas, was dieser sich gemerkt hat. Das Aussetzen gilt auch nach
+einem Neustart des PCs, bis das VPN wieder einmal steht.
+
+**Ohne den Dienst keine Sperre:** Die Filter gehören für Windows zu `GateControlVpn`. Ist der Dienst entfernt oder startet er nicht von selbst,
+setzt Windows sie beim nächsten Hochfahren nicht wieder ein. Wer ihn entfernt, ruft trotzdem vorher den Notausgang auf: Bis zum Neustart gelten sie.
 
 ## Abrufen
 
