@@ -555,7 +555,7 @@ describe('NotesService: Tresor notebooks', () => {
     const [b] = (await svc.addAttachments({ kind: 'note', refId: plain.id })).attachments;
     const ordinary = (await svc.openAttachment(b.id)).path;
     fs.writeFileSync(ordinary, 'weitergeschrieben');
-    const copies = () => { try { return fs.readdirSync(path.join(temp, 'vault')); } catch { return []; } };
+    const copies = () => { try { return fs.readdirSync(path.join(temp, 'notizen')); } catch { return []; } };
     const open = () => svc.openAttachment(a.id, { vaultId: vault.id });
 
     for (const end of [() => svc.vaultLockNow(), () => powerMonitor.emit('suspend'), () => svc.stop()]) {
@@ -568,17 +568,74 @@ describe('NotesService: Tresor notebooks', () => {
     }
     assert.deepEqual(opened, ['GEHEIM', 'GEHEIM', 'GEHEIM', 'GEHEIM']);
 
-    fs.mkdirSync(path.join(temp, 'vault', 'left'), { recursive: true });
-    fs.writeFileSync(path.join(temp, 'vault', 'left', 'Beleg.txt'), 'GEHEIM');
+    fs.mkdirSync(path.join(temp, 'notizen', 'left'), { recursive: true });
+    fs.writeFileSync(path.join(temp, 'notizen', 'left', 'Beleg.txt'), 'GEHEIM');
     svc.start();
     assert.deepEqual(copies(), [], 'of a run that ended suddenly');
 
     await svc.vaultUnlock(vault.id);
     const load = svc._attachmentFile.bind(svc);
-    svc._attachmentFile = async (...args) => { await load(...args); svc.vaultLockNow(); }; // decrypted, not opened yet
-    await assert.rejects(open(), (e) => e.code === 'vault_locked');
+    for (const again of [false, true]) {
+      await svc.vaultUnlock(vault.id);
+      svc._attachmentFile = async (...args) => { await load(...args); svc.vaultLockNow(); if (again) await svc.vaultUnlock(vault.id); }; // decrypted, not opened yet
+      await assert.rejects(open(), (e) => e.code === 'vault_locked');
+      await svc.vaultUnlock(vault.id);
+      svc._attachmentFile = async (...args) => { svc.vaultLockNow(); if (again) await svc.vaultUnlock(vault.id); return load(...args); };
+      await assert.rejects(open(), (e) => e.code === 'vault_locked', 'whatever broke first');
+    }
     assert.deepEqual([opened.length, copies()], [4, []]);
     assert.equal(fs.readFileSync(ordinary, 'utf8'), 'weitergeschrieben');
+  });
+
+  it('what versions before left of a Tresor goes once, only when everything fits; the rest stays', async () => {
+    const consent = fakeConsent();
+    const files = tmpDir('notes-files-');
+    const put = (name, text) => { fs.writeFileSync(path.join(files, name), text); return path.join(files, name); };
+    let pick = null;
+    const { srv, svc, temp, store } = await setup({}, { consent, shell: { openPath: async () => '' }, dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: [pick] }) } });
+    assert.equal(store.get('notesOldCopiesDone'), true, 'nothing there: done at once');
+    await svc.vaultUnlock();
+    const { notebook: nb, vault } = await svc.createNotebook({ name: 'Geheim', area: 'private', vault: true });
+    const note = (await svc.createNote({ notebookId: nb.id, vaultId: vault.id, title: 'x', body: 'y' })).note;
+    const plain = (await svc.createNote({ notebookId: 32, title: 'x', body: 'y' })).note;
+    const add = async (refId, name, text, more = {}) => { pick = put(name, text); return (await svc.addAttachments({ kind: 'note', refId, ...more })).attachments[0].id; };
+    const secret = await add(note.id, 'Beleg.txt', 'GEHEIM', { vaultId: vault.id });
+    const ordinary = await add(plain.id, 'Foto.txt', 'GEHEIM');
+
+    let n = 0;
+    const left = (id, name, text) => { const d = path.join(temp, `a${id}-${String(++n).padStart(8, '0')}`); fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, name), text); return d; };
+    const later = (d, name) => { const t = new Date(Date.now() + 60000); fs.utimesSync(path.join(d, name), t, t); return d; };
+    const goes = [left(secret, 'Beleg.txt', 'GEHEIM'), left(secret, 'Beleg.txt', 'GEHEIM')];
+    const two = left(secret, 'Beleg.txt', 'GEHEIM'); fs.writeFileSync(path.join(two, '~$x'), 'x');
+    const outside = tmpDir('notes-out-'); fs.writeFileSync(path.join(outside, 'Beleg.txt'), 'GEHEIM');
+    const link = path.join(temp, `a${secret}-ffffffff`); fs.symlinkSync(outside, link, 'junction');
+    const unclear = [left(secret, 'Anders.txt', 'GEHEIM'), left(secret, 'Beleg.txt', 'GEHEIM!'), later(left(secret, 'Beleg.txt', 'GEHEIM'), 'Beleg.txt'), left(999999, 'Beleg.txt', 'GEHEIM'), two, link];
+    const stays = [left(ordinary, 'Foto.txt', 'GEHEIM'), path.join(temp, 'sonst')];
+    fs.mkdirSync(stays[1]);
+    const all = () => [...goes, ...unclear, ...stays].map((d) => fs.existsSync(d));
+    store.set('notesOldCopiesDone', false);
+
+    // locked, then without an answer for one: nothing is decided yet
+    svc.vaultLockNow();
+    await svc._clearOldCopies();
+    assert.ok(all().every(Boolean));
+    assert.equal(store.get('notesOldCopiesDone'), false);
+    const real = svc.api.attachment.bind(svc.api);
+    svc.api.attachment = async (id) => { if (id === ordinary) throw new Error('no connection'); return real(id); };
+    await svc.vaultUnlock(vault.id);
+    await svc._clearOldCopies();
+    assert.deepEqual(goes.map((d) => fs.existsSync(d)), [false, false]);
+    assert.ok([...unclear, ...stays].every((d) => fs.existsSync(d)));
+    assert.equal(store.get('notesOldCopiesDone'), false);
+
+    svc.api.attachment = real;
+    await svc.check();
+    await until(() => store.get('notesOldCopiesDone') === true);
+    assert.ok([...unclear, ...stays].every((d) => fs.existsSync(d)));
+    assert.equal(fs.readFileSync(path.join(outside, 'Beleg.txt'), 'utf8'), 'GEHEIM');
+    const asked = srv.state.requests.length;
+    await svc._clearOldCopies();
+    assert.equal(srv.state.requests.length, asked, 'once');
   });
 
   it('without protected key storage there is no Tresor on this PC', async () => {

@@ -71,12 +71,14 @@ const Ev = require('../utils/notes-events');
 const { guessMime } = require('../utils/gatedrop');
 const { safeFileName } = require('../utils/messenger');
 const { unsafeToOpen, visibleName, openForeign, markInternet, markedStream, fileStream, closed } = require('../utils/foreign-file');
-const { OpenedCopies } = require('../utils/opened-copies');
+const { OpenedCopies, vaultPlace } = require('../utils/opened-copies');
+const { clearOldCopies } = require('./notes-old-copies');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 
 const { MessengerError: NotesError } = MessengerApi;
 const NV = NotesVault.crypto;
+const OLD_COPIES_KEY = 'notesOldCopiesDone';
 
 const DEFAULT_TIMING = {
   recheckMs: 30 * 60 * 1000,
@@ -112,6 +114,8 @@ class NotesService extends EventEmitter {
    * @param {object} [opts.dialog] - Electron dialog (pick files and the .nsx export, "Speichern unter")
    * @param {() => object} [opts.getMainWindow]
    * @param {() => string} [opts.tempDir] - opened attachments and the import's uploads (%TEMP%\gatecontrol-notizen)
+   * @param {(o: { make: boolean }) => string|null} [opts.vaultDir] - folder for those of a Tresor, only the app may change it
+   *   (utils/admin-dir.js personDir); without one it is the temp folder
    * @param {() => string} [opts.getLang]
    * @param {() => string} [opts.deviceName] - the name other devices see at a Tresor ("Desktop-PC")
    * @param {object} [opts.pushClient] - live events; a reconnect asks for the plugin again
@@ -124,7 +128,7 @@ class NotesService extends EventEmitter {
    * @param {() => number} [opts.now]
    */
   constructor({
-    apiClient, log, api = null, store = null, protect = null, shell = null, dialog = null, getMainWindow = null, tempDir = null,
+    apiClient, log, api = null, store = null, protect = null, shell = null, dialog = null, getMainWindow = null, tempDir = null, vaultDir = null,
     getLang = null, deviceName = null, pushClient = null, notificationCenter = null, consent, powerMonitor = null, ocr = null,
     dialogPath = null, timing = {}, now = Date.now,
   } = {}) {
@@ -145,14 +149,17 @@ class NotesService extends EventEmitter {
     this.now = now;
 
     // the decrypted copies of a Tresor's attachments; the ordinary ones lie beside them and stay
-    this.vaultCopies = new OpenedCopies({ dir: () => path.join(this.tempDir(), 'vault') });
+    this.vaultDir = typeof vaultDir === 'function' ? vaultDir : null;
+    this.vaultCopies = new OpenedCopies({ place: vaultPlace(this, 'notizen') });
+    this._vaultLocks = 0; // how often they were locked: what was under way before ends
+    this._oldCopies = null; // looking through what versions before left (_clearOldCopies)
     this.vaultLock = new DriveVaultLock({
       consent, store, powerMonitor, getWindow: () => { const w = this.getMainWindow(); return w && typeof w.getNativeWindowHandle === 'function' ? w.getNativeWindowHandle() : null; },
       getLang: this.getLang, hasKeys: () => this.vault.hasKeys(), timing: { minuteMs: this.timing.minuteMs }, log: this.log,
       storeKey: 'notesVaultLock', defaults: { hello: true, autoLockMinutes: 15, lockOnLeave: true }, texts: LOCK_TEXTS,
     });
     this.vaultLock.on('lock', (e) => this._onVaultLock(e));
-    this.vaultLock.on('unlock', () => this.emit('vaultLock', { locked: false, reason: null }));
+    this.vaultLock.on('unlock', () => { this._clearOldCopies().catch(() => {}); this.emit('vaultLock', { locked: false, reason: null }); });
     this.vault = new NotesVault({ api: this.api, store, protect, scope: () => this._scopeNow(), deviceName, log: this.log, now, isUnlocked: () => this.vaultLock.isUnlocked() });
 
     this._state = { state: 'unknown', reason: null, version: null, checkedAt: null };
@@ -297,6 +304,7 @@ class NotesService extends EventEmitter {
           this._me = await this.api.me();
           this._retry = 0;
           this._setState({ state: 'available', reason: null, version, checkedAt: this.now() });
+          this._clearOldCopies().catch(() => {});
           // events made without a connection go out as soon as the plugin answers again
           if (this._offers('calendarEvents') && this._eventQueue().length) this._eventFlush().then((r) => { if (r.sent || r.changed) this.emit('changed', N.changedOf({ what: ['items', 'tasks'] })); }, () => {});
         } catch (err) {
@@ -1294,19 +1302,52 @@ class NotesService extends EventEmitter {
       const { a, vid, keys } = await this._attachment(id, vaultId);
       const fname = safeFileName(a.name || 'Anhang', 'Anhang');
       if (unsafeToOpen(fname, a.mime)) return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
-      const dir = vid ? this.vaultCopies.folder() : path.join(this.tempDir(), `a${N.posId(id)}-${crypto.randomBytes(4).toString('hex')}`);
+      const locks = this._vaultLocks;
+      const after = () => { if (this._vaultLocks !== locks) throw new NotesError('vault locked', { code: 'vault_locked' }); this.vault.keys(vid); };
+      const dir = vid ? this._vaultFolder() : path.join(this.tempDir(), `a${N.posId(id)}-${crypto.randomBytes(4).toString('hex')}`);
       const file = path.join(dir, fname);
       try {
         await this._attachmentFile(a, vid, keys, file);
-        if (vid) this.vault.keys(vid);
+        if (vid) after();
       } catch (err) {
-        await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => { if (vid) this.vaultCopies.keep(dir, vid); });
+        if (!vid) { await fs.promises.rmdir(dir).catch(() => {}); throw err; }
+        this.vaultCopies.drop(dir, vid);
+        after(); // locked meanwhile: that is why
         throw err;
       }
       if (vid) this.vaultCopies.keep(dir, vid);
       const r = await openForeign(this.shell, file, { mime: a.mime });
       return r.ok ? { ok: true, path: file } : r;
     });
+  }
+
+  _vaultFolder() {
+    try { return this.vaultCopies.folder(); } catch (err) {
+      this.log.warn(`Notes: no folder for a Tresor's attachment: ${err.message}`);
+      throw new NotesError('no safe folder', { code: 'file_access' });
+    }
+  }
+
+  /** Once: what versions before left of Tresor attachments (notes-old-copies.js), until every one of them was answered. */
+  _clearOldCopies() {
+    if (!this.store || this.store.get(OLD_COPIES_KEY) === true) return Promise.resolve();
+    this._oldCopies = this._oldCopies || (async () => {
+      const r = await clearOldCopies({
+        dir: this.tempDir(),
+        attachment: (id) => this.api.attachment(id),
+        vaults: async () => {
+          const out = [];
+          for (const v of await this.api.vaults()) { await this.vault.tryOpen(v.id); out.push({ id: v.id, keys: this.vault.keysOf(v.id) }); }
+          return out;
+        },
+        decryptName: (keys, vid, cipher) => NV.decryptName(keys, vid, cipher),
+        cipherSize: (size) => NV.cipherSize(size),
+        fileName: (name) => safeFileName(name || 'Anhang', 'Anhang'),
+      });
+      if (r.removed + r.left + r.open > 0) this.log.info(`Notes, opened attachments of versions before: ${r.removed} removed, ${r.left} cannot be assigned, ${r.open} not answered yet`);
+      if (r.open === 0) this.store.set(OLD_COPIES_KEY, true);
+    })().finally(() => { this._oldCopies = null; });
+    return this._oldCopies;
   }
 
   /** "Speichern unter …" of an attachment. */
@@ -1360,6 +1401,7 @@ class NotesService extends EventEmitter {
 
   _onVaultLock({ reason = 'manual' } = {}) {
     this.vault.forget();
+    this._vaultLocks += 1;
     this.vaultCopies.removeAll();
     this.emit('vaultLock', { locked: true, reason });
   }
