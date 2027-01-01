@@ -586,6 +586,7 @@ class DriveService extends EventEmitter {
   /** Keeps links / guard of a GET me; a change of the guard goes out as 'guard'. */
   _remember(m) {
     this._person = ownerOf(this.api, m.me) || this._person;
+    this._tellQuestion(); // another person with the same access: another question
     this._meCache = { features: m.features || [], links: m.links || null, guard: m.guard || null, incidents: m.incidents || [], at: this.now() };
     const g = this._guardView();
     const key = JSON.stringify([g.locked, g.incident && g.incident.id, g.incidents.map((i) => i.id)]);
@@ -2550,6 +2551,7 @@ class DriveService extends EventEmitter {
     try {
       while (this._queue.length) {
         const job = this._queue.shift();
+        if (!this._jobs.has(job.id)) continue; // its run before the change brought it in after all
         let run = null;
         // whose it is, should another access be set up meanwhile
         if (!this._person) this._meFresh(true).catch(() => {});
@@ -2623,9 +2625,10 @@ class DriveService extends EventEmitter {
     if (!this._held) return false;
     await this._meFresh(true);
     const held = this._held;
-    // another access while it was asked who is there: that answer was not for this one
-    if (!held || (sure && held.asked !== sure)) return false;
-    const of = (job) => { const w = whose(job.owner, this._person); return w === 'unsure' && sure ? 'same' : w; };
+    if (!held) return false;
+    // another access or another person since it was asked: that answer was not for this one
+    const answers = () => !!sure && (this.question() || {}).id === sure;
+    const of = (job) => { const w = whose(job.owner, this._person); return w === 'unsure' && answers() ? 'same' : w; };
     this._dropHeld((job) => ['server', 'person'].includes(of(job)));
     const stands = new Map();
     for (const job of held.jobs.filter((x) => of(x) === 'same')) {
@@ -2633,6 +2636,7 @@ class DriveService extends EventEmitter {
       stands.set(job.folderId, !!job.place && await accountJob(this.api, () => this.api.isPlace(job.folderId, job.place), { anew: true }));
       if (this._held !== held) return false; // once more another access
     }
+    const counted = !sure || answers(); // from here on nothing waits
     this._dropHeld((job) => of(job) === 'same' && !stands.get(job.folderId));
     for (const job of held.jobs.filter((x) => of(x) === 'same')) {
       if (!this._jobs.has(job.id)) continue; // cancelled meanwhile
@@ -2644,14 +2648,22 @@ class DriveService extends EventEmitter {
     else if (!held.asked) held.asked = crypto.randomUUID();
     this._tellQuestion();
     this._pump();
-    return true;
+    return counted;
   }
 
-  /** What waits for an answer, or null: { id, count, was, now, why }. `id` belongs to this question and this access. */
+  /**
+   * What waits for an answer, or null: { id, count, was, now, why }. `id` belongs to this question: another access or another
+   * person makes it a new one.
+   */
   question() {
     const held = this._held;
     const jobs = held && held.asked ? held.jobs.filter((job) => this._jobs.has(job.id)) : [];
     if (!jobs.length || !this._person) return null;
+    const who = JSON.stringify(this._person);
+    if (held.who !== who) {
+      if (held.who) held.asked = crypto.randomUUID();
+      held.who = who;
+    }
     const { owner } = jobs[0];
     return { id: held.asked, count: jobs.length, was: owner ? owner.name : '', now: this._person.name, why: whyUnsure(owner, this._person) };
   }
@@ -2710,10 +2722,17 @@ class DriveService extends EventEmitter {
       this._set(job.id, { total: st.size });
     }
     if (job.vault) { await this._runVaultUpload(job); return; }
+    // set up anew meanwhile, also with the same access: this run brings nothing more in, the next one does (or nothing does)
+    const { run } = job;
+    const live = () => {
+      this._live(job);
+      if (job.run !== run || !this._jobs.has(job.id)) throw new DriveError('set up anew', { code: 'drive_unavailable' });
+    };
     if (!job.choice) {
       const sha = job.size <= drive.SHA_MAX_BYTES ? await sha256File(job.path).catch(() => null) : null;
-      this._live(job);
+      live();
       const c = await this.api.check({ parentId: job.folderId, name: job.name, sha256: sha, size: job.size });
+      live();
       if (c.same) {
         this._jobs.delete(job.id);
         this._set(job.id, { state: 'same', sent: job.size, nodeId: c.node ? c.node.id : null });
@@ -2729,15 +2748,16 @@ class DriveService extends EventEmitter {
     if (!job.size) {
       // GateControl takes no empty media; Drive 1.5 ('emptyFiles') makes an empty file without one
       if (!(await this.api.has('emptyFiles').catch(() => false))) throw new DriveError('empty file', { code: 'empty_file' });
+      live();
       r = await this.api.commit({ empty: true, parentId: job.folderId, name: job.name, mtime: job.mtime, onConflict: job.choice || 'rename' });
     } else {
-      this._live(job);
+      live();
       const up = await this.api.upload({ path: job.path, size: job.size, mime: guessMime(job.name) }, {
         onProgress: (sent) => this._set(job.id, { sent }, { progress: true }),
         signal: job.abort ? job.abort.signal : null,
       });
       const extra = await this._commitExtra(job.path, job.name, job.size);
-      this._live(job);
+      live();
       r = await this.api.commit({ mediaId: up.mediaId, parentId: job.folderId, name: job.name, mtime: job.mtime, onConflict: job.choice || 'rename', ...extra });
     }
     this._jobs.delete(job.id);

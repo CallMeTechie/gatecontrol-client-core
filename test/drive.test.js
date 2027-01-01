@@ -549,6 +549,81 @@ describe('DriveService', () => {
     assert.deepEqual([svc.question(), svc.unsent(), told.at(-1)], [null, 0, null]);
   });
 
+  for (const [what, later, when, start = (srv, api) => { srv.state.meId = 3; api.installation = 'c'.repeat(32); }] of [
+    ['another number', (srv) => { srv.state.meId = 4; }, 'before'],
+    ['another name', (srv) => { srv.state.meName = 'Lena'; }, 'before', (srv) => { srv.state.meName = 'Anna'; }],
+    ['another number while the folder is asked for', (srv) => { srv.state.meId = 4; }, 'within'],
+    ['another number, seen by another question', (srv) => { srv.state.meId = 4; }, 'seen'],
+  ]) {
+    it(`an answer does not count when the same access belongs to somebody else since: ${what}`, async () => {
+      const { srv, svc, apiClient } = await setup();
+      srv.state.tokens = ['gc_token', 'gc_b'];
+      if (when !== 'before' || what !== 'another name') apiClient.installation = 'c'.repeat(32);
+      const dir = tmpDir('drive-k1-');
+      const file = path.join(dir, 'eins.txt');
+      fs.writeFileSync(file, 'eins');
+      let go;
+      const gate = new Promise((r) => { go = r; });
+      const upload = svc.api.upload.bind(svc.api);
+      let ups = 0;
+      svc.api.upload = async (...x) => { ups++; if (ups === 1) await gate; return upload(...x); };
+      await svc.upload(10, [file]);
+      await until(() => ups === 1 && svc._places.get(10));
+      apiClient.configure(srv.url, 'gc_b');
+      start(srv, apiClient); // not certain: asked
+      const reset = svc.resetForNewServer();
+      go();
+      await reset;
+      await until(() => svc.question());
+      const first = svc.question();
+      const asks = [];
+      const dropped = [];
+      svc.on('ask', (q) => asks.push(q));
+      svc.on('dropped', (e) => dropped.push(e.count));
+      if (when === 'within') {
+        const isPlace = svc.api.isPlace.bind(svc.api);
+        svc.api.isPlace = async (...x) => { const r = await isPlace(...x); later(srv); await svc.me(); return r; };
+      } else later(srv);
+      if (when === 'seen') {
+        await svc.me();
+        assert.notEqual(svc.question().id, first.id);
+      }
+      assert.equal(await svc.answerHeld(first.id, true), false);
+      const now = svc.question();
+      assert.notEqual(now.id, first.id);
+      assert.deepEqual([now.now, asks, ups, svc.unsent(), dropped], [srv.state.meName || 'Marc', [now], 1, 1, []]);
+      // the new one counts
+      if (when !== 'within') {
+        assert.equal(await svc.answerHeld(now.id, true), true);
+        await until(() => !svc._pumping && !svc._jobs.size);
+        assert.deepEqual([ups, svc.question()], [2, null]);
+      }
+    });
+  }
+
+  it('the same access set up anew while a file goes up under a new name: it arrives once', async () => {
+    for (const at of ['upload', 'extra', 'commit']) {
+      const { srv, svc } = await setup();
+      const file = path.join(tmpDir('drive-once-'), 'eins.txt');
+      fs.writeFileSync(file, 'eins');
+      const jobs = [];
+      let reset = null;
+      // what runs does not notice that it was stopped
+      const again = async () => { if (!reset) { await until(() => svc._person && svc._places.get(10)); reset = svc.resetForNewServer(); await until(() => !svc._held); } };
+      const upload = svc.api.upload.bind(svc.api);
+      svc.api.upload = async (...x) => { const r = await upload(x[0], { ...x[1], signal: null }); if (at === 'upload') await again(); return r; };
+      const extra = svc._commitExtra.bind(svc);
+      svc._commitExtra = async (...x) => { const r = await extra(...x); if (at === 'extra') await again(); return r; };
+      const commit = svc.api.commit.bind(svc.api);
+      svc.api.commit = async (c) => { const r = await commit(c); jobs.push(c.name); if (at === 'commit') await again(); return r; };
+      const q = await svc.upload(10, [file]);
+      svc._jobs.get(q.queued[0]).choice = 'rename';
+      await until(() => reset && !svc._pumping && !svc._jobs.size && !svc._held);
+      assert.deepEqual([at, jobs, svc.question()], [at, ['eins.txt'], null]);
+      assert.equal(svc._transfers.find((x) => x.id === q.queued[0]).state, 'done', at);
+    }
+  });
+
   it('files waiting for a second folder go on as well: where they go is known from the beginning', async () => {
     const { srv, svc, apiClient } = await setup();
     srv.state.tokens = ['gc_token', 'gc_new'];
