@@ -482,8 +482,8 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       // start of the PC (FWPM_PROVIDER0.serviceName). That start itself cannot be made here: nobody may stop BFE, not even an administrator.
       spawnSync('netsh', ['wfp', 'show', 'state', `file=${path.join(BIN, 'state.xml')}`]);
       const all = fs.readFileSync(path.join(BIN, 'state.xml'), 'latin1').replace(/\0/g, '');
-      const at = all.indexOf('<name>GateControl VPN</name>', all.indexOf('<providers'));
-      const ours = at < 0 ? '(no provider of ours)' : all.slice(at, at + 800);
+      const first = all.indexOf('<name>GateControl VPN</name>', all.indexOf('<providers'));
+      const ours = first < 0 ? '(no provider of ours)' : all.slice(first, first + 800);
       assert.match(ours, /^<name>GateControl VPN<\/name>(?:(?!<name>)[^])*?<serviceName>GateControlVpn<\/serviceName>/);
     } finally {
       console.log(JSON.stringify(admin('rescue')));
