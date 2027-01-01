@@ -142,6 +142,13 @@ describe('utils/mail', () => {
     assert.equal(mail.listQuery({ limit: 1000 }), null);
     assert.deepEqual(mail.searchQuery({ q: ' Rechnung ', box: 'all', after: 5, unread: true }), { q: 'Rechnung', box: 'all', after: 5, unread: 1 });
     assert.equal(mail.searchQuery({ q: '' }), null);
+    assert.deepEqual(mail.searchQuery({ q: 're', stage: 'quick', sid: 'w-1', flagged: true }), { q: 're', flagged: 1, stage: 'quick', sid: 'w-1' });
+    assert.deepEqual(mail.searchQuery({ q: 're', stage: 'far', sid: 'a b' }), { q: 're', stage: 'far' });
+    assert.equal(mail.searchQuery({ q: 're', stage: 'remote' }), null);
+    // `more` and `far` only with a stage, checked; the place found as one line
+    const l = mail.normalizeList({ items: [{ id: 1, accountId: 1, hit: 'a\n<b>' }, { id: 2, accountId: 1 }], stage: 'far', more: 'x', far: 'soso' });
+    assert.deepEqual([l.stage, l.more, l.far, l.items[0].hit, 'hit' in l.items[1]], ['far', null, null, 'a <b>', false]);
+    assert.equal('far' in mail.normalizeList({ items: [], far: 'done' }), false);
     // a sender's mails: the address alone, in one account, page by page
     assert.deepEqual(mail.searchQuery({ from: 'news@ionos.de', box: 2, cursor: '123.4' }), { box: '2', from: 'news@ionos.de', cursor: '123.4' });
     assert.equal(mail.searchQuery({ from: '' }), null);
@@ -293,6 +300,20 @@ describe('MailService', () => {
     assert.deepEqual(f.accounts[0].folders.find((x) => x.id === 15), { id: 15, name: 'Rechnungen', path: 'Archive/Rechnungen', role: null, parentId: 14, unread: 0, total: 0 });
     const s = await svc.search({ q: 'rechnung' });
     assert.deepEqual(s.items.map((m) => m.id), [101]);
+  });
+
+  it('the live search: the stages and the window reach the server, a newer search is told as superseded', async () => {
+    const { svc, srv } = await setup({ features: ['mail', 'searchLive'] });
+    // the page turns the live search on by it: it has to get through
+    assert.ok((await svc.me()).features.includes('searchLive'));
+    const quick = await svc.search({ q: 'rechnung', stage: 'quick', sid: 'w1' });
+    assert.deepEqual([quick.ok, quick.stage, quick.more, quick.items.map((m) => m.id)], [true, 'quick', 'text', [101]]);
+    const far = await svc.search({ q: 'rechnung', stage: 'far', sid: 'w1' });
+    assert.deepEqual([far.stage, far.more, far.far], ['far', null, 'done']);
+    assert.deepEqual(srv.state.requests.filter((x) => x.path.endsWith('/api/search')).slice(-2).map((x) => [x.query.stage, x.query.sid]), [['quick', 'w1'], ['far', 'w1']]);
+    srv.state.searchSuperseded = true;
+    await assert.rejects(svc.search({ q: 'rechnung', stage: 'quick', sid: 'w1' }), (e) => e.code === 'superseded');
+    srv.state.searchSuperseded = false;
   });
 
   it('a sender\'s mails: GET search?from=<address>&box=<account> page by page; the name from the contacts', async () => {
@@ -939,6 +960,7 @@ describe('mail IPC', () => {
     assert.equal((await call('mail:search', {})).code, 'invalid', 'words or a sender');
     assert.equal((await call('mail:search', { from: 7 })).code, 'invalid');
     assert.deepEqual((await call('mail:search', { from: 'sabine@firma.de', box: 2 })).items.map((m) => m.id), [102, 103]);
+    assert.deepEqual(await call('mail:search', { q: 'rechnung', stage: 'quick', sid: 'w1' }).then((r) => [r.stage, r.more]), ['quick', 'text']);
     assert.equal((await call('mail:send', { id: 1, sendAt: 'morgen' })).code, 'invalid');
     assert.equal((await call('mail:upload', { paths: ['a', 1] })).code, 'invalid');
     const r = await call('mail:account:add', { provider: 'gmx', email: 'a@gmx.de', password: 'falsch' });

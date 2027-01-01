@@ -220,7 +220,7 @@ class MailApi {
   async search(query) {
     const params = mail.searchQuery(query);
     if (!params) throw new MailError('invalid search', { code: 'invalid' });
-    return mail.normalizeList(await this.api('GET', 'search', { params, timeout: 60000 }));
+    return mail.normalizeList(await this.api('GET', 'search', { params, timeout: params.stage && params.stage !== 'far' ? JSON_TIMEOUT_MS : 60000 }));
   }
 
   async thread(id) { return mail.normalizeThread(await this.api('GET', `threads/${this._id(id)}`)); }

@@ -349,6 +349,11 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
       // from: part of the sender's address (as the plugin's LIKE); box: one account; cursor <date>.<id>; pages of `limit` (50)
       const from = String(url.searchParams.get('from') || '').toLowerCase();
       const box = url.searchParams.get('box');
+      // the live search (`searchLive`): quick and text from the copy, far only from the servers (state.farItems)
+      const stage = url.searchParams.get('stage');
+      if (stage && state.searchSuperseded) return err(res, 409, 'superseded');
+      if (stage === 'far') return json(res, 200, { items: (state.farItems || []).map(sum), next: null, stage, more: null, far: state.farState || 'done', index: { state: 'off' } });
+      if (stage === 'text') return json(res, 200, { items: [], next: null, stage, more: null, far: null, index: { state: 'off' } });
       const cur = /^(\d+)\.(\d+)$/.exec(url.searchParams.get('cursor') || '');
       const limit = Number(state.searchLimit) || 50;
       const items = [...state.messages.values()]
@@ -359,7 +364,7 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
         .filter((m) => !cur || m.date < Number(cur[1]) || (m.date === Number(cur[1]) && m.id < Number(cur[2])));
       const page = items.slice(0, limit);
       const last = page[page.length - 1];
-      return json(res, 200, { items: page.map(sum), next: items.length > limit ? `${last.date}.${last.id}` : null, remote: !from && items.length === 0 });
+      return json(res, 200, { items: page.map(sum), next: items.length > limit ? `${last.date}.${last.id}` : null, remote: !stage && !from && items.length === 0, ...(stage ? { stage, more: 'text', far: null, index: { state: 'off' } } : {}) });
     }
     if (req.method === 'GET' && seg[0] === 'threads' && seg.length === 2) {
       const items = [...state.messages.values()].filter((m) => m.threadId === Number(seg[1])).sort((a, b) => a.date - b.date);
