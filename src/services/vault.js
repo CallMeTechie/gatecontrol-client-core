@@ -1596,8 +1596,8 @@ class VaultService extends EventEmitter {
       // an older state than before (a backup brought back): _catchUp(), once unlocked
       const gens = new Map(page.vaults.map((v) => [v.id, v.keyRev]));
       const back = (page.epoch && this._state.epoch && page.epoch !== this._state.epoch) || page.seq < this._state.seq || this._state.vaults.some((v) => v.kind === 'shared' && gens.get(v.id) < v.keyRev);
-      let s = vault.mergePage(this._state, page, this.now());
-      if (back) s = { ...s, back: s.vaults.map((v) => v.id) };
+      // (set before this page goes in: nothing of it lies over what is here)
+      let s = vault.mergePage(back ? { ...this._state, back: this._state.vaults.map((v) => v.id) } : this._state, page, this.now());
       if (!page.more && !vaultId) s = { ...s, seq: page.next };
       this._setState(s);
       if (!page.more) return true;

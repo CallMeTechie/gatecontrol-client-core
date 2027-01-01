@@ -499,6 +499,30 @@ describe('Vault: older keys stay on the device', () => {
     });
   }
 
+  for (const counter of ['as in the backup', 'raised']) {
+    it(`a backup, then another device changes the same entry first (counter ${counter}): both versions stay`, async () => {
+      const { srv, anna, marc, fam, item } = await family();
+      srv.epoch = 'a';
+      await marc.sync();
+      const backup = copyOf(srv);
+      await anna.save({ id: item, vaultId: fam, data: login('Router', 'Von-Anna-1') });
+      await anna.sync();
+      Object.assign(srv, structuredClone(backup), { epoch: 'b' });
+      if (counter === 'raised') srv.seq += 1000;
+      await marc.sync();
+      for (const p of ['Von-Marc-1', 'Von-Marc-2']) {
+        await marc.save({ id: item, vaultId: fam, data: login('Router', p) });
+        await marc.sync();
+      }
+      for (let i = 0; i < 3; i++) { await anna.sync(); await marc.sync(); }
+      for (const s of [anna, marc]) {
+        const list = (await s.entries({ vaultId: fam })).entries;
+        const passwords = await Promise.all(list.map(async (e) => (await s.entry(e.id)).data.fields.password));
+        assert.deepEqual(passwords.sort(), ['Von-Anna-1', 'Von-Marc-2']);
+      }
+    });
+  }
+
   it('a change of an entry deleted elsewhere is not kept for ever', async () => {
     const { srv, anna, marc, fam, item } = await family();
     srv.offline = true;
