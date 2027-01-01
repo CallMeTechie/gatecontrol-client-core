@@ -6,7 +6,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const { systemExe, systemDir, systemDll, programFolders, programData, powershellEnv, isInstalled, guid } = require('../src/utils/windows-paths');
-const { adminDir, hold, isOurs, RIGHTS } = require('../src/utils/admin-dir');
+const { adminDir, personDir, hold, isOurs, RIGHTS } = require('../src/utils/admin-dir');
 
 const api = { windowsDir: () => 'D:\\Windows', knownFolder: (id) => (id.startsWith('{6D80') ? 'D:\\Program Files' : 'D:\\Program Files (x86)') };
 const win = { platform: 'win32', api };
@@ -103,6 +103,24 @@ describe('a folder only administrators can change', () => {
     assert.throws(() => adminDir('GateControl Pro Update', { ...dirs().o, api: { makeDir: () => 5 } }), /error 5/);
     assert.throws(() => adminDir('..\\x', dirs().o), TypeError);
     assert.equal(adminDir('x', { platform: 'linux' }), null);
+  });
+
+  it('one in it for the person signed in; none is made just to look', () => {
+    const V = 'D:\\Program Files\\GateControl Pro Tresor';
+    const sid = 'S-1-5-21-1-2-3-1001';
+    const there = {};
+    const { o, made } = dirs(there);
+    o.io = { lstatSync: (d) => { if (!there[d]) throw new Error('ENOENT'); return { isDirectory: () => true, isSymbolicLink: () => !!there[d].link }; } };
+    assert.equal(personDir('GateControl Pro Tresor', { ...o, sid, make: false }), null);
+    assert.deepEqual(made, []);
+    for (let n = 0; n < 2; n++) assert.equal(personDir('GateControl Pro Tresor', { ...o, sid }), `${V}\\${sid}`);
+    assert.equal(personDir('GateControl Pro Tresor', { ...o, sid, make: false }), `${V}\\${sid}`);
+    assert.equal(there[V].sddl, RIGHTS);
+    assert.equal(there[`${V}\\${sid}`].sddl, RIGHTS.replace(';BU)', `;${sid})`), 'read by this person, not by everybody');
+    for (const bad of ['S-1-1-0;;)', '..', 'BU']) assert.throws(() => personDir('GateControl Pro Tresor', { ...o, sid: bad }), /not known/);
+    there[`${V}\\${sid}`].link = true;
+    assert.throws(() => personDir('GateControl Pro Tresor', { ...o, sid }), /no folder for the person/);
+    assert.equal(personDir('x', { platform: 'linux' }), null);
   });
 
   it('what counts as ours', () => {

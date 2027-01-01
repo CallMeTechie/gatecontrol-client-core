@@ -4,6 +4,8 @@
  * GateControl – a folder of the app that only administrators can change (everybody may read it)
  *
  *   adminDir('GateControl Pro Update')   C:\Program Files\GateControl Pro Update, made with its rights when it is not there
+ *   personDir('GateControl Pro Tresor')  a folder in such a folder that only the person signed in may read (and administrators);
+ *                                        { make: false }: null when there is none yet
  *   hold(file)                           → release(): until then nobody can write to the file, replace or delete it
  *
  * In „Program Files“ only administrators can make a folder. The rights are given with the call that makes it, there is no
@@ -95,6 +97,35 @@ function adminDir(name, { platform = process.platform, api = null, programs = nu
   throw new Error(`no folder for „${name}“ (${why})`);
 }
 
+/** Is there a folder of this name already, whoever made it? */
+function exists(name, { programs = null, io = fs } = {}) {
+  const root = (programs || programFolders())[0];
+  for (let i = 1; root && i <= 5; i++) {
+    try { io.lstatSync(W.join(root, i === 1 ? name : `${name} ${i}`)); return true; } catch { /* not this one */ }
+  }
+  return false;
+}
+
+const SID_RE = /^S-1(-\d+){2,15}$/;
+/** As RIGHTS, and instead of everybody only this account may read; files and folders made in it later get the same. */
+const rightsFor = (sid) => `O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;${READ};;;${sid})(A;OICI;${READ};;;OW)`;
+
+/**
+ * → <adminDir(name)>\\<SID of the person signed in>. Each person has an own one: the app may run for several at a time. Throws
+ * when it cannot be had; not Windows: null.
+ */
+function personDir(name, { make = true, platform = process.platform, sid = null, api = null, io = fs, ...more } = {}) {
+  if (platform !== 'win32') return null;
+  if (!make && !exists(name, { io, ...more })) return null;
+  const who = sid || require('./user-folders').sessionSid();
+  if (!SID_RE.test(String(who))) throw new Error('the person signed in is not known');
+  const dir = W.join(adminDir(name, { platform, api, io, ...more }), who);
+  const err = (api || loadApi()).makeDir(dir, rightsFor(who));
+  const st = err === 0 || err === 183 ? io.lstatSync(dir) : null;
+  if (!st || !st.isDirectory() || st.isSymbolicLink()) throw new Error(`no folder for the person in „${name}“ (error ${err})`);
+  return dir;
+}
+
 /** → release(). Throws when the file cannot be held (somebody has it open for writing). */
 function hold(file, { platform = process.platform, api = null } = {}) {
   if (platform !== 'win32') return () => {};
@@ -103,4 +134,4 @@ function hold(file, { platform = process.platform, api = null } = {}) {
   return release;
 }
 
-module.exports = { adminDir, hold, isOurs, RIGHTS };
+module.exports = { adminDir, personDir, hold, isOurs, RIGHTS };
