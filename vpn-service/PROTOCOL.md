@@ -99,4 +99,6 @@ Minute Versatz) und auf `look`. Nach einem `look` mit Änderung fragt der Dienst
 ab, wächst der Abstand bis auf eine Stunde.
 
 Ein neuer Schlüssel steht schon in `state.json`, bevor er zum ersten Mal benutzt wird: Mit der ersten Benutzung gilt am Server der alte nicht
-mehr. Endet der Dienst dazwischen, macht er damit weiter. Übernommen wird immer alles zusammen oder nichts.
+mehr. Endet der Dienst dazwischen, macht er damit weiter. Übernommen wird immer alles zusammen oder nichts. Verworfen wird ein neuer
+Schlüssel nur, wenn der Server ihn ablehnt oder er zu einem anderen Gerät gehört; sonst wartet er, höchstens vier zugleich, und der
+neueste kommt zuerst dran. Ein gescheitertes `renew` oder `setup` verschiebt das nächste Nachsehen nicht.

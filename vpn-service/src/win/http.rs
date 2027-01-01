@@ -5,7 +5,8 @@ use crate::access::{Answer, Ask, NoAnswer};
 use crate::store::Secret;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::time::Duration;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Networking::WinHttp::*;
@@ -17,8 +18,34 @@ const WHOLE: Duration = Duration::from_secs(30);
 const STEP_MS: i32 = 10_000;
 const LARGEST: usize = 256 * 1024;
 
+/// Eine Frage, die nach `WHOLE` endet, gleich in welchem Schritt: Dann schließt ein eigener Faden sie, und der Schritt kehrt zurück.
+struct Limited {
+    request: Arc<Mutex<Option<Http>>>,
+    _done: mpsc::Sender<()>,
+}
+
+impl Limited {
+    fn new(r: Http) -> Limited {
+        let request = Arc::new(Mutex::new(Some(r)));
+        let (done, over) = mpsc::channel::<()>();
+        let same = request.clone();
+        std::thread::spawn(move || {
+            if over.recv_timeout(WHOLE) == Err(mpsc::RecvTimeoutError::Timeout) {
+                drop(same.lock().unwrap_or_else(PoisonError::into_inner).take());
+            }
+        });
+        Limited { request, _done: done }
+    }
+    /// Für den nächsten Schritt, oder die Zeit ist um
+    fn get(&self) -> windows::core::Result<*mut c_void> {
+        self.request.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|r| r.0).ok_or_else(|| ERROR_TIMEOUT.into())
+    }
+}
+
 /// Schließt sich von selbst
 struct Http(*mut c_void);
+// SAFETY: Ein Handle von WinHTTP gilt im ganzen Prozess, und schließen darf es jeder Faden
+unsafe impl Send for Http {}
 impl Drop for Http {
     fn drop(&mut self) {
         let _ = unsafe { WinHttpCloseHandle(self.0) };
@@ -85,7 +112,6 @@ impl Web {
 
     fn ask(&self, server: &str, path: &str, key: &Secret, etag: Option<&str>) -> windows::core::Result<Answer> {
         let gone = || windows::core::Error::from(ERROR_WINHTTP_INVALID_URL_CODE);
-        let until = Instant::now() + WHOLE;
         // `server` hat crate::access::origin schon geprüft
         let host = server.strip_prefix("https://").ok_or_else(gone)?;
         let (host, port) = match host.rsplit_once(':') {
@@ -107,21 +133,19 @@ impl Web {
                 head.push_str(&format!("If-None-Match: {e}\r\n"));
             }
             let head: Vec<u16> = head.encode_utf16().collect();
-            WinHttpSendRequest(r.0, Some(&head), None, 0, 0, 0)?;
-            WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
+            let r = Limited::new(r);
+            WinHttpSendRequest(r.get()?, Some(&head), None, 0, 0, 0)?;
+            WinHttpReceiveResponse(r.get()?, std::ptr::null_mut())?;
 
             let mut status = 0u32;
             let mut n = 4u32;
             let what = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
-            WinHttpQueryHeaders(r.0, what, PCWSTR::null(), Some((&raw mut status).cast()), &mut n, std::ptr::null_mut())?;
+            WinHttpQueryHeaders(r.get()?, what, PCWSTR::null(), Some((&raw mut status).cast()), &mut n, std::ptr::null_mut())?;
             let mut body = Vec::new();
             let mut part = [0u8; 16 * 1024];
             loop {
-                if Instant::now() > until {
-                    return Err(ERROR_TIMEOUT.into());
-                }
                 let mut got = 0u32;
-                WinHttpReadData(r.0, part.as_mut_ptr().cast(), part.len() as u32, &mut got)?;
+                WinHttpReadData(r.get()?, part.as_mut_ptr().cast(), part.len() as u32, &mut got)?;
                 if got == 0 {
                     break;
                 }
@@ -130,7 +154,7 @@ impl Web {
                     return Err(ERROR_BUFFER_OVERFLOW.into());
                 }
             }
-            Ok(Answer { status: status as u16, etag: header(&r, WINHTTP_QUERY_ETAG), body })
+            Ok(Answer { status: status as u16, etag: header(r.get()?, WINHTTP_QUERY_ETAG), body })
         }
     }
 }
@@ -145,11 +169,11 @@ fn handle(h: *mut c_void) -> windows::core::Result<Http> {
     }
 }
 
-fn header(r: &Http, which: u32) -> Option<String> {
+fn header(r: *mut c_void, which: u32) -> Option<String> {
     let mut b = [0u16; 256];
     let mut n = std::mem::size_of_val(&b) as u32;
     unsafe {
-        WinHttpQueryHeaders(r.0, which, PCWSTR::null(), Some(b.as_mut_ptr().cast()), &mut n, std::ptr::null_mut()).ok()?;
+        WinHttpQueryHeaders(r, which, PCWSTR::null(), Some(b.as_mut_ptr().cast()), &mut n, std::ptr::null_mut()).ok()?;
         PWSTR(b.as_mut_ptr()).to_string().ok()
     }
 }

@@ -213,6 +213,13 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.ok(!srv.asked.some((a) => a.url === '/elsewhere'));
       srv.answer = (req, res) => { res.writeHead(200); const t = setInterval(() => res.write(Buffer.alloc(65536, 32)), 1); res.on('close', () => clearInterval(t)); };
       assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('unreachable'));
+      // headers that never end: the limit is for the whole question, not for each step
+      srv.answer = (req) => { const t = setInterval(() => req.socket.write(' '), 3000); req.socket.write('HTTP/1.1 200 OK\r\nx: '); req.socket.on('close', () => clearInterval(t)); };
+      const asked = Date.now();
+      assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('unreachable'));
+      const took = Date.now() - asked;
+      console.log(`headers without an end: over after ${took} ms`);
+      assert.ok(took < 40000, `${took} ms`);
       srv.answer = null;
       assert.deepEqual((await adminAsync('ask', order('status')))[1].vpn, { state: 'not_set_up' });
 
@@ -235,7 +242,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.equal(stored().key, key('b'));
       srv.key = other;
       assert.deepEqual(one(await asPerson('ask', order('renew', { key: key('c') }))), refused('other_device'));
-      assert.deepEqual([stored().key, stored().candidate], [key('b'), undefined]);
+      assert.deepEqual([stored().key, stored().candidates], [key('b'), undefined]);
       srv.key = mine;
       Object.assign(srv, { n: 7, policy: { killSwitch: 'user', autoConnect: 'always_on' } });
       assert.deepEqual(one(await asPerson('ask', order('look'))), ok);

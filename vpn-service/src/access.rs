@@ -144,6 +144,15 @@ fn refusal(a: &Answer) -> Why {
     }
 }
 
+/// Mit diesem Schlüssel wird es nichts mehr. Alles andere sagt nicht, dass er nicht gilt: Antwortet der Server mit etwas, das diese
+/// Fassung nicht versteht, hat er ihn sogar angenommen, und der davor gilt nicht mehr.
+fn dead(w: Why) -> bool {
+    matches!(w, Why::Refused | Why::OtherDevice | Why::Invalid)
+}
+
+/// So viele Schlüssel dürfen auf eine Antwort warten
+const MOST: usize = 4;
+
 /// Was sich geändert hat
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Changed {
@@ -196,16 +205,42 @@ impl<A: Ask> Access<A> {
         if !is_key(key) {
             return Err(Why::Invalid);
         }
-        // Nur am eingerichteten Server bleibt er liegen, falls die Antwort ausbleibt; an einem anderen hat noch nichts gegolten
+        // Nur am eingerichteten Server bleibt er liegen, wenn es nicht klappt; an einem anderen hat noch nichts gegolten
         let same_server = self.kept.server.as_deref() == Some(&server);
         let c = Candidate { server, key: Secret(key.into()), set_up };
-        self.keep(Kept { candidate: Some(c.clone()), ..self.kept.clone() })?;
+        if same_server && self.kept.candidates.len() >= MOST && !self.kept.candidates.contains(&c) {
+            // voll: Erst muss sich zeigen, ob einer davon gilt. Ohne Antwort vom Server ginge es mit dem neuen auch nicht.
+            self.sort_out()?;
+            if self.kept.candidates.len() >= MOST {
+                return Err(Why::Unreachable);
+            }
+        }
+        self.keep(Kept { candidates: self.others(&c).chain([c.clone()]).collect(), ..self.kept.clone() })?;
         let r = self.try_out(&c);
-        let lost = matches!(r, Err(Why::Unreachable | Why::Certificate | Why::Store)) && same_server;
-        if r.is_err() && !lost {
-            self.keep(Kept { candidate: None, ..self.kept.clone() })?;
+        if r.is_err_and(|w| dead(w) || !same_server) {
+            self.keep(Kept { candidates: self.others(&c).collect(), ..self.kept.clone() })?;
         }
         r
+    }
+
+    fn others(&self, c: &Candidate) -> impl Iterator<Item = Candidate> + use<A> {
+        let c = c.clone();
+        self.kept.candidates.clone().into_iter().filter(move |o| (&o.server, &o.key) != (&c.server, &c.key))
+    }
+
+    /// Gilt einer der Anwärter? Der neueste zuerst: Ist er am Server schon benutzt worden, gilt keiner davor mehr.
+    /// Ok(Some): Er ist übernommen. Ok(None): keiner, und warum der neueste nicht, der noch liegen bleibt.
+    fn sort_out(&mut self) -> Result<(Option<Changed>, Option<Why>), Why> {
+        let mut first = None;
+        for c in self.kept.candidates.clone().into_iter().rev() {
+            let before = self.kept.clone();
+            match self.try_out(&c) {
+                Ok(()) => return Ok((Some(Changed { config: self.kept.config != before.config, policy: self.kept.policy != before.policy }), None)),
+                Err(w) if dead(w) => self.keep(Kept { candidates: self.others(&c).collect(), ..self.kept.clone() })?,
+                Err(w) => first = first.or(Some(w)),
+            }
+        }
+        Ok((None, first))
     }
 
     fn try_out(&mut self, c: &Candidate) -> Result<(), Why> {
@@ -226,22 +261,23 @@ impl<A: Ask> Access<A> {
             config_hash: hash,
             policy: Some(policy),
             policy_etag,
-            candidate: None,
+            candidates: Vec::new(),
             moved: false,
             unknown: self.kept.unknown.clone(),
         })
     }
 
-    /// Hat sich am Server etwas geändert? Ein liegen gebliebener Anwärter kommt zuerst dran.
+    /// Hat sich am Server etwas geändert? Liegen gebliebene Anwärter kommen zuerst dran.
     pub fn look(&mut self) -> Result<Changed, Why> {
-        if let Some(c) = self.kept.candidate.clone() {
-            let before = self.kept.clone();
-            match self.try_out(&c) {
-                Ok(()) => return Ok(Changed { config: self.kept.config != before.config, policy: self.kept.policy != before.policy }),
-                Err(Why::Unreachable | Why::Certificate | Why::Store) => {}
-                Err(_) => self.keep(Kept { candidate: None, ..self.kept.clone() })?,
-            }
-        }
+        let waiting = match self.sort_out()? {
+            (Some(changed), _) => return Ok(changed),
+            (None, w) => w,
+        };
+        // Gilt auch der alte nicht mehr, liegt es am neuen: was mit ihm ist, hilft weiter
+        self.look_with_the_key().map_err(|w| if w == Why::Refused { waiting.unwrap_or(w) } else { w })
+    }
+
+    fn look_with_the_key(&mut self) -> Result<Changed, Why> {
         let (Some(server), Some(key), true) = (self.kept.server.clone(), self.kept.key.clone(), self.is_set_up()) else { return Err(Why::NotSetUp) };
         let mut next = self.kept.clone();
         let mut changed = Changed::default();
@@ -377,6 +413,9 @@ mod tests {
             let k = s.load().unwrap();
             self.a = Access::new(self.f.clone(), s, k);
         }
+        fn waiting(&self) -> Vec<String> {
+            self.on_disk().candidates.into_iter().map(|c| c.key.0).collect()
+        }
         fn on_disk(&self) -> Kept {
             Store::new(&self.f.dir).load().unwrap()
         }
@@ -448,7 +487,7 @@ mod tests {
             (k.server.as_deref(), k.policy, k.policy_etag.as_deref(), k.config_hash.as_deref()),
             (Some(S), Some(Policy { always_on: true, kill_switch: true }), Some("\"v1\""), Some("h1"))
         );
-        assert_eq!(k.candidate, None);
+        assert!(k.candidates.is_empty());
 
         for (replies, why) in [
             (vec![status(401)], Why::Refused),
@@ -480,10 +519,10 @@ mod tests {
         t.says([config(&wg(K1, "10.8.0.2"), "h1"), policy("user", "user")]);
         assert_eq!(t.a.renew(&key('b')), Ok(()));
         for (_, on_disk) in t.f.asked.lock().unwrap().iter() {
-            assert_eq!(on_disk.candidate.as_ref().map(|c| c.key.0.clone()), Some(key('b')));
+            assert_eq!(on_disk.candidates.iter().map(|c| c.key.0.clone()).collect::<Vec<_>>(), [key('b')]);
             assert_eq!(on_disk.key, Some(Secret(key('a'))));
         }
-        assert_eq!((t.on_disk().key, t.on_disk().candidate), (Some(Secret(key('b'))), None));
+        assert_eq!((t.on_disk().key, t.on_disk().candidates), (Some(Secret(key('b'))), vec![]));
     }
 
     #[test]
@@ -496,7 +535,7 @@ mod tests {
             t.again();
             t.says([config(&wg(K1, "10.8.0.9"), "h2"), policy("user", "user")]);
             assert_eq!(t.a.look(), Ok(Changed { config: true, policy: false }));
-            assert_eq!((t.on_disk().key, t.on_disk().candidate), (Some(Secret(key('b'))), None));
+            assert_eq!((t.on_disk().key, t.on_disk().candidates), (Some(Secret(key('b'))), vec![]));
         }
         // der Server kennt ihn nicht: Der bisherige gilt weiter
         let mut t = T::ready();
@@ -504,12 +543,12 @@ mod tests {
         assert_eq!(t.a.renew(&key('b')), Err(Why::Unreachable));
         t.says([status(401), Ok((304, String::new())), same()]);
         assert_eq!(t.a.look(), Ok(Changed::default()));
-        assert_eq!((t.on_disk().key, t.on_disk().candidate), (Some(Secret(key('a'))), None));
+        assert_eq!((t.on_disk().key, t.on_disk().candidates), (Some(Secret(key('a'))), vec![]));
         // und solange niemand antwortet, bleibt er liegen
         assert_eq!(t.a.renew(&key('c')), Err(Why::Unreachable));
         t.says([Err(NoAnswer::Network), Ok((304, String::new())), same()]);
         assert_eq!(t.a.look(), Ok(Changed::default()));
-        assert_eq!(t.on_disk().candidate.map(|c| c.key.0), Some(key('c')));
+        assert_eq!(t.waiting(), [key('c')]);
     }
 
     #[test]
@@ -517,12 +556,12 @@ mod tests {
         // ein anderes Gerät an einem anderen Server; der Dienst endet, während er ausprobiert
         for mut t in [T::new(), T::ready()] {
             let c = Candidate { server: "https://new.example.com".into(), key: Secret(key('b')), set_up: true };
-            t.a.keep(Kept { candidate: Some(c), ..t.a.kept().clone() }).unwrap();
+            t.a.keep(Kept { candidates: vec![c], ..t.a.kept().clone() }).unwrap();
             t.again();
             t.says([config(&wg(K2, "10.9.0.2"), "h7"), policy("user", "user")]);
             assert_eq!(t.a.look().map(|c| c.config), Ok(true));
             let k = t.on_disk();
-            assert_eq!((k.server.as_deref(), k.key, k.candidate), (Some("https://new.example.com"), Some(Secret(key('b'))), None));
+            assert_eq!((k.server.as_deref(), k.key, k.candidates), (Some("https://new.example.com"), Some(Secret(key('b'))), vec![]));
         }
     }
 
@@ -536,13 +575,62 @@ mod tests {
         assert_eq!(t.a.renew(&key('b')), Err(Why::OtherDevice));
         assert_eq!(t.on_disk(), before);
         // liegt so einer noch da, wird auch er nicht übernommen
-        t.a.keep(Kept { candidate: Some(Candidate { server: S.into(), key: Secret(key('b')), set_up: false }), ..before.clone() }).unwrap();
+        t.a.keep(Kept { candidates: vec![Candidate { server: S.into(), key: Secret(key('b')), set_up: false }], ..before.clone() }).unwrap();
         t.says([config(&wg(K2, "10.8.0.2"), "h9"), Ok((304, String::new())), same()]);
         assert_eq!(t.a.look(), Ok(Changed::default()));
         assert_eq!(t.on_disk(), before);
         // mit Administratorrechten geht es
         t.says([config(&wg(K2, "10.8.0.2"), "h9"), policy("user", "user")]);
         assert_eq!(t.a.set_up(S, &key('b')), Ok(()));
+    }
+
+    #[test]
+    fn a_key_that_may_be_valid_is_not_lost() {
+        // b gilt am Server schon, nur die Antwort ging verloren; dann kommt ein unbrauchbarer
+        let mut t = T::ready();
+        t.says([Err(NoAnswer::Network)]);
+        assert_eq!(t.a.renew(&key('b')), Err(Why::Unreachable));
+        t.says([status(401)]);
+        assert_eq!((t.a.renew(&key('c')), t.waiting()), (Err(Why::Refused), vec![key('b')]));
+        t.says([config(&wg(K1, "10.8.0.2"), "h1"), policy("user", "user")]);
+        assert!(t.a.look().is_ok());
+        assert_eq!((t.on_disk().key, t.waiting()), (Some(Secret(key('b'))), vec![]));
+
+        // angenommen, aber die Antwort versteht diese Fassung nicht, oder das Gerät ist gerade aus
+        let off = || Ok((503, r#"{"ok":false,"code":"device_disabled"}"#.to_string()));
+        for (says, why) in [
+            (vec![config(&wg(K1, "10.8.0.2"), "h1"), policy("new", "user")], Why::Answer),
+            (vec![config(&format!("{}New = 1\n", wg(K1, "10.8.0.2")), "h1")], Why::Answer),
+            (vec![off()], Why::Off),
+            (vec![status(403)], Why::Forbidden),
+        ] {
+            let mut t = T::ready();
+            t.says(says.iter().cloned());
+            assert_eq!((t.a.renew(&key('b')), t.waiting()), (Err(why), vec![key('b')]));
+            assert_eq!(t.on_disk().key, Some(Secret(key('a'))), "was gilt, gilt weiter");
+            // der alte gilt am Server nicht mehr: gesagt wird, woran es mit dem neuen liegt
+            t.says(says.into_iter().chain([status(401)]));
+            assert_eq!(t.a.look(), Err(why));
+            t.says([config(&wg(K1, "10.8.0.2"), "h1"), policy("required", "user")]);
+            assert_eq!(t.a.look(), Ok(Changed { config: false, policy: true }));
+            assert_eq!((t.on_disk().key, t.waiting()), (Some(Secret(key('b'))), vec![]));
+        }
+    }
+
+    #[test]
+    fn only_so_many_keys_wait() {
+        let mut t = T::ready();
+        for (i, c) in "bcdebf".chars().enumerate() {
+            t.says((0..9).map(|_| Err(NoAnswer::Network)));
+            assert_eq!(t.a.renew(&key(c)), Err(Why::Unreachable), "{i}");
+        }
+        assert_eq!(t.waiting(), [key('c'), key('d'), key('e'), key('b')], "der erste ist nicht verdrängt, f kam nicht mehr dazu");
+        // der Server antwortet wieder: der neueste zuerst, die ungültigen fallen weg
+        t.f.asked.lock().unwrap().clear();
+        t.says([status(401), status(401), config(&wg(K1, "10.8.0.2"), "h1"), policy("user", "user")]);
+        assert!(t.a.look().is_ok());
+        assert_eq!(t.asked().iter().map(|a| a.split(' ').nth(1).unwrap().to_string()).collect::<Vec<_>>(), ["gcs_b", "gcs_e", "gcs_d", "gcs_d"]);
+        assert_eq!((t.on_disk().key, t.waiting()), (Some(Secret(key('d'))), vec![]));
     }
 
     #[test]
