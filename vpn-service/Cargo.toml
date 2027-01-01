@@ -22,7 +22,7 @@ path = "src/bin/gc-vpn-probe.rs"
 required-features = ["test-probe"]
 
 [features]
-test-probe = []
+test-probe = ["windows/Win32_Security_Isolation"]
 
 [dependencies]
 serde = { version = "1", default-features = false, features = ["std"] }

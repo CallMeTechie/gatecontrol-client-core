@@ -22,13 +22,17 @@ und die vorige; sonst `{"ok":false,"code":"version","versions":[älteste, neuest
 
 | Auftrag | Antwort |
 |---|---|
-| `{"order":"status"}` | `{"ok":true,"vpn":{"state"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"at","order","program","you"}]}` |
-| `{"order":"connect"}` | `{"ok":true}` |
-| `{"order":"disconnect"}` | `{"ok":true}`; beendet ein laufendes Verbinden (dort `ended`) |
-| `{"order":"killswitch","on":true}` oder `false` | `{"ok":true}` |
+| `{"order":"status"}` | `{"ok":true,"vpn":{"state"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
+| `{"order":"connect"}` | `{"ok":true,"n"}` |
+| `{"order":"disconnect"}` | `{"ok":true,"n"}`; beendet ein laufendes Verbinden (dort `ended`) |
+| `{"order":"killswitch","on":true}` oder `false` | `{"ok":true,"n"}` |
 
-`recent` sind die letzten 20 Schaltvorgänge. `program` ist nur ein Hinweis, `you` heißt: dasselbe Konto. Schaltende Aufträge laufen
-nacheinander in der Reihenfolge des Eintreffens, `status` wartet nie.
+`recent` sind die letzten 20 Schaltvorgänge seit dem Start des Dienstes. `n` zählt sie und steht auch in der Antwort auf den
+Auftrag: So erkennt die App, ob sie selbst geschaltet hat. `you` heißt: dasselbe Konto. `program` ist nur ein Hinweis und bei
+anderen Konten leer; Zeichen, die man nicht sieht oder die die Schreibrichtung ändern, fehlen darin.
+
+Schaltende Aufträge laufen nacheinander in der Reihenfolge des Eintreffens, `status` wartet nie. Wer gewartet hat, wird vor dem
+Schalten noch einmal festgestellt. Hält der Dienst an, hört ein laufendes Verbinden auf, und was wartet, beginnt nicht mehr.
 
 Ablehnung: `{"ok":false,"code"}`, nie mit Texten von Windows, Pfaden oder Adressen.
 
@@ -36,12 +40,17 @@ Ablehnung: `{"ok":false,"code"}`, nie mit Texten von Windows, Pfaden oder Adress
 |---|---|---|
 | `invalid` | kein gültiger Auftrag | bleibt; bei der ersten Nachricht endet sie |
 | `too_long`, `version`, `account` | zu lange Zeile; andere Fassung; wer fragt, ist nicht festzustellen oder nicht zugelassen | endet |
-| `too_many` | zu viele Nachrichten (30 je Minute und Konto) oder Schaltvorgänge (10) | endet bei Nachrichten |
+| `too_many` | zu viele Nachrichten (30 je Minute und Konto, `status` eigens 240), Schaltvorgänge (10) oder Verbindungen | bleibt nur bei Schaltvorgängen |
+| `waiting` | von diesem Konto wartet schon ein Verbinden | bleibt |
 | `session` | geschaltet wird nur aus einer Sitzung, die gerade benutzt wird | bleibt |
 | `policy` | eine Richtlinie schreibt es vor, auch für Administratoren | bleibt |
 | `admin_needed` | „Ausschalten nur mit Administratorrechten“ ist an | bleibt |
-| `ended` | ein Trennen kam dazwischen | bleibt |
+| `ended` | ein Trennen kam dazwischen, oder der Dienst hält an | bleibt |
 | `not_set_up` | noch kein Zugang eingerichtet | bleibt |
 
-Je Konto höchstens 4 von 16 Verbindungen; eine fünfte schließt der Dienst sofort. Kommt 2 Sekunden lang keine ganze Zeile, schließt
+Trennen wird nie wegen einer Zahl abgelehnt. Es zählt für sich; ab dem 31. in einer Minute wartet jedes weitere eine Sekunde.
+
+Je Konto höchstens 4 von 16 Verbindungen. Eine fünfte ist nur zum Trennen: begrüßen, `disconnect`, und nach einer halben Sekunde ohne
+Zeile ist Schluss; jeder andere Auftrag endet mit `too_many`. Auch wenn alle Konten zusammen 15 belegen, bleibt so eine frei. Jede
+weitere schließt der Dienst sofort. Kommt 2 Sekunden lang keine ganze Zeile, schließt
 er auch.
