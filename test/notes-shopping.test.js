@@ -372,7 +372,7 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
         // it waits, nothing goes out and nothing is lost, until the person says so
         await now.shopping();
         await now.check();
-        assert.deepEqual([sent(), dropped, asks, now.unsent()], [0, [], [{ count: 2, was: who === 'unknown' ? '' : 'Max Muster', now: srv.state.user.name, why: { unknown: 'unknown', 'other name': 'name', 'other installation': 'installation', 'other installation and name': 'name', 'other number': 'installation' }[who] }], 2]);
+        assert.deepEqual([sent(), dropped, asks, now.unsent()], [0, [], [{ count: 2, was: who === 'unknown' ? '' : 'Max Muster', now: srv.state.user.name, why: { unknown: 'unknown', 'other name': 'name', 'other installation': 'installation', 'other installation and name': 'name', 'other number': 'number' }[who] }], 2]);
         now.answerLeft(running);
         if (!running) assert.deepEqual([dropped, now.unsent()], [[{ count: 2 }], 0]);
       }
