@@ -80,6 +80,7 @@ async function runNetsh(args) {
     );
     wrapped.cause = err;
     wrapped.code = err.code;
+    wrapped.killed = err.killed === true; // vielleicht hat es trotzdem gewirkt
     throw wrapped;
   }
 }
@@ -466,7 +467,10 @@ class KillSwitch {
       throw err;
     }
     for (const name of extra) {
-      try { await this._deleteRule(name); } catch (err) { this.log.warn(`Kill-switch: rule ${name} could not be deleted:`, err.message); }
+      try { await this._deleteRule(name); } catch (err) {
+        this.log.warn(`Kill-switch: rule ${name} could not be deleted:`, err.message);
+        if (err.killed) break;
+      }
     }
     await this._writeState({ blocking: true, complete: true });
     this.log.info('Kill-switch completed');
@@ -575,6 +579,8 @@ class KillSwitch {
 
   /** Aufräumen eines früheren Laufs ist gescheitert: Welche Profile sperren noch wegen ihm? Im Zweifel alle. */
   async _claim(state) {
+    // Auch nach dem Aufräumen gebraucht: Beim nächsten Ausschalten kommt zurück, was vorher galt.
+    if (state.savedPolicy) this._savedPolicy = state.savedPolicy;
     try {
       const current = await this._getCurrentPolicy();
       for (const p of PROFILES) if (blocksOut(current[p]) && !(state.savedPolicy && blocksOut(state.savedPolicy[p]))) this._blocked.add(p);
@@ -597,7 +603,7 @@ class KillSwitch {
     } else {
       ips = [endpoint.host];
     }
-    ips = [...new Set(ips)];
+    ips = [...new Set(ips)].sort(); // DNS nennt sie jedes Mal in anderer Reihenfolge
     if (ips.length === 0) throw new Error(`Kill-Switch: Endpoint ${endpoint.host} ohne IPv4-Adresse`);
     for (const ip of ips) {
       validateIp(ip);
@@ -641,6 +647,7 @@ class KillSwitch {
         await this._netsh(['advfirewall', 'set', `${profile}profile`, 'firewallpolicy', policy[profile]]);
         if (block) this._blocked.add(profile); else this._blocked.delete(profile);
       } catch (err) {
+        if (block && err.killed) this._blocked.add(profile);
         errors.push(`${profile}: ${err.message}`);
       }
     }
@@ -851,6 +858,8 @@ class KillSwitch {
       try {
         await this._deleteRule(name);
       } catch (err) {
+        // netsh antwortet nicht: nicht auf jede weitere Regel genauso lange warten
+        if (err.killed) throw new Error(`Firewall-Regeln konnten nicht entfernt werden: ${err.message}`, { cause: err });
         failures.push({ name, err });
       }
     }
