@@ -14,6 +14,7 @@ const { t, getLocale } = require('../i18n');
 const { validateWgConfig } = require('@callmetechie/gatecontrol-config-hash');
 const ApiClient = require('../services/api-client');
 const { normalizeCode, toServerOrigin, parseEnrollmentLink } = require('../utils/enrollment');
+const { removeConfig } = require('../utils/tunnel-config');
 const { openExternalSafely } = require('../utils/external-url');
 const { AppSignin } = require('../services/app-signin');
 const { signinErrorMessage, isDirectoryId } = require('../utils/app-signin');
@@ -380,6 +381,20 @@ function registerBaseHandlers(electronIpc, ctx) {
     }
   }
 
+  /**
+   * This PC belongs to `serverUrl` now. The configuration of another server goes: while the new one does not answer, a connect
+   * would take it and build the tunnel to the old one.
+   */
+  async function useServer(serverUrl, apiKey) {
+    const before = store.get('server.url');
+    store.set('server.url', serverUrl);
+    store.set('server.apiKey', apiKey);
+    apiClient.configure(serverUrl, apiKey);
+    getUpdater()?.configure(serverUrl, apiKey);
+    if (!before || (toServerOrigin(before) || before) === serverUrl || !wgConfigFile) return;
+    try { await removeConfig(wgConfigFile); } catch (err) { log.error(`The configuration of the server before is still there: ${err.message}`); }
+  }
+
   // Writes a (validated) WireGuard config and remembers where it lives.
   async function writeTunnelConfig(content) {
     await wgService.writeConfig(wgConfigFile, content);
@@ -476,10 +491,7 @@ function registerBaseHandlers(electronIpc, ctx) {
     }
 
     beforeServerChange();
-    store.set('server.url', serverUrl);
-    store.set('server.apiKey', data.token);
-    apiClient.configure(serverUrl, data.token);
-    getUpdater()?.configure(serverUrl, data.token);
+    await useServer(serverUrl, data.token);
 
     try {
       let peerId = data.peerId;
@@ -518,10 +530,7 @@ function registerBaseHandlers(electronIpc, ctx) {
     apiKey = apiKey.trim();
 
     beforeServerChange();
-    store.set('server.url', serverUrl);
-    store.set('server.apiKey', apiKey);
-    apiClient.configure(serverUrl, apiKey);
-    getUpdater()?.configure(serverUrl, apiKey);
+    await useServer(serverUrl, apiKey);
 
     try {
       await apiClient.ping();

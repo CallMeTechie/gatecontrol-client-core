@@ -18,9 +18,10 @@ function setup({ wanted = true, verify, maxRetries = 3, blocks = true, reconnect
   const world = { tunnel: false, blocks: false, wanted };
   let queue = Promise.resolve();
   const serial = (fn) => { const p = queue.then(fn); queue = p.catch(() => {}); return p; };
+  let refused = null; // what the firewall says instead of blocking
   const killSwitch = {
     wanted: () => world.wanted, enabled: () => world.blocks,
-    enable: () => serial(async () => { await at('block'); world.blocks = blocks; }),
+    enable: () => serial(async () => { await at('block'); if (refused) throw refused; world.blocks = blocks; }),
     disable: () => serial(async () => { await at('unblock'); world.blocks = false; }),
   };
   const tunnel = {
@@ -39,7 +40,7 @@ function setup({ wanted = true, verify, maxRetries = 3, blocks = true, reconnect
   };
   const disconnectSteps = async () => { await tunnel.disconnect(); await killSwitch.disable(); says.push('disconnected'); };
   const disconnect = () => flow.disconnect(disconnectSteps);
-  return { disconnectSteps, flow, seen, says, hold, world, fails, handlers, disconnect, connect: () => flow.connect(handlers), lost: async () => { if (!flow.busy) { const f = fails.splice(0); await flow.connect(handlers); fails.push(...f); says.length = 0; seen.length = 0; } return flow.reconnect(handlers); } };
+  return { refuse: (err) => { refused = err; }, disconnectSteps, flow, seen, says, hold, world, fails, handlers, disconnect, connect: () => flow.connect(handlers), lost: async () => { if (!flow.busy) { const f = fails.splice(0); await flow.connect(handlers); fails.push(...f); says.length = 0; seen.length = 0; } return flow.reconnect(handlers); } };
 }
 
 describe('connection flow', () => {
@@ -121,6 +122,22 @@ describe('connection flow', () => {
     const s = setup({ blocks: false });
     assert.equal(await s.connect(), false);
     assert.deepEqual([s.says, s.world.tunnel], [['failed kill_switch'], false]);
+
+    // it cannot be turned on: the same, whatever the firewall says
+    for (const at of ['before the tunnel', 'after it']) {
+      const e = setup({ wanted: at === 'before the tunnel' });
+      e.flow.disconnect(async () => {});
+      const refused = Object.assign(new Error('netsh: Zugriff verweigert'), { reason: 'firewall' });
+      const problems = [];
+      const connect = () => e.flow.connect({ ...e.handlers, failed: (err) => problems.push([err.code, err.reason, err.message, err.cause === refused]) });
+      e.refuse(refused);
+      const h = e.hold('tunnel');
+      const on = connect();
+      if (at === 'after it') { await h.arrived; e.world.wanted = true; }
+      h.release();
+      assert.equal(await on, false);
+      assert.deepEqual([problems, e.world.tunnel], [[['kill_switch', 'firewall', 'netsh: Zugriff verweigert', true]], false], at);
+    }
 
     const t = setup({ wanted: false }); // turned on while connecting
     const h = t.hold('tunnel');

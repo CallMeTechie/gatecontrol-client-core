@@ -38,7 +38,7 @@ function makeCtx(overrides = {}) {
     updater: { configure() {} },
     log: { info() {}, warn() {}, error() {} },
     connectTunnel() {}, disconnectTunnel() {}, toggleKillSwitch() {}, installUpdate() {}, getTunnelState() {},
-    wgConfigFile: 'wg.conf',
+    wgConfigFile: overrides.file || 'wg.conf',
     ...(overrides.media ? { media: overrides.media } : {}),
   };
   if (overrides.media) {
@@ -47,10 +47,62 @@ function makeCtx(overrides = {}) {
   }
   const ipcMain = { handle: (ch, fn) => { handlers[ch] = fn; }, on() {} };
   registerBaseHandlers(ipcMain, ctx);
-  return { handlers, stored, written, calls };
+  return { handlers, stored, written, calls, ctx };
 }
 
 const VALID_CONFIG = '[Interface]\nPrivateKey = x\n[Peer]\nPublicKey = y';
+
+describe('another server: its configuration is not taken over', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const fsp = fs.promises;
+  const KEY = { url: 'https://new.example.com', apiKey: 'gc_key' };
+
+  async function withFile(fn) {
+    const dir = await fsp.mkdtemp(path.join(require('node:os').tmpdir(), 'gc-server-'));
+    const file = path.join(dir, 'wg.conf');
+    await fsp.writeFile(file, 'OLD');
+    try { await fn(file, () => fs.existsSync(file)); } finally { await fsp.rm(dir, { recursive: true }); }
+  }
+
+  it('the local one goes, also when the new server does not answer', async () => {
+    for (const down of [false, true]) {
+      await withFile(async (file, there) => {
+        const { handlers, stored, ctx } = makeCtx({ file });
+        stored['server.url'] = 'https://old.example.com';
+        if (down) ctx.apiClient.ping = async () => { throw new Error('timeout'); };
+        assert.equal((await handlers['server:setup']({}, KEY)).success, !down);
+        assert.equal(there(), false);
+        assert.equal(stored['server.url'], KEY.url);
+      });
+    }
+  });
+
+  it('the same server again, or the first one: it stays', async () => {
+    for (const before of ['https://new.example.com', 'https://new.example.com/', undefined]) {
+      await withFile(async (file, there) => {
+        const { handlers, stored, ctx } = makeCtx({ file });
+        if (before) stored['server.url'] = before;
+        ctx.apiClient.ping = async () => { throw new Error('timeout'); };
+        await handlers['server:setup']({}, KEY);
+        assert.equal(there(), true, String(before));
+      });
+    }
+  });
+
+  it('a setup code without a configuration', async () => {
+    const original = ApiClient.redeemSetupCode;
+    ApiClient.redeemSetupCode = async () => ({ ok: true, token: 'gc_minted', peerId: 5, config: null });
+    try {
+      await withFile(async (file, there) => {
+        const { handlers, stored } = makeCtx({ file });
+        stored['server.url'] = 'https://old.example.com';
+        assert.equal((await handlers['server:setup']({}, { url: KEY.url, apiKey: 'ab12 cd34 ef56 7890' })).success, true);
+        assert.equal(there(), false);
+      });
+    } finally { ApiClient.redeemSetupCode = original; }
+  });
+});
 
 describe('server:setup with a setup code', () => {
   let original;

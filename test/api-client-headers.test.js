@@ -47,6 +47,20 @@ describe('ApiClient internal DNS', () => {
     assert.equal(old.internalDns, undefined);
   });
 
+  it('an answer of the server before is none any more', async () => {
+    const c = new ApiClient('https://old.example.com', 'k1', log, '1');
+    let answer;
+    const late = { get: () => new Promise((r) => { answer = () => r({ data: { config: 'OLD', hash: 'h', updated: true, internalDns: { domain: 'old' } } }); }) };
+    for (const ask of ['fetchConfig', 'checkConfigUpdate']) {
+      c.client = late;
+      const got = c[ask]().catch((err) => err.message);
+      c.configure('https://new.example.com', 'k2');
+      answer();
+      assert.equal(await got, ask === 'fetchConfig' ? 'The server was changed meanwhile' : null);
+      assert.deepEqual([c.configHash, c.internalDns], [null, undefined]);
+    }
+  });
+
   it('fetchConfig takes a shorter timeout for the connect (a local config can be used instead)', async () => {
     const c = new ApiClient('https://gate.example.com', 'gc_x', log, 7, {});
     const asked = [];

@@ -27,7 +27,8 @@
  *   run.check()               the same without waiting
  *
  * Connected with the kill switch wanted means: it blocks. It is turned on before the tunnel, looked at again afterwards (the
- * person may have turned it on meanwhile), and when it does not block the connect has failed (code 'kill_switch').
+ * person may have turned it on meanwhile). When it does not block, or cannot be turned on, the connect has failed (code
+ * 'kill_switch'; whether it blocks all the same says the kill switch itself).
  * failed(err, { aborted }) is never called for a run that disconnect() ended. aborted: the tunnel was taken away in another way;
  * that is no error to report and is not tried again.
  */
@@ -84,15 +85,21 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
     return run;
   }
 
+  const block = async () => {
+    try { await killSwitch.enable(); } catch (err) {
+      throw aborted(err) ? err : Object.assign(new Error(err.message), { code: 'kill_switch', reason: err.reason, cause: err });
+    }
+  };
+
   async function up(run) {
     // `wanted` is asked in the step itself: the person may have changed it a moment ago.
     // Restoring a connection: the configuration is the same, rules that are there stay.
-    await run.step(() => (killSwitch.wanted() && !(run.kind === 'reconnect' && killSwitch.enabled()) ? killSwitch.enable() : undefined));
+    await run.step(() => (killSwitch.wanted() && !(run.kind === 'reconnect' && killSwitch.enabled()) ? block() : undefined));
     try {
       await run.step(() => { isUp = false; return tunnel.connect(); }); // until here the tunnel before is still there
       // Not when restoring: without a network there is no answer, and the tunnel comes back by itself once there is one.
       if (verify && run.kind === 'connect' && !(await run.step(verify))) throw Object.assign(new Error('No WireGuard handshake'), { code: 'no_handshake' });
-      await run.step(() => (killSwitch.wanted() && !killSwitch.enabled() ? killSwitch.enable() : undefined));
+      await run.step(() => (killSwitch.wanted() && !killSwitch.enabled() ? block() : undefined));
       if (killSwitch.wanted() && !killSwitch.enabled()) throw Object.assign(new Error('The kill switch does not block'), { code: 'kill_switch' });
     } catch (err) {
       // not when somebody disconnected: that is done there

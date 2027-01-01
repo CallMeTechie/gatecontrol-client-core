@@ -159,10 +159,14 @@ class ApiClient {
     if (!this.peerId) throw new Error('Nicht registriert (keine Peer-ID)');
 
     // `timeout` (ms): shorter than the client's own while a local config can be used instead (the connect waits for it)
-    const { data } = await this.client.get('/api/v1/client/config', {
+    const asked = this.client;
+    const { data } = await asked.get('/api/v1/client/config', {
       params: { peerId: this.peerId },
       ...(Number.isFinite(timeout) && timeout > 0 ? { timeout } : {}),
     });
+
+    // set up at another server meanwhile: this is the answer of the one before
+    if (this.client !== asked) throw new Error('The server was changed meanwhile');
 
     if (data.config) {
       this.configHash = data.hash || null;
@@ -184,7 +188,9 @@ class ApiClient {
     try {
       const params = { peerId: this.peerId };
       if (this.configHash) params.hash = this.configHash;
-      const { data } = await this.client.get('/api/v1/client/config/check', { params });
+      const asked = this.client;
+      const { data } = await asked.get('/api/v1/client/config/check', { params });
+      if (this.client !== asked) return null; // the answer of a server this PC has left
 
       // Also with `updated: false` (GateControl >= 1.271): the zones can change while the config hash stays.
       if (data && Object.prototype.hasOwnProperty.call(data, 'internalDns')) this.internalDns = data.internalDns;
