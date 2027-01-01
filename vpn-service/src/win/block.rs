@@ -27,8 +27,12 @@ struct Who {
 }
 
 impl Who {
-    /// Der Treiber des Tunnels. Der Versuch vergleicht, woran man ihn erkennt: 'a' Programm, 'u' Konto, 'b' beides, sonst nichts.
+    /// Der Treiber des Tunnels. Der Versuch vergleicht, woran man ihn erkennt: 'a' Programm, 'u' Konto, 'b' beides, 's' der Dienst
+    /// (ihm gehört der Socket, den der Treiber benutzt), sonst nichts.
     fn kernel(how: u8) -> Result<Who, Failed> {
+        if how == b's' {
+            return Who::service();
+        }
         let system = Some("S-1-5-18".to_string());
         let mut w = Who::new("System", if matches!(how, b'u' | b'b') { system } else { None })?;
         w.any_app = !matches!(how, b'a' | b'b');
@@ -144,7 +148,7 @@ pub fn on(
     server: Option<(Ipv4Addr, u16)>,
     trial: Option<(u8, std::path::PathBuf)>,
 ) -> Result<(), Failed> {
-    let (mut kernel, mut service) = (Who::kernel(trial.as_ref().map_or(b'a', |t| t.0))?, Who::service()?);
+    let (mut kernel, mut service) = (Who::kernel(trial.as_ref().map_or(b's', |t| t.0))?, Who::service()?);
     let mut peer = trial.as_ref().filter(|t| t.1.is_absolute()).map(|t| Who::new(&t.1, None)).transpose()?;
     let e = Engine::open()?;
     let mut name: Vec<u16> = super::wide("GateControl VPN (Versuch)");

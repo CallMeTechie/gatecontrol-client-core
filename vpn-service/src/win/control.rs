@@ -18,6 +18,13 @@ pub fn reach() -> Result<(), Failed> {
     connect(std::net::SocketAddrV4::new(ip, port))
 }
 
+/// Ein Datagramm dorthin. Ob es ankommt, weiß nur die andere Seite.
+pub fn datagram(to: std::net::SocketAddrV4) -> std::io::Result<()> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    s.connect(to)?;
+    s.send(&[b'x'; 64]).map(|_| ())
+}
+
 pub fn connect(to: std::net::SocketAddrV4) -> Result<(), Failed> {
     match std::net::TcpStream::connect_timeout(&to.into(), std::time::Duration::from_secs(4)) {
         Ok(_) => Ok(()),

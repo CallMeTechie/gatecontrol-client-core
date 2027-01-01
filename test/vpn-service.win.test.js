@@ -9,7 +9,6 @@
 const { describe, it, before, beforeEach, after } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const dgram = require('node:dgram');
 const dns = require('node:dns').promises;
 const fs = require('node:fs');
 const http = require('node:http');
@@ -68,6 +67,7 @@ describe('service for the VPN (trial)', { skip }, () => {
   let peerProc;
   let peerExe;
   let tunnelAddress;
+  let peerSaid = '';
   let outside;
   const password = `${crypto.randomBytes(12).toString('hex')}aA1!`;
 
@@ -171,6 +171,7 @@ describe('service for the VPN (trial)', { skip }, () => {
       let out = '';
       proc.once('error', reject).once('exit', (code) => reject(new Error(`peer ended: ${code}`)));
       proc.stdout.on('data', (d) => {
+        if (verbose) peerSaid += d;
         if (verbose) process.stdout.write(String(d).replace(/^/gm, `${new Date().toISOString().slice(11, 23)} `));
         out += d;
         const m = /\{"port":(\d+)\}/.exec(out);
@@ -360,16 +361,17 @@ describe('service for the VPN (trial)', { skip }, () => {
     const server = `${outside}:443`;
     const byHand = () => Number(run(EXE, ['--reach', server]).trim());
     const port = () => Number(/^Endpoint = 127\.0\.0\.1:(\d+)$/m.exec(fs.readFileSync(path.join(DATA, 'tunnel.conf'), 'utf8'))[1]);
-    /** A datagram of this program to the other end: null, or why not. */
-    const datagram = () => new Promise((resolve) => {
-      const u = dgram.createSocket('udp4');
-      u.once('error', (e) => resolve(e.code));
-      u.send('x', port(), '127.0.0.1', (e) => { u.close(); resolve(e ? e.code : null); });
-    });
+    /** A datagram of the same file, started by hand, to the other end → [its error, did it arrive (the other end says so)] */
+    const datagram = async () => {
+      const seenBefore = peerSaid.length;
+      const code = Number(run(EXE, ['--udp', `127.0.0.1:${port()}`]).trim());
+      await sleep(1000);
+      return [code, /unknown type/.test(peerSaid.slice(seenBefore))];
+    };
     assert.equal(sc('sidtype', SERVICE, 'unrestricted').status, 0);
     fs.writeFileSync(path.join(DATA, 'server'), server);
     // The other end is on this machine, so what the machine says to itself is not allowed as a whole here (else every program
-    // would reach it). How is the driver of the tunnel recognised? n: not at all, a: program „System“, u: account SYSTEM, b: both
+    // would reach it). How is the driver of the tunnel recognised? n: not at all, a: program „System“, u: account SYSTEM, s: the service (the socket is its own)
     const trial = (how, peer = true) => fs.writeFileSync(path.join(DATA, 'trial'), `${how}${peer ? peerExe : ''}`);
     const seen = {};
     try {
@@ -377,11 +379,12 @@ describe('service for the VPN (trial)', { skip }, () => {
       assert.equal(await start(), null);
       assert.equal(order({ order: 'reach' }).reach, 0, 'the service, before');
       assert.equal(byHand(), 0, 'the same file by hand, before');
-      assert.equal(await datagram(), null, 'a datagram, before');
-      for (const [how, peer] of [['n', false], ['n', true], ['a', true], ['u', true], ['b', true]]) {
+      await newPeer({ verbose: true });
+      assert.deepEqual(await datagram(), [0, true], 'a datagram, before');
+      for (const [how, peer] of [['n', true], ['a', true], ['u', true], ['s', true], ['s', false]]) {
         await stop();
         clean();
-        await newPeer();
+        await newPeer({ verbose: true });
         trial(how, peer);
         assert.equal(await start(), null);
         const k = order({ order: 'killswitch', on: true });
@@ -389,9 +392,9 @@ describe('service for the VPN (trial)', { skip }, () => {
         // blocked first, then connected: the handshake itself has to get out
         const c = order({ order: 'connect' });
         assert.ok(c.ok, JSON.stringify(c));
-        seen[`${how}${peer ? '' : ', the other end not allowed'}`] = [await echoes(tunnelAddress, 12000), await datagram()];
+        seen[`${how}${peer ? '' : ', the other end not allowed'}`] = [await echoes(tunnelAddress, 12000), ...(await datagram())];
       }
-      result('the driver recognised by: [tunnel, another program to the same port]', seen);
+      result('the driver recognised by: [tunnel, error of another program to the same port, did it arrive]', seen);
       const r = order({ order: 'reach' });
       result('the service to the server', r.reach);
       assert.equal(r.reach, 0);
@@ -402,7 +405,7 @@ describe('service for the VPN (trial)', { skip }, () => {
       const person = Number(asPerson(EXE, `--reach ${server}`));
       result('… by the person', person);
       assert.equal(person, 10013);
-      assert.ok(['a', 'u', 'b'].some((how) => seen[how][0] === true && seen[how][1] === 'EACCES'), 'the other end only for the driver');
+      assert.ok(seen.s[0] === true && seen.s[2] === false, 'the other end only for the service and its driver');
     } finally {
       order({ order: 'killswitch', on: false });
       for (const f of ['server', 'trial']) fs.rmSync(path.join(DATA, f), { force: true });

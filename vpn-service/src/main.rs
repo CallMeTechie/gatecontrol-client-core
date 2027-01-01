@@ -16,6 +16,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--reach", to] => println!("{}", gc_vpn::win::control::connect(to.parse().expect("Adresse")).err().map_or(0, |f| f.1)),
+        ["--udp", to] => println!("{}", gc_vpn::win::control::datagram(to.parse().expect("Adresse")).err().map_or(0, |e| e.raw_os_error().unwrap_or(1))),
         ["--folder", dir] => match gc_vpn::win::folder::prepare(dir.as_ref()) {
             Ok(n) => println!("{n}"),
             Err(f) => println!("{} {}", f.0, f.1),
