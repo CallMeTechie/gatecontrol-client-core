@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 
 // KillSwitch constructor requires netsh (Windows only).
 // Test pure methods via prototype.
-const KillSwitch = require('../src/services/killswitch');
+const KillSwitch = require('../src/system/killswitch');
 const proto = KillSwitch.prototype;
 
 // ── _ipToNum / _numToIp ──────────────────────────────────────

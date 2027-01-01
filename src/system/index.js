@@ -24,8 +24,18 @@
  *     clear()                       → { ok }
  *     codes: off (the source has nothing) · failed
  *
+ *   system.killSwitch   nothing but the tunnel and the home network gets out; killswitch.js
+ *     enable()                      → { ok, enabled }
+ *     disable()                     → { ok, enabled }   the firewall as it was before
+ *     recover({ keep })             → { ok, enabled, result: 'none' | 'kept' | 'cleaned' }   what an earlier run left behind;
+ *                                     keep: take it over instead (the setting is on and the tunnel is up)
+ *     state()                       → { ok, enabled, active }   active: also left from an earlier run
+ *     codes: off (no configuration) · bad_config · endpoint (its name cannot be resolved) · firewall; with `detail`, a text
+ *     The app uses it through services/killswitch-control.js.
+ *
  * `source` is where an area gets what an order must not carry (addresses, names, configurations):
  *   names() → { internalDns, wgConfig } | null   (as utils/dns-rules.js rulesFor takes it; null: not connected)
+ *   config() → the text of the WireGuard configuration | null
  */
 
 const { rulesFor } = require('../utils/dns-rules');
@@ -80,6 +90,38 @@ function names(log, source, parts) {
   });
 }
 
+function killSwitch(log, edition, source, parts) {
+  // made when it is first needed: most of who asks for an area does not ask for this one
+  let made = null;
+  const service = () => {
+    if (!made) {
+      const KillSwitch = require('./killswitch');
+      made = new KillSwitch(log || { info() {}, warn() {}, error() {}, debug() {} }, { edition, ...parts });
+    }
+    return made;
+  };
+  const codes = ['off', 'bad_config', 'endpoint', 'firewall'];
+  const answer = (run) => async (ask) => {
+    const ks = service();
+    try {
+      const more = await run(ks, ask);
+      return { ok: true, enabled: ks.enabled, ...more };
+    } catch (err) {
+      return { ok: false, code: err.reason || 'firewall', detail: err.message, enabled: ks.enabled };
+    }
+  };
+  return area({
+    log,
+    name: 'killSwitch',
+    orders: {
+      enable: { codes, run: answer((ks) => ks.enable(async () => (source.config ? source.config() : null))) },
+      disable: { codes, run: answer((ks) => ks.disable()) },
+      recover: { takes: { keep: 'flag' }, codes, run: answer(async (ks, { keep }) => ({ result: await ks.recoverStaleState({ keepActive: keep }) })) },
+      state: { codes, run: answer(async (ks) => ({ active: await ks.isActive() })) },
+    },
+  });
+}
+
 /**
  * @param {object} [o]
  * @param {object} [o.log]
@@ -93,6 +135,7 @@ function createSystem({ log = null, edition = 'pro', exePath = process.execPath,
     lanRoute: lanRoute(log, parts.lanRoute),
     gatedrop: gatedrop(log, edition, exePath, parts.gatedrop),
     names: names(log, source, parts.names),
+    killSwitch: killSwitch(log, edition, source, parts.killSwitch),
   });
 }
 

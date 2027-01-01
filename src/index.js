@@ -11,6 +11,7 @@
 const WireGuardService = require('./services/wireguard-native');
 const ApiClient = require('./services/api-client');
 const KillSwitch = require('./services/killswitch');
+const KillSwitchControl = require('./services/killswitch-control');
 const editions = require('./services/editions');
 const RdpAllow = require('./services/rdp-allow');
 const RemoteHost = require('./services/remote-host');
@@ -143,6 +144,7 @@ module.exports = {
   WireGuardService,
   ApiClient,
   KillSwitch,
+  KillSwitchControl,
   editions,
   RdpAllow,
   RemoteHost,
