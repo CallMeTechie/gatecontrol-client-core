@@ -64,6 +64,7 @@
  * userIds }), 'unread' (total), 'outbox' ({ conversationId }),
  * 'read-local' ({ conversationId, upTo }) read on this device,
  * 'read-self' ({ conversationId, lastReadId }) read on another device,
+ * 'dropped' ({ count }: messages not sent when another server or token was set up; they are gone),
  * 'send-failed' ({ conversationId, clientId, error, source }),
  * 'feed' (status feed of 1.4.0), 'lists' (custom chat filters),
  * 'reminders' (own "remind me" list changed),
@@ -227,6 +228,7 @@ class MessengerService extends EventEmitter {
       this.emit('send-failed', { conversationId: entry.conversationId, clientId: entry.clientId, error, source: entry.body && entry.body.source, ...(entry.finding ? { finding: entry.finding } : {}) });
       this.emit('messages', { conversationId: entry.conversationId, reason: 'outbox' });
     });
+    this.outbox.on('dropped', (e) => this.emit('dropped', e));
     this.outbox.on('change', ({ conversationId }) => {
       this.emit('outbox', { conversationId });
       this.emit('messages', { conversationId, reason: 'outbox' });

@@ -181,6 +181,7 @@ const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 const { buildSearchablePdf, pagesText } = require('../utils/searchable-pdf');
+const { accountJob } = require('../utils/account-job');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -538,7 +539,7 @@ class DriveService extends EventEmitter {
     this._need();
     this._ensureScope();
     try {
-      return await fn();
+      return await accountJob(this.api, fn);
     } catch (err) {
       const e = err instanceof DriveError ? err : MessengerApi.toMessengerError(err);
       if (e.status === 404 && /^http_/.test(e.code)) this.check().catch(() => {});
@@ -2524,7 +2525,8 @@ class DriveService extends EventEmitter {
           if (job.cancelled) throw new DriveError('upload cancelled', { code: 'cancelled' });
           job.abort = new AbortController();
           try {
-            await this._runUpload(job);
+            // with the access it was asked for; another server or token meanwhile: nothing more goes out
+            await accountJob(this.api, () => this._runUpload(job), { anew: true });
           } finally {
             job.abort = null;
           }

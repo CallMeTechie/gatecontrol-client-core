@@ -75,6 +75,7 @@ const { isSafeExternalUrl } = require('../utils/external-url');
 const SC = require('../utils/scan');
 const { unsafeToOpen, visibleName, openForeign, openFolder, markInternet, markedStream } = require('../utils/foreign-file');
 const { userPath } = require('../utils/user-folders');
+const { accountJob } = require('../utils/account-job');
 
 const { GateDropError } = GateDropApi;
 
@@ -658,7 +659,9 @@ class GateDropService extends EventEmitter {
    *   the server; direct transfers and fallbacks continue in the background ('progress').
    *   The job ends with phase 'done' ({ via: 'direct' | 'server' }) or 'error' ({ code }).
    */
-  async send({ files = [], text = null, link = null, note = null, to, job = null } = {}) {
+  send(o) { return accountJob(this.api, () => this._send(o)); }
+
+  async _send({ files = [], text = null, link = null, note = null, to, job = null } = {}) {
     if (!this.available()) throw new GateDropError('GateDrop is not available', { code: 'unavailable' });
     const list = [];
     for (const id of Array.isArray(files) ? files : []) {
@@ -732,7 +735,7 @@ class GateDropService extends EventEmitter {
 
     const direct = list.length ? result.direct : [];
     if (direct.length) {
-      this._job(Promise.allSettled(direct.map((d) => this._sendDirect(d, list, result.id, upload, jobId, total, { local: localOk })))
+      this._job(Promise.allSettled(direct.map((d) => accountJob(this.api, () => this._sendDirect(d, list, result.id, upload, jobId, total, { local: localOk }))))
         .then((outcomes) => {
           this._inbox.delete('sent');
           this.emit('changed', { kind: 'sent' });

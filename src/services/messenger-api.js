@@ -25,6 +25,7 @@ const {
   BRIDGE_FLOWS, isBridgeNet, isBridgeId,
 } = require('../utils/messenger');
 const scan = require('../utils/scan');
+const { jobOf } = require('../utils/account-job');
 
 const JSON_TIMEOUT_MS = 15000;
 // POST bridges/:network/login/:process/:step waits at the server for the phone (up to 15 s per call).
@@ -135,11 +136,16 @@ class MessengerApi {
     this.persons = false;
   }
 
+  /** The access every request uses: in a job (utils/account-job.js) its own, compared right before each request. */
   _client() {
-    const c = this.apiClient && this.apiClient.client;
+    const job = jobOf(this.apiClient);
+    if (job && job.scope !== this.scope()) throw this.changed();
+    const c = job ? job.client : this.apiClient && this.apiClient.client;
     if (!c) throw new MessengerError('not configured', { code: 'not_configured' });
     return c;
   }
+
+  changed() { return new MessengerError('another server or token is set up', { code: 'server_changed' }); }
 
   /** The configured server (origin + token) — changes reset the caches. */
   scope() {

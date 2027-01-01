@@ -119,6 +119,7 @@ const { guessMime } = require('../utils/gatedrop');
 const { openFolder } = require('../utils/foreign-file');
 const SC = require('../utils/scan');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
+const { accountJob } = require('../utils/account-job');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -923,7 +924,10 @@ class DriveSync extends EventEmitter {
 
   // ── A run ────────────────────────────────────────────────
 
-  async _run(f, q) {
+  /** One pass belongs to the server and device it began with (utils/account-job.js). */
+  _run(f, q) { return accountJob(this.api, () => this._pass(f, q), { anew: true }); }
+
+  async _pass(f, q) {
     const rt = this._runtime(f.id);
     const blocked = this._blocked(f);
     if (blocked) {
@@ -979,7 +983,7 @@ class DriveSync extends EventEmitter {
       rt.state = ctx.noRoom ? 'waiting' : rt.failed ? 'error' : ctx.deferred ? 'syncing' : 'idle';
       rt.reason = ctx.noRoom ? 'disk_full' : rt.failed ? 'some_failed' : ctx.deferred ? 'settling' : null;
     } catch (err) {
-      if (err instanceof SyncStop) {
+      if (err instanceof SyncStop || (err && err.code === 'server_changed')) {
         const b = this._blocked(f) || { state: 'waiting', reason: err.message };
         rt.state = b.state;
         rt.reason = b.reason;

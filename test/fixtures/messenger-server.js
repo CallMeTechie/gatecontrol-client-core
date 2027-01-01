@@ -921,7 +921,8 @@ async function messengerServer({ me = 7, plugin = true, tab = true, people = nul
     const chans = !!(features && features.bridge_channels === true) && (q.channels === '1' || !!(body && typeof body === 'object' && body.channels === true));
     const isChan = (x) => !!(x.bridge && x.bridge.channel);
     if (a === 'conversations' && !b && m === 'GET') {
-      const since = q.since ? Date.parse(q.since) : null;
+      // as the plugin: it looks 10 s further back, a change of the same moment (or one still being stored then) is not missed
+      const since = q.since ? Date.parse(q.since) - 10000 : null;
       let list = [...state.convs.values()].filter((x) => (!since || x.updatedAt > since) && (!x.bridge || (bridged && state.msgs.get(x.id).length)) && !(chans && isChan(x))).map((x) => convView(x));
       const cl = chans && bridged ? [...state.convs.values()].filter((x) => isChan(x) && state.msgs.get(x.id).length).map((x) => convView(x)) : null;
       // 1.21: one entry per person (the lead's id), the other ways `folded`
