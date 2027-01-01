@@ -19,7 +19,7 @@ Module._resolveFilename = function (request, ...rest) {
 
 const ApiClient = require('../src/services/api-client');
 const { AppSignin, SigninError } = require('../src/services/app-signin');
-const { registerBaseHandlers, readSigninCredentials } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers, readSigninCredentials } = require('./fixtures/ipc');
 const i18n = require('../src/i18n');
 
 const SECRETS = ['Geheim-Passwort-1', '654321', 'AB12-CD34-EF56-7890', 'AB12CD34EF567890'];

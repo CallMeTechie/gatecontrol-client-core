@@ -15,7 +15,7 @@ Module._resolveFilename = function (request, ...rest) {
   return realResolve.call(this, request, ...rest);
 };
 
-const { registerBaseHandlers, CONFIG_WRITABLE_KEYS, NOTIFY_EVENTS } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers, CONFIG_WRITABLE_KEYS, NOTIFY_EVENTS } = require('./fixtures/ipc');
 const { performCleanShutdown } = require('../src/lifecycle/app-events');
 const NotificationCenter = require('../src/services/notification-center');
 const { createMemoryStore } = require('./fixtures/memory-store');
@@ -89,7 +89,7 @@ describe('notify IPC', () => {
     const custom = async () => 'custom';
     const { handlers, registered } = setup({ ctx: { skip: ['notify:test'], overrides: { 'notify:status': custom } } });
     assert.ok(!registered.includes('notify:test'));
-    assert.equal(handlers['notify:status'], custom);
+    return handlers['notify:status']({}).then((r) => assert.equal(r, 'custom'));
   });
 
   it('notify:list / notify:read / notify:action', async () => {

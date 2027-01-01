@@ -18,7 +18,7 @@ Module._resolveFilename = function (request, ...rest) {
   return realResolve.call(this, request, ...rest);
 };
 
-const { registerBaseHandlers } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers } = require('./fixtures/ipc');
 const { createMemoryStore } = require('./fixtures/memory-store');
 
 const log = { info() {}, warn() {}, error() {}, debug() {} };

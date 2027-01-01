@@ -16,7 +16,7 @@ Module._resolveFilename = function (request, ...rest) {
 
 const cp = require('../src/utils/client-policy');
 const ClientPolicyService = require('../src/services/client-policy');
-const { registerBaseHandlers, applyPolicyToStore } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers, applyPolicyToStore } = require('./fixtures/ipc');
 const ApiClient = require('../src/services/api-client');
 
 const silent = { info() {}, warn() {}, error() {}, debug() {} };

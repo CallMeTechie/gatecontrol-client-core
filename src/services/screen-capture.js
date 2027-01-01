@@ -18,6 +18,7 @@
  */
 
 const path = require('path');
+const { guardIpc } = require('../ipc/sender');
 const { EventEmitter } = require('events');
 const { fitSize } = require('../screen-share/h264');
 
@@ -83,7 +84,8 @@ class ScreenCapture extends EventEmitter {
     wc.setWindowOpenHandler(() => ({ action: 'deny' }));
     wc.on('will-navigate', (e) => e.preventDefault());
     this._ready = new Promise((resolve) => {
-      wc.ipc.on('gc-capture:event', (_e, m) => {
+      const ipc = guardIpc(wc.ipc, () => this.win, { log: this.log });
+      ipc.on('gc-capture:event', (_e, m) => {
         if (m && m.t === 'ready') { resolve(true); return; }
         this._event(m);
       });

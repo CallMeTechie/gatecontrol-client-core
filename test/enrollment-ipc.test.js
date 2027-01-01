@@ -15,7 +15,7 @@ Module._resolveFilename = function (request, ...rest) {
 };
 
 const ApiClient = require('../src/services/api-client');
-const { registerBaseHandlers } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers } = require('./fixtures/ipc');
 
 function makeCtx(overrides = {}) {
   const handlers = {};

@@ -23,7 +23,7 @@ Module._resolveFilename = function (request, ...rest) {
 const dns = require('../src/utils/dns-protect');
 const DnsProtectService = require('../src/services/dns-protect');
 const MessengerApi = require('../src/services/messenger-api');
-const { registerBaseHandlers } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers } = require('./fixtures/ipc');
 const de = require('../src/i18n/locales/de.json');
 const en = require('../src/i18n/locales/en.json');
 

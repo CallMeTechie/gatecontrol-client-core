@@ -20,7 +20,7 @@ Module._resolveFilename = function (request, ...rest) {
 };
 
 const VaultService = require('../src/services/vault');
-const { registerBaseHandlers } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers } = require('./fixtures/ipc');
 const { vaultServer } = require('./fixtures/vault-server');
 
 const log = { info() {}, warn() {}, debug() {}, error() {} };

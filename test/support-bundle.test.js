@@ -23,7 +23,7 @@ const { collectSupportBundle, readTail, MAX_LOG_LINES } = require('../src/suppor
 const { createSupportBundleSender } = require('../src/support/sender');
 const ApiClient = require('../src/services/api-client');
 const ConnectionMonitor = require('../src/services/connection-monitor');
-const { registerBaseHandlers } = require('../src/ipc/base-handlers');
+const { registerBaseHandlers } = require('./fixtures/ipc');
 const i18n = require('../src/i18n');
 
 const WG_KEY = 'yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=';
