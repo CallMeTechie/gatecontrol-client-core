@@ -71,6 +71,11 @@ function under(key, dirKey) {
 
 const depth = (rel) => (rel ? rel.split('/').length : 0);
 
+/** Is `rel` a path inside the folder ('A/B/c.txt')? */
+function isInside(rel) {
+  return typeof rel === 'string' && rel.length > 0 && rel.length <= 4096 && !/[\\:\0]/.test(rel) && rel.split('/').every((x) => x && x !== '.' && x !== '..');
+}
+
 // ── What is left out ───────────────────────────────────────
 
 const TEMP_NAMES = new Set(['thumbs.db', 'desktop.ini', '.ds_store', 'ehthumbs.db', 'ehthumbs_vista.db']);
@@ -672,6 +677,7 @@ module.exports = {
   baseName,
   joinRel,
   under,
+  isInside,
   isTempName,
   excluded,
   conflictName,

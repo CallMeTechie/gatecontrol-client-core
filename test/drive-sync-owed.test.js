@@ -243,6 +243,90 @@ describe('"Rückgängig machen" that ends halfway', () => {
   });
 });
 
+describe('held back after "Rückgängig machen"', () => {
+  const bad = (env) => [...env.srv.state.media.values()].filter((m) => String(m.data).startsWith('schlecht')).length;
+  /** fn() while the files whose name matches cannot be read. */
+  async function unreadable(re, fn) {
+    const real = fs.promises.stat;
+    fs.promises.stat = async (p, ...a) => { if (re.test(path.basename(String(p)))) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); return real(p, ...a); };
+    try { await fn(); } finally { fs.promises.stat = real; }
+  }
+
+  it('a copy that cannot be read for a while stays held back, also over a restart', async () => {
+    const env = await setup();
+    write(env.root, 'g1.txt', 'schlecht');
+    env.sync._onGuard({ locked: false, decided: 'undo' });
+    await env.sync.idle();
+    assert.equal(env.sync.status().folders[0].held, 1);
+    await unreadable(/Konflikt/, () => env.run({}));
+    await env.again();
+    await env.run({});
+    assert.deepEqual([env.sync.status().folders[0].held, bad(env)], [1, 0]);
+  });
+
+  it('a file that could not be read when it was noted is held back later', async () => {
+    const env = await setup();
+    write(env.root, 'neu.txt', 'schlecht neu');
+    await unreadable(/^neu/, async () => { env.sync._onGuard({ locked: false, decided: 'undo' }); await env.sync.idle(); });
+    await env.again();
+    await env.run({});
+    assert.deepEqual([env.sync.status().folders[0].held, bad(env), env.node('neu.txt')], [1, 0, null]);
+    write(env.root, 'neu.txt', 'von der Person geaendert');
+    await env.run({});
+    assert.ok(env.node('neu.txt'));
+  });
+
+  it('one that is gone in Drive meanwhile, and not to be read now', async () => {
+    const env = await setup();
+    write(env.root, 'g1.txt', 'schlecht');
+    const mend = env.breakAfter(0, { code: 'network' });
+    const real = fs.promises.rename;
+    fs.promises.rename = async (a, b) => { if (path.basename(a) === 'g1.txt') throw Object.assign(new Error('open'), { code: 'EBUSY' }); return real(a, b); };
+    try { env.sync._onGuard({ locked: false, decided: 'undo' }); await env.sync.idle(); } finally { fs.promises.rename = real; }
+    mend();
+    env.srv.mutate.remove(env.node('g1.txt').id);
+    await unreadable(/^g1\.txt/, () => env.run({}));
+    await env.run({});
+    assert.deepEqual([env.owed(), env.sync.status().folders[0].held, bad(env), read(env.root, 'g1.txt')], [[], 1, 0, 'schlecht']);
+  });
+});
+
+describe('the stored state', () => {
+  it('paths are those inside the folder', async () => {
+    const env = await setup();
+    const outside = tmpDir('owed-outside-');
+    write(outside, 'fremd.txt', 'fremd');
+    const rel = path.relative(env.root, outside).split(path.sep).join('/');
+    const g1 = env.node('g1.txt');
+    env.sync.stop();
+    for (const o of [
+      { path: 'g1.txt', pc: `${rel}/fremd.txt`, aside: `${rel}/weg.txt` }, { path: 'g1.txt', pc: 'g1.txt', aside: '../weg.txt' }, { path: 'g1.txt', pc: outside, aside: null },
+      { path: 'g1.txt', pc: '..\\fremd.txt', aside: null }, { path: 'g1.txt', pc: 'C:/fremd.txt', aside: null }, { path: `${rel}/fremd.txt`, pc: 'g1.txt', aside: null },
+    ]) {
+      env.patch((s) => { s.owed = { [o.path.toLowerCase()]: { ...o, dir: false, undo: true, nodeId: g1.id, rev: 0, size: 1, mtime: 1, sha256: null } }; s.base['../x.txt'] = { ...s.base['g1.txt'], path: '../x.txt' }; });
+      await env.again();
+      assert.deepEqual(await env.run({}), ['idle', null], JSON.stringify(o));
+      assert.deepEqual([fs.readdirSync(outside), read(outside, 'fremd.txt'), env.inDrive(), env.here()], [['fremd.txt'], 'fremd', 12, 12]);
+    }
+    assert.throws(() => env.sync._abs({ root: env.root }, '../x'), (e) => e.code === 'invalid');
+  });
+
+  it('of an older version: files missing at the first run are asked about once', async () => {
+    const env = await setup();
+    env.patch((s) => { delete s.place; });
+    await env.again();
+    fs.rmSync(path.join(env.root, 'g1.txt'));
+    assert.deepEqual(await env.run({}), ['confirm', 'mass_delete']);
+    assert.equal(env.inDrive(), 12);
+    env.sync.confirmDeletes(env.id, 'apply');
+    await env.sync.idle();
+    assert.equal(env.inDrive(), 11);
+    fs.rmSync(path.join(env.root, 'g2.txt'));
+    assert.deepEqual(await env.run({}), ['idle', null]);
+    assert.equal(env.inDrive(), 10);
+  });
+});
+
 describe('missing is not deleted', () => {
   it('a file that cannot be read now', async () => {
     const env = await setup();
