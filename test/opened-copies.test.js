@@ -11,7 +11,7 @@ test('the copies go after a while, by vault or all at once; what a program holds
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gc-copies-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const copies = new OpenedCopies({ dir: () => path.join(root, 'vault'), keepMs: 60000, retryMs: 30000 });
+  const copies = new OpenedCopies({ place: () => [root, 'vault'], keepMs: 60000, retryMs: 30000 });
   copies.removeAll(); // no folder yet
   const make = (of) => { const d = copies.folder(); fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, 'x.txt'), 'x'); if (of) copies.keep(d, of); return d; };
   const there = () => fs.readdirSync(path.join(root, 'vault')).length;

@@ -247,7 +247,7 @@ describe('Drive 1.11: the vault lock (Windows Hello)', () => {
     svc.vaultLockNow();
     assert.throws(() => svc.vault.encryptName(vid, 'x', cur), (e) => e.code === 'vault_locked');
     assert.ok(cur.tk.every((b) => b === 0), 'the key bytes are wiped');
-    assert.deepEqual(fs.readdirSync(path.join(tmp, 'vault')), [], 'the copy is gone at once');
+    assert.equal(fs.existsSync(path.join(tmp, 'vault')), false, 'the copy is gone at once');
   });
 
   it('locked, asleep or stopped while a file is being opened or open: it is not opened, no copy stays', async () => {
@@ -260,7 +260,7 @@ describe('Drive 1.11: the vault lock (Windows Hello)', () => {
     await svc.upload(made.node.id, [path.join(src, 'Beleg.txt')]);
     await until(() => svc.transfers().some((t) => t.state === 'done'));
     const file = (await svc.folder(made.node.id)).items[0];
-    const copies = () => fs.readdirSync(path.join(tmp, 'vault'));
+    const copies = () => { try { return fs.readdirSync(path.join(tmp, 'vault')); } catch { return []; } };
     const fetch = svc._vaultFetch.bind(svc);
     svc._vaultFetch = async (...args) => {
       const r = await fetch(...args); // decrypted, not opened yet
@@ -274,7 +274,21 @@ describe('Drive 1.11: the vault lock (Windows Hello)', () => {
     await assert.rejects(svc.fileCopy(file.id), (e) => e.code === 'vault_locked');
     assert.deepEqual([opened.length, copies()], [0, []]);
 
+    // locked at any moment of the loading, also when it is open again at once: always „locked“
     svc._vaultFetch = fetch;
+    for (const when of ['content', 'downloadTo']) {
+      for (const again of [false, true]) {
+        await svc.vaultUnlock();
+        const real = svc.api[when].bind(svc.api);
+        svc.api[when] = async (...args) => { const r = await real(...args); svc.vaultLockNow(); if (again) await svc.vaultUnlock(); return r; };
+        for (const act of ['open', 'fileCopy']) {
+          await svc.vaultUnlock();
+          await assert.rejects(svc[act](file.id), (e) => e.code === 'vault_locked', `${when} ${again} ${act}`);
+        }
+        svc.api[when] = real;
+        assert.deepEqual([opened.length, copies()], [0, []]);
+      }
+    }
     for (const end of [() => pm.emit('suspend'), () => svc.stop()]) {
       await svc.vaultUnlock();
       const o = await svc.open(file.id);
@@ -298,8 +312,10 @@ describe('Drive 1.11: the vault lock (Windows Hello)', () => {
     assert.ok(fs.existsSync(o.path));
     assert.equal(svc.vaultCopies.size, 1, 'tried again later');
     svc.stop();
+    assert.ok(fs.existsSync(o.path));
     held.mock.restore();
-    await until(() => !fs.existsSync(path.join(tmp, 'vault')));
+    svc.start();
+    assert.equal(fs.existsSync(path.join(tmp, 'vault')), false, 'the next start');
   });
 
   it('refused, not set up, policy: the reason, no keys; remote / no provider: unavailable', async () => {
