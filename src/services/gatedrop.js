@@ -322,6 +322,7 @@ class GateDropService extends EventEmitter {
       sink: async (meta) => {
         if (run.ended) throw new GateDropError('another server or token is set up', { code: 'server_changed' });
         const target = await this._sink(meta);
+        target.stream.on('error', () => {}); // end() may come before anybody reads from it
         const abort = async () => { run.open.delete(target); await target.abort(); };
         if (run.ended) { await abort(); throw new GateDropError('another server or token is set up', { code: 'server_changed' }); }
         run.open.add(target);
@@ -1701,9 +1702,9 @@ class GateDropService extends EventEmitter {
     return { ok: true };
   }
 
-  copyText(text) {
+  async copyText(text) {
     if (typeof text !== 'string' || !text || text.length > gd.MAX_TEXT + 2048) throw new GateDropError('invalid text', { code: 'invalid' });
-    if (this.clipboard && typeof this.clipboard.writeText === 'function') this.clipboard.writeText(text);
+    if (this.clipboard && typeof this.clipboard.writeText === 'function') await this.clipboard.writeText(text); // Electron ≥ 44: a Promise
     return { ok: true };
   }
 
@@ -1736,7 +1737,7 @@ class GateDropService extends EventEmitter {
     const run = async () => {
       if (a.type === 'folder') await this.openFolder();
       else if (a.type === 'show') this.showItem(a.path);
-      else if (a.type === 'copy') this.copyText(a.text);
+      else if (a.type === 'copy') await this.copyText(a.text);
       else if (a.type === 'open') await this.openLink(a.url);
       if (a.sendId && a.type !== 'copy') await this._ack(a.sendId);
     };

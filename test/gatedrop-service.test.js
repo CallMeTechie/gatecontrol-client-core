@@ -272,7 +272,7 @@ describe('GateDropService', () => {
     cleanup.push(() => srv.close());
     const copied = [];
     const { svc, center } = await setup(srv, { nc: true });
-    svc.clipboard = { writeText: (t) => copied.push(t) };
+    svc.clipboard = { writeText: async (t) => { copied.push(t); } }; // as Electron ≥ 44
     const send = srv.addSend({ from: { name: 'Anna' }, text: 'Code: 4711' });
     const entry = center.handleNotification({ seq: 9, id: 90, kind: 'data', topic: 'plugin:gatecontrol-gatedrop:received', title: '', silent: true, data: { gatedrop: { send: send.id } } });
     await svc.idle();
@@ -284,6 +284,9 @@ describe('GateDropService', () => {
     center.handleProtocolUrl(`gatecontrol-pro://notify/action?t=${nonce}`);
     await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(copied, ['Code: 4711']);
+    svc.clipboard = { writeText: async () => { throw new Error('busy'); } };
+    await assert.rejects(svc.copyText('x'), /busy/, 'not said to be copied');
+    await assert.rejects(svc.copyText(''), (e) => e.code === 'invalid');
 
     // A visible push during quiet hours (`silent`): kept in the inbox, no toast at all.
     const quiet = srv.addSend({ from: { name: 'Lena' }, text: 'psst' });

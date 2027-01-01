@@ -442,6 +442,21 @@ function remoteByPath(tree, rootId) {
 const sameFile = (a, b) => !!a && !!b && a.size === b.size && a.mtime === b.mtime;
 const remoteSame = (b, r) => !!b && !!r && b.nodeId === r.nodeId && b.rev === r.rev;
 
+/**
+ * Drive is on an older state (a backup put back): what of `base` still holds on both sides. The rest is compared anew, by
+ * content, as on a first run: nothing is missing then, so nothing is deleted, and two versions both stay.
+ */
+function stillAgreed(base, local, remote) {
+  const out = {};
+  for (const [k, e] of Object.entries(base)) {
+    const l = local.get(k);
+    const r = remote.get(k);
+    if (!l || !r || l.dir !== e.dir || r.dir !== e.dir) continue;
+    if (e.dir || (sameFile(l, e) && !!e.sha256 && e.sha256 === r.sha256)) out[k] = { ...e, nodeId: r.nodeId, rev: r.rev };
+  }
+  return out;
+}
+
 /** Rewrites the keys of `base` below `fromKey` to below `toPath` (after a move) → new base. */
 function rebase(base, fromKey, toPath) {
   const out = {};
@@ -718,6 +733,7 @@ module.exports = {
   dropSubtree,
   applyChanges,
   remoteByPath,
+  stillAgreed,
   rebase,
   planMoves,
   plan,

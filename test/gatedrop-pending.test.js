@@ -410,6 +410,23 @@ describe('GateDrop pending – entries', () => {
     }
   });
 
+  it('another access right when a file is opened, before anybody reads its stream: no error without a listener', async () => {
+    const srv = await gatedropServer();
+    cleanup.push(() => srv.close());
+    const { svc, downloads } = await setup(srv);
+    const loose = [];
+    const onLoose = (err) => loose.push(err.message);
+    process.prependListener('uncaughtException', onLoose);
+    cleanup.push(() => process.removeListener('uncaughtException', onLoose));
+    const run = svc._directRun({ mode: 'pull', transferId: 'a'.repeat(24), items: [{ index: 0 }] });
+    const target = await run.sink({ index: 0, name: 'a.jpg', bytes: 1 });
+    run.end();
+    await new Promise((r) => { target.stream.once('close', r); });
+    await wait(10);
+    await target.abort();
+    assert.deepEqual([loose, files(downloads)], [[], []]);
+  });
+
   it('the app ended while a file was on its way: the next start removes exactly what it had begun', async () => {
     const srv = await gatedropServer();
     cleanup.push(() => srv.close());

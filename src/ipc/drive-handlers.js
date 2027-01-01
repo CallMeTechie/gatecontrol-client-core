@@ -163,6 +163,7 @@
  *   drive:sync:run        ({ id? }) → { ok }                    a run now (all folders without id)
  *   drive:sync:deletes    ({ id, decision: 'apply' | 'restore', both?, sum? }) → status
  *   drive:sync:suspect    ({ id, decision: 'upload' | 'keep' }) → status   the answer to "ungewöhnliche Änderungen"
+ *   drive:sync:older      ({ id, decision: 'go' | 'keep' }) → status   the answer to "Drive is on an older state"
  *   drive:sync:open       ({ id }) → { ok }                     the folder in the Explorer
  *   drive:sync:continue   ({ id, area? }) → { ok } | { ok: false, code: 'target_other' | 'changed' }   "Weiter sichern" with a new access
  *                         ('unsure'), or into the area its folder in Drive was moved to ('moved_area', area: moved.areaId)
@@ -579,6 +580,7 @@ function registerDriveHandlers(handle, { drive: s, sync = null, maps = null, str
     handle('drive:sync:continue', wrap(async (a) => (isFolderId(a.id) && (a.area === undefined || a.area === null || areaIdOf(a.area)) ? sync.continueFolder(a.id, { area: a.area || null }) : invalid())));
     handle('drive:sync:open', wrap(async (a) => (isFolderId(a.id) ? sync.openFolder(a.id) : invalid())));
     handle('drive:sync:suspect', wrap(async (a) => (isFolderId(a.id) && (a.decision === 'upload' || a.decision === 'keep') ? sync.confirmSuspect(a.id, a.decision) : invalid())));
+    handle('drive:sync:older', wrap(async (a) => (isFolderId(a.id) && (a.decision === 'go' || a.decision === 'keep') ? sync.confirmOlder(a.id, a.decision) : invalid())));
   }
 
   const send = (channel, payload) => {
