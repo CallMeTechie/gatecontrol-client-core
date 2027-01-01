@@ -79,7 +79,7 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
-      - run: node --test --test-concurrency=1 test/killswitch.win.test.js
+      - run: node --test --test-concurrency=1 test/killswitch.win.test.js test/rdp-session.win.test.js
         timeout-minutes: 8
         env:
           GC_KS_REAL: '1'

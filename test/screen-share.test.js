@@ -227,6 +227,30 @@ test('capture: displays in physical pixels, the main one first to share, start w
   await assert.rejects(p2, (e) => e.code === 'encoder_unavailable');
 });
 
+test('capture: stopped while it starts: nothing is captured, and the next start is its own', async () => {
+  for (const at of ['window', 'sources', 'started']) {
+    const f = fakeElectron();
+    let go;
+    const gate = new Promise((r) => { go = r; });
+    const { getSources } = f.electron.desktopCapturer;
+    if (at === 'sources') f.electron.desktopCapturer.getSources = async () => { await gate; return getSources(); };
+    const cap = new ScreenCapture({ electron: f.electron });
+    const p = cap.start(1);
+    const failed = assert.rejects(p, (e) => ['stopped', 'capture_failed'].includes(e.code));
+    if (at !== 'window') for (let i = 0; i < 5; i++) await tick();
+    cap.stop();
+    go();
+    await failed;
+    for (let i = 0; i < 5; i++) await tick();
+    assert.deepEqual([at, f.sent.at(-1).t, f.sent.filter((m) => m.t === 'start').length, cap.current], [at, 'stop', at === 'started' ? 1 : 0, null]);
+    f.electron.desktopCapturer.getSources = getSources;
+    const next = cap.start(1);
+    for (let i = 0; i < 5; i++) await tick();
+    f.emit({ t: 'started', width: 1728, height: 1080 });
+    assert.equal((await next).width, 1728);
+  }
+});
+
 // ─── The sender of gc-screen.v1 (fake WebSocket) ───
 
 class FakeWS {

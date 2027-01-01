@@ -353,3 +353,99 @@ test('api: the access is another one with another token, and the person comes fr
   assert.match(server, /^[0-9a-f]{16}$/);
   assert.deepEqual([who, asked], [{ installation: 'c'.repeat(32), user: 3, name: 'Marc' }, [['GET', '/api/v1/client/me/profile']]]);
 });
+
+test('a rule that cannot be closed: the PC goes on, it is said and tried again until it is gone', async () => {
+  for (const how of ['throws', 'null']) {
+    const api = fakeApi();
+    const fw = fakeFirewall();
+    const { close, closeAll } = fw;
+    const timers = [];
+    const host = new RemoteHost({ api, firewall: fw, info: info(), name: 'PC-MARC', store: memStore(), setTimer: (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; }, clearTimer: (t) => { t.cleared = true; } });
+    await host.start(true);
+    await settled();
+    await host._signal({ type: 'remote.firewall.open', sessionKey: KEY, allow: '10.8.0.5', port: 3389, until: new Date(Date.now() + 60000).toISOString() });
+    fw.close = async () => { throw new Error('no'); };
+    fw.closeAll = async () => { if (how === 'throws') throw new Error('no'); return null; };
+    api.access = () => 'b';
+    const s = await host.resetForNewServer();
+    assert.deepEqual([how, s.enabled, s.status, s.sessions, s.stillOpen, fw.rules.size], [how, true, 'ready', 0, true, 1]);
+    const again = () => host._timers.get('close');
+    const waited = [];
+    for (let i = 0; i < 3; i++) { const t = again(); waited.push(t.ms); t.fn(); await settled(); await settled(); }
+    assert.deepEqual([waited, host.status().stillOpen], [[5000, 15000, 30000], true]);
+    // not even switching off says it is done
+    await host.disable();
+    assert.deepEqual([host.status().status, host.status().stillOpen], ['off', true]);
+    Object.assign(fw, { close, closeAll });
+    api.calls.length = 0;
+    again().fn();
+    await settled();
+    await settled();
+    assert.deepEqual([host.status().stillOpen, fw.rules.size, api.calls, host._timers.has('close')], [false, 0, [], false]); // the server of now hears nothing
+  }
+});
+
+test('a session over whose rule could not be closed: reported as closed only when it is', async () => {
+  const api = fakeApi();
+  const fw = fakeFirewall();
+  const { close } = fw;
+  const timers = [];
+  const host = new RemoteHost({ api, firewall: fw, info: info(), name: 'PC-MARC', setTimer: (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; }, clearTimer: () => {} });
+  await host.start(true);
+  await host._signal({ type: 'remote.firewall.open', sessionKey: KEY, allow: '10.8.0.5', port: 3389, until: new Date(Date.now() + 60000).toISOString() });
+  fw.close = async () => { throw new Error('no'); };
+  api.calls.length = 0;
+  await host._signal({ type: 'remote.firewall.close', sessionKey: KEY });
+  assert.deepEqual([api.calls.map((c) => c[0]), host.status().stillOpen], [['code'], true]);
+  fw.close = close;
+  timers.find((t) => t.ms === 5000).fn();
+  await settled();
+  await settled();
+  assert.deepEqual([api.calls.at(-1), host.status().stillOpen], [['report', KEY, 'closed', undefined], false]);
+});
+
+test('another access while the registration of the one before is on its way: it changes nothing any more', async () => {
+  const api = fakeApi();
+  const fw = fakeFirewall();
+  const host = new RemoteHost({ api, firewall: fw, info: info(), name: 'PC-MARC', store: memStore(), setTimer: (fn, ms) => ({ fn, ms }), clearTimer: () => {} });
+  let n = 0;
+  let go;
+  fw.builtInOpen = () => (++n === 1 ? new Promise((r) => { go = r; }) : Promise.resolve(true));
+  const first = host.start(true);
+  for (let i = 0; i < 5; i++) await settled();
+  api.access = () => 'b';
+  api.register = async () => ({ host: { deviceId: 222, shareMode: 'open', allowOpen: false, state: 'ready' } });
+  const s = await host.resetForNewServer();
+  api.calls.length = 0;
+  go(false);
+  await first;
+  await settled();
+  assert.deepEqual([s.deviceId, host.status().deviceId, host.status().shareMode, host.status().builtInOpen, api.calls], [222, 222, 'open', true, []]);
+});
+
+test('app exit: the rules go, also one that is just being opened', async () => {
+  const fw = fakeFirewall();
+  const host = new RemoteHost({ api: fakeApi(), firewall: fw, info: info(), name: 'PC-MARC', pause: () => settled(), setTimer: (fn, ms) => ({ fn, ms }), clearTimer: () => {} });
+  await host.start(true);
+  await host._signal({ type: 'remote.firewall.open', sessionKey: KEY, allow: '10.8.0.5', port: 3389, until: new Date(Date.now() + 60000).toISOString() });
+  const { open } = fw;
+  let go;
+  const gate = new Promise((r) => { go = r; });
+  fw.open = async (...a) => { await gate; return open(...a); };
+  host._signal({ type: 'remote.firewall.open', sessionKey: `${KEY}2`, allow: '10.8.0.5', port: 3389, until: new Date(Date.now() + 60000).toISOString() });
+  await settled();
+  assert.equal(host.holdsRules, true);
+  const quit = host.stop();
+  await settled();
+  go();
+  await quit;
+  assert.equal(fw.rules.size, 0);
+});
+
+test('session firewall: a rule that is still there is no closed one', async () => {
+  const no = () => Object.assign(new Error('netsh'), { code: 1 });
+  const fw = (there) => new RdpSessionFirewall({ netsh: async (a) => { if (a[2] === 'delete' || !there) throw no(); return { stdout: '' }; }, powershell: async () => ({ stdout: 'left\n' }) });
+  await fw(false).close(KEY);
+  await assert.rejects(fw(true).close(KEY), /still there/);
+  assert.equal(await fw(true).closeAll(), null);
+});

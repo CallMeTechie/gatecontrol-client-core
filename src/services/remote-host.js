@@ -29,6 +29,7 @@
  * ended it.
  *
  * status: 'off' | 'starting' | 'ready' | 'rdp_off' | 'home' | 'no_right' | 'unavailable' | 'offline' | 'error'
+ * stillOpen: a rule could not be closed; it is tried again until it is gone
  * screen: { enabled, status: 'off' | 'ready' | 'unavailable', session: ScreenShare.status() | null }
  * Events: 'state' (status()), 'request' ({ requestId, from: { userId, name }, mode, via, kind, expiresAt } | null),
  *   'switchedOff' ({ rdp, screen }: these were on for somebody else, or that is not certain, see resetForNewServer())
@@ -44,6 +45,8 @@ const SIGNAL_TOPIC = 'plugin:gatecontrol-remote:remote_signal';
 const OWNER_KEY = 'remote.owner';
 const WHO_TRIES = 6;
 const WHO_PAUSE_MS = 5000;
+const CLOSE_AGAIN_MS = [5000, 15000, 30000, 60000, 300000]; // the last one from then on
+const QUIT_MS = 5000;
 const HEARTBEAT_MS = 60000;
 const REQUEST_MS = 30000;
 const MAX_RULE_MS = 8 * 3600000;
@@ -84,6 +87,10 @@ class RemoteHost extends EventEmitter {
     this._clear = clearTimer;
     this._timers = new Map(); // beat | code | request → timer
     this._rules = new Map(); // sessionKey → { allow, untilTimer }
+    this._open = new Map(); // what could not be closed: sessionKey → is it reported when it is (an access, or null)
+    this._openAll = false; // the same of rules nobody knows the key of
+    this._closeTry = 0;
+    this._opening = 0;
     this._state = { enabled: false, status: 'off', deviceId: null, shareMode: 'code', allowOpen: true, code: null, codeExpiresAt: null, request: null, sessions: 0, builtInOpen: null, edition: null, error: null,
       rdpAvailable: null, screenEnabled: false, screenStatus: 'off' };
     this._seq = 0;
@@ -100,7 +107,7 @@ class RemoteHost extends EventEmitter {
   status() {
     const s = this._state;
     return { enabled: s.enabled, status: s.status, deviceId: s.deviceId, shareMode: s.shareMode, allowOpen: s.allowOpen, code: s.code, codeExpiresAt: s.codeExpiresAt,
-      request: s.request ? { ...s.request } : null, sessions: this._rules.size, builtInOpen: s.builtInOpen, edition: s.edition, error: s.error, rdpAvailable: s.rdpAvailable,
+      request: s.request ? { ...s.request } : null, sessions: this._rules.size, stillOpen: this._open.size > 0 || this._openAll, builtInOpen: s.builtInOpen, edition: s.edition, error: s.error, rdpAvailable: s.rdpAvailable,
       screen: { supported: !!this.screenShare, enabled: s.screenEnabled, status: s.screenStatus, session: this.screenShare ? this.screenShare.status() : null } };
   }
 
@@ -123,7 +130,7 @@ class RemoteHost extends EventEmitter {
 
   /** App start: clean up the rules, then register when a switch is on (screen: "Bildschirm teilen", stage 7). */
   async start(enabled, screen = false) {
-    await this.firewall.closeAll();
+    await this._closeAll();
     this._state.screenEnabled = screen === true && !!this.screenShare;
     this._state.enabled = enabled === true;
     if (this._wanted()) {
@@ -169,7 +176,7 @@ class RemoteHost extends EventEmitter {
       // Windows Home with only "Remote Desktop erlauben": nothing to offer (the app shows "Bildschirm teilen");
       // a PC registered for its screen before signs off
       if (this._state.deviceId) {
-        for (const k of [...this._timers.keys()]) this._timer(k, null);
+        for (const k of [...this._timers.keys()]) if (k !== 'close') this._timer(k, null);
         this._update({ deviceId: null, code: null, codeExpiresAt: null });
         try { await this.api.unregister(); } catch (err) { this.log.warn('Remote host: sign-off failed:', err && err.code); }
       }
@@ -189,15 +196,18 @@ class RemoteHost extends EventEmitter {
       return this._failed(err, true);
     }
     if (seq !== this._seq) return this.status();
+    const builtInOpen = rdpOn ? await Promise.resolve(this.firewall.builtInOpen()).catch(() => null) : null;
+    if (seq !== this._seq) return this.status();
     const h = (r && r.host) || {};
     const fresh = !this._state.deviceId || this._state.deviceId !== (h.deviceId || null);
     // a plugin before 1.5 does not know the screen of a PC (no `screen` in the answer)
     const screenOk = screenOn && !!(h.screen && h.screen.view === true);
     this._update({ deviceId: h.deviceId || null, shareMode: h.shareMode === 'open' ? 'open' : 'code', allowOpen: h.allowOpen !== false,
-      status: rdpOn && h.state === 'rdp_off' ? 'rdp_off' : 'ready', builtInOpen: rdpOn ? await this.firewall.builtInOpen() : null,
+      status: rdpOn && h.state === 'rdp_off' ? 'rdp_off' : 'ready', builtInOpen,
       screenStatus: screenOn ? (screenOk ? 'ready' : 'unavailable') : 'off' });
     if (rdpOn) await this._restoreRules();
     else for (const key of [...this._rules.keys()]) await this._closeRule(key, false);
+    if (seq !== this._seq) return this.status();
     if (fresh || !this._state.code) await this.newCode();
     this._timer('beat', HEARTBEAT_MS, () => this.heartbeat());
     return this.status();
@@ -223,7 +233,7 @@ class RemoteHost extends EventEmitter {
     if (this._state.screenEnabled && this.screenShare) {
       if (this._state.request && this._state.request.kind !== 'screen') this._endRequest(false);
       for (const key of [...this._rules.keys()]) await this._closeRule(key, false);
-      await this.firewall.closeAll();
+      await this._closeAll();
       return this._register();
     }
     return this._signOff();
@@ -233,12 +243,12 @@ class RemoteHost extends EventEmitter {
   async _signOff() {
     this._seq++;
     if (this.screenShare && this.screenShare.busy) this.screenShare.stop('switched_off');
-    for (const k of [...this._timers.keys()]) this._timer(k, null);
+    for (const k of [...this._timers.keys()]) if (k !== 'close') this._timer(k, null);
     const wasRegistered = !!this._state.deviceId && this._state.status !== 'unavailable';
     this._update({ enabled: false, screenEnabled: false, screenStatus: 'off', status: 'off', code: null, codeExpiresAt: null, request: null, deviceId: null, error: null });
     this.emit('request', null);
     for (const key of [...this._rules.keys()]) await this._closeRule(key, false);
-    await this.firewall.closeAll();
+    await this._closeAll();
     if (wasRegistered) { try { await this.api.unregister(); } catch (err) { this.log.warn('Remote host: sign-off failed:', err && err.code); } }
     return this.status();
   }
@@ -251,13 +261,13 @@ class RemoteHost extends EventEmitter {
   async resetForNewServer() {
     this._access++;
     this._seq++;
-    for (const k of [...this._timers.keys()]) this._timer(k, null);
+    for (const k of [...this._timers.keys()]) if (k !== 'close') this._timer(k, null);
     this._screenRequest = null;
     this._update({ deviceId: null, status: this._wanted() ? 'starting' : 'off', screenStatus: 'off', shareMode: 'code', allowOpen: true, code: null, codeExpiresAt: null, request: null, error: null });
     this.emit('request', null);
     if (this.screenShare && this.screenShare.busy) this.screenShare.stop('switched_off');
     for (const key of [...this._rules.keys()]) await this._closeRule(key, false);
-    await this.firewall.closeAll();
+    await this._closeAll();
     return this._wanted() ? this._decide() : this.status();
   }
 
@@ -502,8 +512,9 @@ class RemoteHost extends EventEmitter {
     }
     const same = this._sameAccess();
     try {
-      await this.firewall.open(key, d.allow, 3389);
-      if (!same()) { await this.firewall.close(key).catch(() => {}); return; }
+      this._opening++;
+      try { await this.firewall.open(key, d.allow, 3389); } finally { this._opening--; }
+      if (!same()) { await this._close(key, null); return; }
     } catch (err) {
       if (!same()) return;
       this.log.warn('Remote host: rule not opened:', err && err.message);
@@ -524,13 +535,59 @@ class RemoteHost extends EventEmitter {
     const r = this._rules.get(key);
     if (r && r.timer) this._clear(r.timer);
     this._rules.delete(key);
-    await this.firewall.close(key).catch(() => {});
+    const same = this._sameAccess();
+    const closed = await this._close(key, report ? this._access : null);
     this._update({});
-    if (report) {
-      await this.api.firewallReport(key, 'closed').catch(() => {});
+    if (report && same()) {
+      if (closed) await this.api.firewallReport(key, 'closed').catch(() => {});
       // the session is over: a new code
-      await this.newCode();
+      if (same()) await this.newCode();
     }
+  }
+
+  /** → is the rule gone? If not it is tried again until it is, and status() says `stillOpen`. */
+  async _close(key, report) {
+    try {
+      await this.firewall.close(key);
+      this._open.delete(key);
+      return true;
+    } catch (err) {
+      this.log.warn('Remote host: a rule could not be closed:', err && err.message);
+      this._open.set(key, report);
+      this._closeAgain();
+      return false;
+    }
+  }
+
+  /** Every rule of the sessions. null or an error: one may still be there. */
+  async _closeAll() {
+    const n = await Promise.resolve().then(() => this.firewall.closeAll()).catch((err) => {
+      if (err && err.code === 'unsupported') return 0; // there are none here
+      this.log.warn('Remote host: the rules could not be closed:', err && err.message);
+      return null;
+    });
+    if (typeof n === 'number') this._open.clear();
+    this._openAll = typeof n !== 'number';
+    if (this._openAll) this._closeAgain();
+    this._update({});
+    return !this._openAll;
+  }
+
+  _closeAgain() {
+    if (this._timers.has('close')) return;
+    const ms = CLOSE_AGAIN_MS[Math.min(this._closeTry++, CLOSE_AGAIN_MS.length - 1)];
+    this._timer('close', ms, () => { this._tryClose().catch((err) => this.log.warn('Remote host:', err && err.message)); });
+  }
+
+  async _tryClose() {
+    for (const [key, access] of [...this._open]) {
+      if (this._rules.has(key)) { this._open.delete(key); continue; } // in use again
+      if (await this._close(key, access) && access === this._access) await this.api.firewallReport(key, 'closed').catch(() => {});
+    }
+    // all at once only while no session needs its rule
+    if (this._openAll) { if (this._rules.size) this._closeAgain(); else await this._closeAll(); }
+    if (!this._open.size && !this._openAll) this._closeTry = 0;
+    this._update({});
   }
 
   /** After a start of the app: the rules the plugin still wants (the app removed all of them first). */
@@ -542,12 +599,28 @@ class RemoteHost extends EventEmitter {
     for (const x of list) await this._openRule(x);
   }
 
+  /** App exit: the screen ends at once; → resolves when the rules are gone too (or after QUIT_MS). */
   stop() {
     if (this.screenShare && this.screenShare.busy) this.screenShare.stop('switched_off');
+    const open = this.holdsRules;
+    this._access++;
+    this._seq++;
     for (const k of [...this._timers.keys()]) this._timer(k, null);
     for (const r of this._rules.values()) if (r.timer) this._clear(r.timer);
     if (this._offPush) this._offPush();
+    if (!open) return Promise.resolve();
+    const quit = new Promise((r) => { const timer = setTimeout(r, QUIT_MS); if (timer.unref) timer.unref(); });
+    const all = async () => {
+      await Promise.resolve().then(() => this.firewall.closeAll()).catch(() => null);
+      if (!this._opening) return;
+      while (this._opening) await this.pause(50); // one that was just being opened
+      await Promise.resolve().then(() => this.firewall.closeAll()).catch(() => null);
+    };
+    return Promise.race([all(), quit]).then(() => {});
   }
+
+  /** Is a rule open, being opened or not closed yet? */
+  get holdsRules() { return this._rules.size > 0 || this._opening > 0 || this._open.size > 0 || this._openAll; }
 }
 
 RemoteHost.SIGNAL_TOPIC = SIGNAL_TOPIC;

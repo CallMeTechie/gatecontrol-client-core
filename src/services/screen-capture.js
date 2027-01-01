@@ -44,6 +44,7 @@ class ScreenCapture extends EventEmitter {
     this._ready = null;
     this._pending = null; // the start that waits for 'started'
     this.current = null; // { display, width, height }
+    this._run = 0; // a start that was stopped or replaced meanwhile goes no further
   }
 
   /** The displays, in Electron's order; the rectangle in physical pixels of the virtual desktop. */
@@ -127,8 +128,12 @@ class ScreenCapture extends EventEmitter {
     const list = this.displays();
     const display = list.find((d) => d.i === i) || list.find((d) => d.primary) || list[0];
     if (!display) throw Object.assign(new Error('no display'), { code: 'capture_failed' });
+    const run = ++this._run;
+    const live = () => { if (run !== this._run) throw Object.assign(new Error('stopped'), { code: 'stopped' }); };
     await this._window();
+    live();
     const sources = await this.electron.desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+    live();
     const src = sources.find((s) => String(s.display_id) === display.id) || sources[display.i] || null;
     if (!src) throw Object.assign(new Error('no source'), { code: 'capture_failed' });
     const size = fitSize(display.w, display.h);
@@ -140,6 +145,7 @@ class ScreenCapture extends EventEmitter {
     });
     this._send({ t: 'start', sourceId: src.id, width: size.width, height: size.height, fps, bitrate });
     const m = await started;
+    live();
     this.current = { display, width: m.width | 0, height: m.height | 0 };
     return { display, width: m.width | 0, height: m.height | 0, codec: m.codec || null, hardware: m.hardware || null };
   }
@@ -149,6 +155,7 @@ class ScreenCapture extends EventEmitter {
   setBitrate(bitrate) { this._send({ t: 'bitrate', bitrate }); }
 
   stop() {
+    this._run++;
     this.current = null;
     if (this._pending) { const p = this._pending; this._pending = null; p.reject(Object.assign(new Error('stopped'), { code: 'capture_failed' })); }
     this._send({ t: 'stop' });
