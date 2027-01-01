@@ -574,7 +574,7 @@ describe('NotesService: moving over', () => {
     assert.match(pack.body, /\| Tag \| Ziel \|/);
     // the protected note: only ciphertext on the server, readable here
     const secret = [...srv.state.notes.values()].find((n) => n.titleCipher && n.notebookId === vaultEv.vault.notebookId);
-    assert.ok(secret && !JSON.stringify(secret).includes('4711'));
+    assert.ok(secret && !JSON.stringify(secret).includes('**4711**'));
     assert.deepEqual([(await svc.note(secret.id)).note.title, (await svc.note(secret.id)).note.body], ['Versicherungen', 'Police **4711**']);
     // again: every note once (per ref)
     events.length = 0;

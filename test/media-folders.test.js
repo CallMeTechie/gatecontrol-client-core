@@ -270,8 +270,10 @@ describe('MediaService: a share\'s films, series and folders', () => {
   });
   afterEach(async () => { await media.close(); fs.rmSync(dir, { recursive: true, force: true }); });
 
+  // long enough that the random token in an address does not contain it by chance
+  const PASSWORD = 'kennwort-nur-im-test';
   async function addSmb() {
-    return (await media.addShare({ kind: 'smb', address: '\\\\192.168.1.20\\filme', user: 'kino', password: 'pw' })).source;
+    return (await media.addShare({ kind: 'smb', address: '\\\\192.168.1.20\\filme', user: 'kino', password: PASSWORD })).source;
   }
 
   it('rows, grids, series and search take the share\'s id; pictures through gcmedia://image/', async () => {
@@ -400,7 +402,7 @@ describe('MediaService: a share\'s films, series and folders', () => {
     assert.equal(cmd, 'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe');
     assert.match(args[0], /^http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{24}\/Kobaltnacht%20\(2025\)\.mkv$/);
     assert.equal(args[1], ':meta-title=Kobaltnacht');
-    assert.ok(!args.join(' ').includes('pw'), 'no access in the arguments');
+    assert.ok(!args.join(' ').includes(PASSWORD), 'no access in the arguments');
     const u = new URL(args[0]);
     const get = (headers = {}, target = u.pathname) => new Promise((resolve, reject) => {
       const req = http.request({ host: '127.0.0.1', port: u.port, path: target, headers }, (res) => {
