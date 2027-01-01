@@ -490,6 +490,9 @@ describe('Vault: the server does not know the account any more', () => {
     const NEW = 'Neues-Passwort-Kanu-3';
     await tablet.changePassword({ current: PW, password: NEW });
     await marc.sync();
+    marc.dialog = { showSaveDialog: async () => ({ canceled: true }) };
+    await assert.rejects(marc.exportEncrypted(PW), code('password_changed'));
+    await assert.rejects(marc.exportEncrypted(NEW), code('cancelled'));
     drop();
     await marc.sync().catch(() => {});
     await assert.rejects(marc.restoreAccount(PW), code('password_changed'));

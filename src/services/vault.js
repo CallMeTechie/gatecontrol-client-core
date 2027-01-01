@@ -3380,11 +3380,11 @@ class VaultService extends EventEmitter {
     if (typeof password !== 'string' || !password) throw fail('invalid');
     if (!this.dialog || typeof this.dialog.showSaveDialog !== 'function') throw fail('unsupported');
     await this._ready;
-    const ok = [this._state.account, this._state.kept].some((a) => {
-      if (!a) return false;
-      try { vc.wipe(vc.unlock(a, password)); return true; } catch { return false; }
-    });
-    if (!ok) throw fail('wrong_password');
+    try {
+      this._anyRecord(this._state.account, (a) => vc.wipe(vc.unlock(a, password)), { older: true });
+    } catch {
+      throw fail(this._newerThanKept(password) ? 'password_changed' : 'wrong_password');
+    }
     const names = new Map(this._views.map((x) => [x.vault.id, x.name || '']));
     const entries = this._entries.filter((e) => !e.trashed).map((e) => ({ vaultName: names.get(e.vaultId) || '', data: e.data }));
     if (!entries.length) throw fail('empty');
