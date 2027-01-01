@@ -3,10 +3,10 @@
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("gc-vpn-service {}", env!("CARGO_PKG_VERSION"));
-        return;
+    } else {
+        #[cfg(windows)]
+        service::dispatch();
     }
-    #[cfg(windows)]
-    service::dispatch();
 }
 
 #[cfg(windows)]

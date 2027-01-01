@@ -121,8 +121,8 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     const [{ opened, open }] = await held;
     assert.ok(opened > 4 && open <= 4, `${opened} opened, ${open} stay open`);
 
-    const many = await asPerson('ask', ...Array(40).fill(order('status')));
-    assert.equal(many.filter((a) => a.ok).length, 30, 'with the first message');
+    const many = await asPerson('ask', ...Array(40).fill('x')); // short: Windows takes 1024 characters for another account
+    assert.deepEqual(many.slice(0, 30), [hello, ...Array(29).fill(refused('invalid'))], 'refused ones count too');
     assert.deepEqual([many[30], many[31].closed], [refused('too_many'), true]);
     assert.equal(admin('ask', order('status'))[1].ok, true);
   });
