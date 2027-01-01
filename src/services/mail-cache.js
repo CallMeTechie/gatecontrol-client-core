@@ -96,9 +96,13 @@ class MailCache {
 
   /**
    * What `fn` asks for and keeps belongs to the account of now. When that has changed (or the cache was cleared) before an
-   * answer arrives, it is not kept, and the cache of the other account is not read: { code: 'server_changed' }.
+   * answer arrives, it is not kept, and the cache of the other account is not read: { code: 'server_changed' }. Inside of
+   * another run() it goes on for that account (and ends when it is gone); `anew`: for the one of now all the same.
    */
-  run(fn) { return this._asked.run(this._who, fn); }
+  run(fn, { anew = false } = {}) {
+    if (!anew) this._now();
+    return this._asked.run(this._who, fn);
+  }
 
   /** Inside of run(): has the account changed since? */
   get stale() { const who = this._asked.getStore(); return !!who && who !== this._who; }
@@ -118,6 +122,10 @@ class MailCache {
     this._scope = s;
     this._who = {};
     this._index = null;
+    this._dirty = false;
+    this._pimDirty = false;
+    this._dirtyMessages.clear();
+    this._dirtyPhotos.clear();
     this._messages.clear();
     this._loading = null;
     this._pim = null;
@@ -175,30 +183,36 @@ class MailCache {
   async flush() {
     clearTimeout(this._timer);
     this._timer = null;
+    // both taken now: another account may be there while this is written
+    const jobs = [this._takePim(), this._takeMails()];
     if (this._clearing) await this._cleared();
-    await this._flushPim();
-    if (!this._dirty || !this._index || !this._disk()) return;
+    for (const write of jobs) if (write) await write();
+  }
+
+  _takeMails() {
+    if (!this._dirty || !this._index || !this._disk()) return null;
     const dir = this._folder();
-    if (!dir) return;
+    if (!dir) return null;
     this._dirty = false;
-    // taken now: another account may be there while this is written
     const index = this._index;
     const all = [...this._dirtyMessages].map((id) => [id, this._messages.get(id)]);
     this._dirtyMessages.clear();
     const clears = this._clears;
-    try {
-      await fs.promises.mkdir(dir, { recursive: true });
-      for (const [id, m] of all) {
+    return async () => {
+      try {
+        await fs.promises.mkdir(dir, { recursive: true });
+        for (const [id, m] of all) {
+          if (clears !== this._clears) return;
+          const file = path.join(dir, `m-${id}.bin`);
+          if (m) await this._write(file, m);
+          else await fs.promises.rm(file, { force: true });
+        }
         if (clears !== this._clears) return;
-        const file = path.join(dir, `m-${id}.bin`);
-        if (m) await this._write(file, m);
-        else await fs.promises.rm(file, { force: true });
+        await this._write(path.join(dir, 'index.bin'), index);
+      } catch (err) {
+        this.log.warn(`Mail cache not written: ${err.code || err.message}`);
       }
-      if (clears !== this._clears) return;
-      await this._write(path.join(dir, 'index.bin'), index);
-    } catch (err) {
-      this.log.warn(`Mail cache not written: ${err.code || err.message}`);
-    }
+    };
   }
 
   // ── me / folders ─────────────────────────────────────────
@@ -352,29 +366,30 @@ class MailCache {
     this._schedule();
   }
 
-  async _flushPim() {
-    if (!this._pimDirty || !this._pim || !this._disk()) return;
+  _takePim() {
+    if (!this._pimDirty || !this._pim || !this._disk()) return null;
     const dir = this._folder();
-    if (!dir) return;
+    if (!dir) return null;
     this._pimDirty = false;
-    // taken now: another scope (setScope) may start while this is written
     const pim = this._pim;
     const photos = [...this._dirtyPhotos].map((id) => [id, pim.photos[id] ? this._photos.get(id) : null]);
     this._dirtyPhotos.clear();
     const clears = this._clears;
-    try {
-      await fs.promises.mkdir(dir, { recursive: true });
-      for (const [id, ph] of photos) {
+    return async () => {
+      try {
+        await fs.promises.mkdir(dir, { recursive: true });
+        for (const [id, ph] of photos) {
+          if (clears !== this._clears) return;
+          const file = path.join(dir, `ph-${id}.bin`);
+          if (ph) await this._write(file, ph);
+          else await fs.promises.rm(file, { force: true });
+        }
         if (clears !== this._clears) return;
-        const file = path.join(dir, `ph-${id}.bin`);
-        if (ph) await this._write(file, ph);
-        else await fs.promises.rm(file, { force: true });
+        await this._write(path.join(dir, 'pim.bin'), pim);
+      } catch (err) {
+        this.log.warn(`Mail calendar / contacts cache not written: ${err.code || err.message}`);
       }
-      if (clears !== this._clears) return;
-      await this._write(path.join(dir, 'pim.bin'), pim);
-    } catch (err) {
-      this.log.warn(`Mail calendar / contacts cache not written: ${err.code || err.message}`);
-    }
+    };
   }
 
   async getCalendars() { return (await this._loadPim()).calendars; }

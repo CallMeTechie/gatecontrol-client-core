@@ -493,6 +493,67 @@ describe('MailService', () => {
     assert.deepEqual(await c.getFolders(), [{ id: 1 }]);
   });
 
+  it('a merge taken back, the contacts and the last writes stay with the account before; the check goes on', async () => {
+    const dir = path.join(tmpDir('mail-cache-'), 'mail-cache');
+    const { svc, apiClient } = await setup({}, { cacheDir: dir, protect: fakeProtect() });
+    const wait = () => { let go; const gate = new Promise((r) => { go = r; }); return [gate, go]; };
+    const other = () => { apiClient.apiKey += 'x'; svc._ensureScope(); };
+    await svc.check();
+
+    // "Rückgängig" answered after the change
+    let [gate, go] = wait();
+    svc.api.undoMerge = async () => { await gate; return { card: { id: 7, name: 'x' }, unlinked: [], restored: [] }; };
+    const undo = assert.rejects(svc.undoMerge(901), (e) => e.code === 'server_changed');
+    await new Promise((r) => { setImmediate(r); });
+    other();
+    go();
+    await undo;
+    assert.equal(await svc.cache.getCard(7), null);
+
+    // the contacts of the new one do not wait for those of the one before
+    const cards = svc.api.cards.bind(svc.api);
+    [gate, go] = wait();
+    svc.api.cards = async (...x) => { const r = await cards(...x); await gate; return r; };
+    const before = assert.rejects(svc._syncCards(), (e) => e.code === 'server_changed');
+    await new Promise((r) => { setTimeout(r, 50); });
+    svc.api.cards = cards;
+    svc._filling.add('inbox');
+    other();
+    assert.equal(svc._filling.size, 0);
+    const mine = svc._syncCards();
+    go();
+    await before;
+    assert.ok((await mine).items.length > 0);
+
+    // a change shortly before is still written, into the folder of its account, and nothing of the new one goes with it
+    const keyA = svc._scope;
+    await svc.cache.putMessage({ id: 5, date: 1, html: 'A' });
+    other();
+    const keyB = svc._scope;
+    await svc.cache.putMessage({ id: 5, date: 1, html: 'B' });
+    await svc.cache.flush();
+    await until(() => fs.readdirSync(dir).length >= 2);
+    for (const [scope, html] of [[keyA, 'A'], [keyB, 'B']]) {
+      const c = new MailCache({ dir: () => dir, protect: fakeProtect() });
+      c.setScope(scope);
+      await until(async () => (await c.getMessage(5))?.html === html || (c._index = null, c._loading = null, false));
+    }
+
+    // somebody else notices the change while availability is asked
+    const plugin = svc.api.plugin.bind(svc.api);
+    [gate, go] = wait();
+    svc.api.plugin = async () => { await gate; return null; };
+    const old = svc.check();
+    svc.api.plugin = plugin;
+    svc._setState({ state: 'error' });
+    other();
+    assert.ok(svc._checking);
+    await svc._checking;
+    go();
+    await old;
+    assert.equal(svc.status().state, 'available');
+  });
+
   it('asked for availability for the account before: the new one is asked on its own', async () => {
     const { svc } = await setup({});
     const plugin = svc.api.plugin.bind(svc.api);

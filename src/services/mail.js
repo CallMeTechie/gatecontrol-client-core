@@ -318,7 +318,7 @@ class MailService extends EventEmitter {
   check() {
     this._ensureScope();
     if (this._checking) return this._checking;
-    const p = this.cache.run(() => this._check()).finally(() => { if (this._checking === p) this._checking = null; });
+    const p = this.cache.run(() => this._check(), { anew: true }).finally(() => { if (this._checking === p) this._checking = null; });
     this._checking = p;
     return p;
   }
@@ -397,6 +397,7 @@ class MailService extends EventEmitter {
     if (s === this._scope) return;
     this._scope = s;
     this._turn += 1;
+    const asking = !!this._checking;
     this._checking = null;
     this._me = null;
     this._pictures.clear();
@@ -404,6 +405,8 @@ class MailService extends EventEmitter {
     this._avatars.clear();
     this._resetPim();
     this.cache.setScope(s);
+    // the check under way counts for nothing now, and would have planned the next one
+    if (asking) this.check().catch(() => {});
   }
 
   _resetPim() {
@@ -411,7 +414,9 @@ class MailService extends EventEmitter {
     this._calFillAt = 0;
     this._cardSyncAt = 0;
     this._cardsStale = true;
-    this._photoWaiting.clear();
+    this._photoWaiting = new Map();
+    this._cardSync = null;
+    this._filling = new Set();
   }
 
   _need() {
@@ -431,7 +436,7 @@ class MailService extends EventEmitter {
   }
 
   /** Online first; without a connection (network, timeout, 5xx) what the cache has, marked `offline`. */
-  _orCache(online, cached) {
+  async _orCache(online, cached) {
     this._ensureScope();
     return this.cache.run(() => this._onlineOrCache(online, cached));
   }
@@ -605,7 +610,8 @@ class MailService extends EventEmitter {
   /** The offline cache of an inbox reaches back at least 30 days (more pages in the background). */
   _fill(params, key) {
     if (this._filling.has(key)) return;
-    this._filling.add(key);
+    const filling = this._filling;
+    filling.add(key);
     (async () => {
       const limit = this.now() - MailCache.KEEP_MS;
       for (let i = 0; i < this.timing.fillPages; i += 1) {
@@ -617,7 +623,7 @@ class MailService extends EventEmitter {
         if (!page.next) break;
       }
     })().catch((err) => this.log.debug(`Mail offline fill stopped: ${err.code || err.message}`))
-      .finally(() => this._filling.delete(key));
+      .finally(() => filling.delete(key));
   }
 
   async search(query) {
@@ -1214,7 +1220,7 @@ class MailService extends EventEmitter {
   /** All CardSummaries on this PC: the whole list the first time, then the changes since its version. */
   _syncCards() {
     if (this._cardSync) return this._cardSync;
-    this._cardSync = (async () => {
+    const sync = this.cache.run(async () => {
       const have = await this.cache.getCards();
       const since = have && !this._cardsStale && this.now() - this._cardSyncAt < CARD_SYNC_MS ? null : have;
       if (have && !since) return have;
@@ -1234,8 +1240,9 @@ class MailService extends EventEmitter {
       this._cardSyncAt = this.now();
       await this.cache.putCards({ version, items: all, deleted, full: !have });
       return this.cache.getCards();
-    })().finally(() => { this._cardSync = null; });
-    return this._cardSync;
+    }).finally(() => { if (this._cardSync === sync) this._cardSync = null; });
+    this._cardSync = sync;
+    return sync;
   }
 
   /**
@@ -1323,7 +1330,8 @@ class MailService extends EventEmitter {
     const out = (p) => ({ ok: true, mime: p.mime, url: `data:${p.mime};base64,${p.data}` });
     const hit = await this.cache.getPhoto(cid, tag);
     if (hit) return out(hit);
-    if (this._photoWaiting.has(cid)) return this._photoWaiting.get(cid);
+    const waiting = this._photoWaiting;
+    if (waiting.has(cid)) return waiting.get(cid);
     const p = this._orCache(async () => {
       const ph = await this.api.cardPhoto(cid);
       await this.cache.putPhoto(cid, tag, ph);
@@ -1331,8 +1339,8 @@ class MailService extends EventEmitter {
     }, async () => {
       const ph = await this.cache.getPhoto(cid, null);
       return ph ? out(ph) : null;
-    }).finally(() => this._photoWaiting.delete(cid));
-    this._photoWaiting.set(cid, p);
+    }).finally(() => waiting.delete(cid));
+    waiting.set(cid, p);
     return p;
   }
 
@@ -1430,10 +1438,13 @@ class MailService extends EventEmitter {
   }
 
   async _merged(fn) {
-    const r = await this._run(fn);
-    await this.cache.resetCards();
-    this._cardsStale = true;
-    if (r.card) await this.cache.putCard(r.card);
+    const r = await this._run(async () => {
+      const done = await fn();
+      await this.cache.resetCards();
+      this._cardsStale = true;
+      if (done.card) await this.cache.putCard(done.card);
+      return done;
+    });
     this.emit('contacts', { kind: 'merged', masterId: r.card ? r.card.id : null, contactIds: [...r.unlinked, ...r.restored].slice(0, 50), auto: false });
     return { ok: true, ...r };
   }
