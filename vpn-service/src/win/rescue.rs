@@ -43,7 +43,7 @@ fn stop(s: &Handle) -> Result<(), Failed> {
 /// Die Sperre ist danach weg, sonst sagt Err, woran es lag. Dass der Dienst sich nicht anhalten oder wieder starten lässt, hält es
 /// nicht auf: Dann steht das im Ergebnis. → ob er wieder läuft
 pub fn run() -> Result<bool, Failed> {
-    // ohne den Filterdienst von Windows ist keine Sperre aufzuheben
+    // ohne den Filterdienst von Windows ist keine Sperre aufzuheben; meist darf ihn nur Windows selbst starten
     if let Ok(filters) = service("BFE", SERVICE_START) {
         let _ = unsafe { StartServiceW(filters.0, None) };
     }

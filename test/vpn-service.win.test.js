@@ -449,19 +449,12 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
       assert.deepEqual([await vpn(), await reach(), await echo(), atBoot()], [{ state: 'connected', kill_switch: true, blocked: true }, 'EACCES', 'x', true]);
 
-      // Windows starts its filters again, as after a start of the PC: they hold only for a service that starts by itself
-      await stop();
-      for (const [how, want] of [['auto', 'EACCES'], ['demand', 'open']]) {
-        assert.equal(sc('config', SERVICE, 'start=', how).status, 0);
-        const again = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "$ErrorActionPreference='Stop'; Restart-Service BFE -Force; Start-Service mpssvc"], { encoding: 'utf8', env });
-        console.log(`filters of Windows started again, ${how}: ${again.status} ${again.stderr.trim().slice(0, 200)}`);
-        if (again.status !== 0) break; // not every Windows lets it stop
-        const now = await reach();
-        console.log(`… ${now}`);
-        assert.equal(now, want);
-      }
+      // for Windows they belong to the service: without it, or when it does not start by itself, they are not put back at the next
+      // start of the PC (FWPM_PROVIDER0.serviceName). That start itself cannot be made here: nobody may stop BFE, not even an administrator.
+      spawnSync('netsh', ['wfp', 'show', 'state', `file=${path.join(BIN, 'state.xml')}`]);
+      const providers = fs.readFileSync(path.join(BIN, 'state.xml'), 'latin1').replace(/\0/g, '').split('<item>').filter((x) => /<serviceName>/.test(x));
+      assert.ok(providers.some((x) => /GateControl VPN/.test(x) && /<serviceName>GateControlVpn<\/serviceName>/.test(x)), `${providers.length} providers, none is ours`);
     } finally {
-      sc('config', SERVICE, 'start=', 'demand');
       console.log(JSON.stringify(admin('rescue')));
       peer.kill();
       if (state() === 'RUNNING') await stop();
