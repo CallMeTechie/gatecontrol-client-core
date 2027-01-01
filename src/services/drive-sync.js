@@ -129,6 +129,7 @@ const DEFAULT_TIMING = {
   retryMinMs: 60 * 1000,
   retryMaxMs: 15 * 60 * 1000,
   emitMs: 250,
+  statfsMs: 3000,             // a drive that does not say how much is free
   saveEvery: 200,             // the state file is written every 200 actions (and at the end)
   watch: true,
 };
@@ -137,8 +138,14 @@ function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
 
 const isNetwork = (err) => !!err && (err.code === 'network' || err.code === 'timeout' || err.code === 'not_configured' || err.code === 'offline'
   || err.status === 502 || err.status === 503 || err.status === 504 || err.status === 429);
+// no space left on this PC: nothing more is loaded in this run
+const isFull = (err) => !!err && (err.code === 'disk_full' || err.code === 'ENOSPC' || err.code === 'EDQUOT');
 // Drive 1.6 'guard': Drive stopped this device – the run ends at once
 const isLocked = (err) => !!err && err.status === 423 && err.code === 'device_locked';
+
+// after a full disk: how long nothing is loaded while the free space has not grown
+const FULL_MIN_MS = 15 * 60 * 1000;
+const FULL_MAX_MS = 6 * 60 * 60 * 1000;
 
 class SyncStop extends Error {}
 
@@ -168,13 +175,14 @@ class DriveSync extends EventEmitter {
    * @param {object} [opts.pushClient] - live events of the plugin (changed)
    * @param {object} [opts.timing]
    * @param {() => number} [opts.now]
+   * @param {(dir: string) => Promise<{ bavail: number, bsize: number }>} [opts.statfs] - the free space (tests)
    * @param {(file: string, o: object) => Promise<string|null>} [opts.readPdfText] - text layer of a PDF (tests)
    */
   constructor({
     drive: driveSvc, api = null, store, dir, log, trashItem = null, dialog = null, shell = null, getMainWindow = null,
     hostname = () => os.hostname(), getInterfaces = () => os.networkInterfaces(), getGateways = null, isVpnUp = null, getDeviceKey = null,
     knownFolders = null, blockedPaths = null, appVersion = '', pushClient = null, timing = {}, now = Date.now, readPdfText = null,
-    dialogPath = defaultDialogPath,
+    dialogPath = defaultDialogPath, statfs = (dir) => fs.promises.statfs(dir),
   } = {}) {
     super();
     this.log = log || noopLog();
@@ -202,6 +210,7 @@ class DriveSync extends EventEmitter {
     this.pushClient = pushClient;
     this.timing = { ...DEFAULT_TIMING, ...timing };
     this.now = now;
+    this.statfs = statfs;
 
     this._cfg = S.normalizeConfig(null);
     this._rt = new Map();          // folder id → runtime status
@@ -743,8 +752,8 @@ class DriveSync extends EventEmitter {
   // ── The queue ────────────────────────────────────────────
 
   /** Runs every folder (full: also scans the PC). */
-  syncAll({ full = true } = {}) {
-    for (const f of this._cfg.folders) this.sync(f.id, { full });
+  syncAll({ full = true, byHand = false } = {}) {
+    for (const f of this._cfg.folders) this.sync(f.id, { full, byHand });
     return { ok: true };
   }
 
@@ -752,9 +761,10 @@ class DriveSync extends EventEmitter {
     for (const f of this._cfg.folders) if (f.mode === 'sync') this.sync(f.id, { full: false, remote });
   }
 
-  /** Queues a run of the folder `id` → { ok }. Runs one folder after the other. */
-  sync(id, { full = true, remote = false } = {}) {
+  /** Queues a run of the folder `id` → { ok }. Runs one folder after the other. byHand: also what waits for space is tried. */
+  sync(id, { full = true, remote = false, byHand = false } = {}) {
     if (!this._folder(id)) return { ok: false, code: 'not_found' };
+    if (byHand) Object.assign(this._runtime(id), { full: null, probe: null });
     const q = this._queue.get(id) || { full: false, remote: true };
     q.full = q.full || full;
     q.remote = q.remote && remote;
@@ -920,10 +930,14 @@ class DriveSync extends EventEmitter {
       f.lastSyncAt = this.now();
       st.lastSyncAt = f.lastSyncAt;
       this._save();
-      this._retry = 0;
+      if (ctx.noRoom) {
+        // what did not fit comes later; the folder is looked at again then, also without a change in Drive
+        rt.dirty = true;
+        this._retryLater();
+      } else this._retry = 0;
       // files still being written: the folder is not up to date yet (another run follows)
-      rt.state = rt.failed ? 'error' : ctx.deferred ? 'syncing' : 'idle';
-      rt.reason = rt.failed ? 'some_failed' : ctx.deferred ? 'settling' : null;
+      rt.state = ctx.noRoom ? 'waiting' : rt.failed ? 'error' : ctx.deferred ? 'syncing' : 'idle';
+      rt.reason = ctx.noRoom ? 'disk_full' : rt.failed ? 'some_failed' : ctx.deferred ? 'settling' : null;
     } catch (err) {
       if (err instanceof SyncStop) {
         const b = this._blocked(f) || { state: 'waiting', reason: err.message };
@@ -935,6 +949,11 @@ class DriveSync extends EventEmitter {
       } else if (isNetwork(err)) {
         rt.state = 'waiting';
         rt.reason = 'offline';
+        this._retryLater();
+      } else if (isFull(err)) {
+        rt.state = 'waiting';
+        rt.reason = 'disk_full';
+        rt.dirty = true;
         this._retryLater();
       } else {
         rt.state = 'error';
@@ -1290,10 +1309,22 @@ class DriveSync extends EventEmitter {
     this._emit();
     for (const a of actions) {
       this._check(f);
+      const loads = a.op === 'download' || a.op === 'merge';
+      if (loads && ctx.full) { rt.done++; continue; }
+      const room = loads ? await this._room(ctx, a) : null;
+      if (room === 'no') { this._waits(ctx); continue; }
       try {
         await this._do(ctx, a);
+        if (room === 'try') rt.hintWrong = true; // the drive names less than there is
+        if (loads) rt.full = null;
       } catch (err) {
         if (err instanceof SyncStop || isNetwork(err) || isLocked(err)) throw err;
+        if (loads && isFull(err)) {
+          // what goes to Drive still does
+          await this._noRoom(ctx, room);
+          this._waits(ctx);
+          continue;
+        }
         if (SC.isRefusal(err.code)) {
           // blocked by the virus scan: not a failure of the run (the next one does not try it again while it is)
           rt.blocked++;
@@ -1311,6 +1342,56 @@ class DriveSync extends EventEmitter {
     }
     rt.pendingDeletes = Object.keys(st.pending).length;
     if (reassert && !rt.failed) st.reassert = false;
+  }
+
+  /** Bytes free where the folder lies, or null (unknown, or a drive that does not answer). */
+  async _free(ctx) {
+    let timer;
+    try {
+      const late = new Promise((r) => { timer = setTimeout(() => r(null), this.timing.statfsMs); });
+      const s = await Promise.race([this.statfs(ctx.root), late]);
+      const n = s ? Number(s.bavail) * Number(s.bsize) : NaN;
+      return Number.isFinite(n) ? n : null;
+    } catch { return null; } finally { clearTimeout(timer); }
+  }
+
+  /**
+   * Is there room for a file that is to be loaded? 'yes' | 'no' | 'try'. Asked before, so a full disk costs no data. The free
+   * bytes are a hint only: some network and cloud drives name 0 or too little. So where they say no, one file per pause is tried
+   * all the same ('try'); if that works, the hint is not asked for this folder any more.
+   * After a write that failed although there seemed to be room (a quota) nothing is loaded until there is more, or the pause is
+   * over. „Jetzt abgleichen“ ends both pauses.
+   */
+  async _room(ctx, a) {
+    const { rt } = ctx;
+    const free = await this._free(ctx);
+    if (rt.full && this.now() < rt.full.until && (free === null || rt.full.free === null || free <= rt.full.free)) { ctx.full = true; return 'no'; }
+    if (rt.hintWrong || free === null || !Number.isFinite(a.size) || a.size <= free) return 'yes';
+    if (rt.probe && this.now() < rt.probe.until) return 'no';
+    rt.probe = this._pause(rt.probe);
+    return 'try';
+  }
+
+  _pause(before) {
+    const times = before ? before.times + 1 : 1;
+    return { times, until: this.now() + Math.min(FULL_MAX_MS, FULL_MIN_MS * 2 ** (times - 1)) };
+  }
+
+  /** Writing failed for want of space. With 'try' the hint was right, smaller files may still fit. */
+  async _noRoom(ctx, room) {
+    if (room === 'try') return;
+    ctx.full = true;
+    ctx.rt.hintWrong = false;
+    ctx.rt.full = { ...this._pause(ctx.rt.full), free: await this._free(ctx) };
+  }
+
+  /** A file from Drive waits for space. */
+  _waits(ctx) {
+    if (!ctx.noRoom) this.log.warn('Drive sync: no space left on this PC — files from Drive wait');
+    ctx.noRoom = true;
+    ctx.rt.done++;
+    ctx.rt.current = null;
+    this._emit();
   }
 
   /**
@@ -1391,7 +1472,7 @@ class DriveSync extends EventEmitter {
         await this._download(ctx, { key: k, path: r.path, nodeId: r.nodeId, rev: r.rev, size: r.size, mtime: r.mtime, sha256: r.sha256 }, { force: true });
         back++;
       } catch (err) {
-        if (err instanceof SyncStop || isNetwork(err) || isLocked(err)) throw err;
+        if (err instanceof SyncStop || isNetwork(err) || isLocked(err) || isFull(err)) throw err;
         this.log.info(`Drive sync: a file did not come back from Drive (${drive.errorCode(err)})`);
       }
     }

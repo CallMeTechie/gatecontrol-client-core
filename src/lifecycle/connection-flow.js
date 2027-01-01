@@ -17,7 +17,7 @@
  *                                            happens when there is none any more (a check that was still under way says so late)
  *   await flow.restart(async () => …, { prepare, … })     disconnect, then connect – unless somebody disconnects meanwhile
  *   flow.up                                  the tunnel is there; a connect that fails before it touches the tunnel leaves it so
- *   flow.busy                                a run is under way
+ *   flow.busy                                a run is under way, or a restart disconnects and will connect again
  *   flow.reconnecting                        … to restore a lost connection
  *   flow.stops                               how often disconnect() was called: has somebody disconnected since?
  *
@@ -50,6 +50,7 @@ const aborted = (err) => !!err && (err.outdated === true || err.code === 'aborte
 function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnectDelay, maxRetries = 10 }) {
   let current = null; // the run under way: { kind, done }
   let stops = 0;
+  let restarts = 0; // restarts that still disconnect
   let isUp = false; // connected, as far as the flow knows
   let down = Promise.resolve(); // the disconnects under way
 
@@ -131,7 +132,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
 
   const flow = {
     get up() { return isUp; },
-    get busy() { return !!current; },
+    get busy() { return !!current || restarts > 0; },
     get reconnecting() { return !!current && current.kind === 'reconnect'; },
     get stops() { return stops; },
 
@@ -195,7 +196,8 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
     async restart(steps, handlers) {
       const off = flow.disconnect(steps);
       const mine = stops;
-      await off;
+      restarts += 1;
+      try { await off; } finally { restarts -= 1; }
       return stops === mine ? flow.connect(handlers) : false;
     },
   };

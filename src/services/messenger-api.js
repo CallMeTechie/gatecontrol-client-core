@@ -59,7 +59,14 @@ class MessengerError extends Error {
   }
 }
 
-/** axios error (or anything thrown) → MessengerError. */
+/** What Node names in err.syscall for files only ('read' and 'write' are sockets' too), and codes only files have. */
+const FILE_CALLS = new Set(['open', 'opendir', 'scandir', 'stat', 'lstat', 'fstat', 'access', 'rename', 'mkdir', 'unlink', 'rm', 'rmdir', 'copyfile', 'ftruncate', 'utime', 'futime']);
+const FILE_CODES = new Set(['EIO', 'EBUSY', 'EISDIR', 'ENOTDIR', 'EROFS']);
+
+/**
+ * axios error (or anything thrown) → MessengerError. A file on this PC: 'disk_full', or 'file_access' (it could not be
+ * opened, read or written) – not 'network'.
+ */
 function toMessengerError(err) {
   if (err instanceof MessengerError) return err;
   const res = err && err.response;
@@ -75,6 +82,9 @@ function toMessengerError(err) {
     return new MessengerError(message, { status: res.status, code, body: data && typeof data === 'object' ? data : null, retryAfter });
   }
   const c = err && err.code;
+  // a file on this PC, not the connection
+  if (c === 'ENOSPC' || c === 'EDQUOT') return new MessengerError('no space left on this PC', { code: 'disk_full' });
+  if (typeof c === 'string' && (FILE_CALLS.has(err.syscall) || FILE_CODES.has(c))) return new MessengerError(`a file on this PC could not be read or written (${c})`, { code: 'file_access' });
   if (c === 'ECONNABORTED' || c === 'ETIMEDOUT' || (err && /timeout/i.test(String(err.message)))) {
     return new MessengerError('timeout', { code: 'timeout' });
   }

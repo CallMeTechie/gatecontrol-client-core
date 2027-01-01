@@ -140,17 +140,17 @@ describe('home cache: fetchLan (pinned)', () => {
     assert.throws(() => new PinnedAgent({ pin: 'kein pin' }), (e) => e.code === 'tls_pin');
   });
 
-  it('other bytes, a refusal, the wrong size, too large: an error and no file', async () => {
+  for (const mark of [false, true]) it(`other bytes, a refusal, the wrong size, too large: an error and no file${mark ? ' (marked)' : ''}`, async () => {
     const gw = await gateway({ [h]: blob });
     const dir = tmpDir('hc-');
-    await assert.rejects(fetchLan(gw.lan('e'.repeat(64)), path.join(dir, 'a')), (e) => e.code === 'http_404');
+    await assert.rejects(fetchLan(gw.lan('e'.repeat(64)), path.join(dir, 'a'), { mark }), (e) => e.code === 'http_404');
     gw.answer = (_q, res) => { res.writeHead(200, { 'Content-Length': 5 }); res.end('fremd'); };
-    await assert.rejects(fetchLan(gw.lan(h), path.join(dir, 'b')), (e) => e.code === 'sha256_mismatch');
-    await assert.rejects(fetchLan(gw.lan(h), path.join(dir, 'c'), { size: blob.length }), (e) => e.code === 'size_mismatch');
+    await assert.rejects(fetchLan(gw.lan(h), path.join(dir, 'b'), { mark }), (e) => e.code === 'sha256_mismatch');
+    await assert.rejects(fetchLan(gw.lan(h), path.join(dir, 'c'), { size: blob.length, mark }), (e) => e.code === 'size_mismatch');
     gw.answer = (_q, res) => { res.writeHead(403, { 'Content-Type': 'application/json' }); res.end('{"error":"expired"}'); };
-    await assert.rejects(fetchLan(gw.lan(h), path.join(dir, 'd')), (e) => e.code === 'http_403');
+    await assert.rejects(fetchLan(gw.lan(h), path.join(dir, 'd'), { mark }), (e) => e.code === 'http_403');
     gw.answer = (_q, res) => { res.writeHead(200); res.end(blob); };
-    await assert.rejects(fetchLan(gw.lan(h), path.join(dir, 'e'), { maxBytes: 100 }), (e) => e.code === 'too_large');
+    await assert.rejects(fetchLan(gw.lan(h), path.join(dir, 'e'), { maxBytes: 100, mark }), (e) => e.code === 'too_large');
     assert.deepEqual(fs.readdirSync(dir), []);
   });
 
@@ -177,6 +177,19 @@ async function driveSetup(features = ['offline'], { getInterfaces = () => IFACES
 }
 
 const mediaHits = (srv) => srv.state.requests.filter((r) => r.method === 'GET' && /\/gatecontrol-drive\/media\/[^/]+$/.test(r.path));
+
+/** A disk that is full: every write into a file opened meanwhile fails. */
+async function onFullDisk(fn) {
+  const open = fs.promises.open;
+  fs.promises.open = async (...a) => {
+    const h = await open(...a);
+    const full = async () => { throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC', syscall: 'write' }); };
+    h.write = full;
+    h.writev = full;
+    return h;
+  };
+  try { return await fn(); } finally { fs.promises.open = open; }
+}
 
 describe('home cache: Drive content', () => {
   it('content() sends X-GC-Local (not for a version, not without LAN addresses) and keeps a valid lan', async () => {
@@ -241,6 +254,59 @@ describe('home cache: Drive content', () => {
     assert.equal(r.via, 'server');
     assert.equal(fs.readFileSync(file, 'utf8'), '%PDF-1.4 brief');
     assert.equal(mediaHits(srv).length, 1);
+  });
+
+  it('downloadTo into a file that cannot be written: an error of its own, nothing unhandled, nothing asked for', async () => {
+    const { srv, api } = await driveSetup();
+    const c = await api.content(12);
+    const dir = tmpDir('hc-');
+    for (const mark of [false, true]) {
+      await assert.rejects(api.downloadTo(c, path.join(dir, 'missing', 'b.pdf'), { mark }), (e) => e.code === 'ENOENT' && e.syscall === 'open');
+    }
+    assert.equal(mediaHits(srv).length, 0);
+  });
+
+  it('no space while it comes from the home gateway: it is not loaded from the server as well', async () => {
+    const { srv, api } = await driveSetup();
+    const data = srv.state.media.get(srv.state.nodes.get(12).mediaId).data;
+    const gw = await gateway({ [sha(data)]: data });
+    srv.lan = () => gw.lan(sha(data));
+    const c = await api.content(12);
+    assert.ok(c.lan);
+    const dir = tmpDir('hc-');
+    await onFullDisk(() => assert.rejects(api.downloadTo(c, path.join(dir, 'a')), (e) => e.code === 'disk_full'));
+    assert.deepEqual(fs.readdirSync(dir), []);
+    assert.deepEqual([gw.hits.length, mediaHits(srv).length], [1, 0]);
+  });
+
+  it('the file is closed when downloadTo is done, also after a refusal', async () => {
+    const { srv, api } = await driveSetup();
+    const c = await api.content(12);
+    const open = fs.promises.open;
+    let still = 0; // files open; closing one takes a moment, as with a virus scanner
+    fs.promises.open = async (...a) => {
+      const h = await open(...a);
+      const close = h.close.bind(h);
+      still++;
+      h.close = async () => { await new Promise((r) => setTimeout(r, 40)); await close(); still--; };
+      return h;
+    };
+    try {
+      const file = path.join(tmpDir('hc-'), 'b.pdf');
+      for (const mark of [false, true]) {
+        await api.downloadTo(c, file, { mark });
+        assert.equal(still, 0, `mark ${mark}`);
+      }
+      srv.state.media.clear();
+      await assert.rejects(api.downloadTo(c, file));
+      assert.equal(still, 0, 'refused');
+    } finally { fs.promises.open = open; }
+  });
+
+  it('a full disk while it is written: disk_full, not „no connection“', async () => {
+    const { api } = await driveSetup();
+    const c = await api.content(12);
+    await onFullDisk(() => assert.rejects(api.downloadTo(c, path.join(tmpDir('hc-'), 'a')), (e) => e.code === 'disk_full'));
   });
 });
 

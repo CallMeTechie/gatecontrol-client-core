@@ -269,6 +269,22 @@ describe('connection flow', () => {
     assert.deepEqual([s.world.tunnel, s.world.blocks], [false, false]);
   });
 
+  it('busy also while a restart still disconnects: a disabled device counts then', async () => {
+    const s = setup();
+    await s.connect();
+    const h = s.hold('tunnel down');
+    const again = s.flow.restart(s.disconnectSteps, s.handlers);
+    await h.arrived;
+    assert.deepEqual([s.flow.busy, s.flow.up], [true, false]);
+    const off = s.disconnect();
+    h.release();
+    assert.equal(await again, false);
+    await off;
+    assert.deepEqual([s.flow.busy, s.world.tunnel], [false, false]);
+    await assert.rejects(s.flow.restart(async () => { throw new Error('no'); }, s.handlers), /no/);
+    assert.equal(s.flow.busy, false);
+  });
+
   it('a disconnect that fails: its caller learns it, the next connect works', async () => {
     const s = setup();
     await assert.rejects(s.flow.disconnect(async () => { throw new Error('no'); }), /no/);

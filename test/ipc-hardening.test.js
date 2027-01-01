@@ -311,6 +311,19 @@ describe('logs:get', () => {
 });
 
 describe('https for API-key setups', () => {
+  it('a setup that worked tells the app (onServerChanged), one that failed does not', async () => {
+    let told = 0;
+    const { handlers, ctx } = makeCtx({ onServerChanged: () => { told++; throw new Error('the app'); } });
+    const setup = () => handlers['server:setup']({}, { url: 'gate.example.com', apiKey: 'gc_abc' });
+    assert.equal((await setup()).success, true);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(told, 1);
+    ctx.apiClient.register = async () => { throw new Error('no'); };
+    assert.equal((await setup()).success, false);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(told, 1);
+  });
+
   it('refuses http:// server URLs', async () => {
     const { handlers, stored, calls } = makeCtx();
     const res = await handlers['server:setup']({}, { url: 'http://gate.example.com', apiKey: 'gc_abc' });

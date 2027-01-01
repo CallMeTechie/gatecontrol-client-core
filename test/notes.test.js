@@ -408,6 +408,27 @@ describe('NotesService: notes and attachments', () => {
 });
 
 describe('NotesService: files from others', () => {
+  it('an attachment that does not arrive: a file that was there stays, nothing half is left, the reason is named', async () => {
+    const dir = tmpDir('notes-half-');
+    const saveTo = path.join(dir, 'saved.pdf');
+    const { svc } = await setup({}, { consent: fakeConsent() });
+    const a = { url: '/x', name: 'a.pdf' };
+    for (const vid of [null, 7]) {
+      for (const sends of [false, true]) {
+        fs.writeFileSync(saveTo, 'before');
+        svc.api.streamMedia = async (_url, out) => {
+          if (sends) await new Promise((r) => { out.write('half', r); });
+          throw Object.assign(new Error('refused'), { code: 'quarantined' });
+        };
+        await assert.rejects(svc._attachmentFile(a, vid, {}, saveTo), /refused/);
+        assert.equal(fs.readFileSync(saveTo, 'utf8'), 'before');
+        assert.deepEqual(fs.readdirSync(dir), ['saved.pdf']);
+      }
+      // the folder is a file: nothing can be opened
+      await assert.rejects(svc._run(() => svc._attachmentFile(a, vid, {}, path.join(saveTo, 'a.pdf'))), (e) => e.code === 'file_access');
+    }
+  });
+
   it('attachments, also a Tresor notebook\'s, are marked before the first byte; a turned name is shown and saved without', async () => {
     const seen = watchMarks(cleanup);
     const dir = tmpDir('notes-files-');

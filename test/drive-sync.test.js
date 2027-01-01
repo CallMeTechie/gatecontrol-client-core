@@ -571,6 +571,92 @@ describe('DriveSync: "Abgleichen"', () => {
     assert.equal(read(root, 'Lokal.txt'), 'vom PC');
   });
 
+  describe('no space left on this PC', () => {
+    const state = (sync) => { const f = sync.status().folders[0]; return [f.state, f.reason, f.failed]; };
+    const MIN = 60 * 1000;
+    /**
+     * Files in Drive that are not on the PC yet, one on the PC that is not in Drive yet. `disk`: `free` is what fits really,
+     * `says` what statfs answers (null: the truth). run() → how many files were begun.
+     */
+    async function waiting(sizes = Array(12).fill(10)) {
+      const env = await synced();
+      sizes.forEach((n, i) => env.srv.mutate.file(10, `g${String(i).padStart(2, '0')}.txt`, 'x'.repeat(n)));
+      write(env.root, 'Neu.txt', 'neu vom PC');
+      const { sync, folder } = env;
+      const disk = { free: 0, says: null };
+      let at = Date.now();
+      let begun = 0;
+      sync.now = () => at;
+      sync.statfs = async () => ({ bavail: disk.says === null ? disk.free : disk.says, bsize: 1 });
+      const real = sync.api.downloadTo.bind(sync.api);
+      sync.api.downloadTo = async (c, file, o) => {
+        begun++;
+        if (c.size > disk.free) { fs.writeFileSync(file, 'half'); throw Object.assign(new Error('full'), { code: 'disk_full' }); }
+        disk.free -= c.size;
+        return real(c, file, o);
+      };
+      const run = async (o = { full: false, remote: true }) => { begun = 0; sync.sync(folder.id, o); await sync.idle(); return begun; };
+      return { ...env, disk, run, later: (min) => { at += min * MIN; }, there: () => fs.readdirSync(env.root).filter((n) => /^g\d/.test(n)).length };
+    }
+
+    it('one file is tried per pause, the PC\'s files still go up; room again: all there', async () => {
+      const { srv, sync, root, disk, run, later, there } = await waiting();
+      assert.equal(await run({}), 1);
+      assert.deepEqual(state(sync), ['waiting', 'disk_full', 0]);
+      assert.ok(childNamed(srv, 10, 'Neu.txt'));
+      assert.deepEqual(fs.readdirSync(root).filter((n) => n.startsWith('.')), [], 'nothing half is left');
+      // polls without a change in Drive do not call it up to date
+      for (let i = 0; i < 2; i++) { later(5); assert.equal(await run(), 0); }
+      assert.deepEqual(state(sync), ['waiting', 'disk_full', 0]);
+      later(6);
+      assert.equal(await run(), 1, 'after the pause once more');
+      later(16);
+      assert.equal(await run(), 0, 'the pause grows');
+      disk.free = 1e9;
+      assert.equal(await run(), 12);
+      assert.deepEqual([there(), ...state(sync)], [12, 'idle', null, 0]);
+    });
+
+    it('a big file does not fit, the small ones do', async () => {
+      const { sync, disk, run, there } = await waiting([1000, 10, 10]);
+      disk.free = 100;
+      assert.equal(await run({}), 3);
+      assert.deepEqual([there(), ...state(sync)], [2, 'waiting', 'disk_full', 0]);
+      assert.equal(await run(), 0);
+    });
+
+    it('a drive that names no free space at all: loaded all the same', async () => {
+      const { sync, disk, run, there } = await waiting();
+      Object.assign(disk, { free: 1e9, says: 0 });
+      assert.equal(await run({}), 1 + 11);
+      assert.deepEqual([there(), ...state(sync)], [12, 'idle', null, 0]);
+    });
+
+    it('a drive that does not answer: loaded all the same', async () => {
+      const { sync, disk, run, there } = await waiting([10, 10]);
+      disk.free = 1e9;
+      sync.timing.statfsMs = 20;
+      sync.statfs = () => new Promise(() => {});
+      await run({});
+      assert.deepEqual([there(), ...state(sync)], [2, 'idle', null, 0]);
+    });
+
+    it('a quota the free space does not show: one try, then a pause; „Jetzt abgleichen“ or more space ends it', async () => {
+      const { sync, disk, run, later, there } = await waiting();
+      disk.says = 1e6;
+      assert.equal(await run({}), 1);
+      assert.deepEqual(state(sync), ['waiting', 'disk_full', 0]);
+      later(5);
+      assert.equal(await run(), 0);
+      assert.equal(await run({ byHand: true }), 1);
+      disk.free = 50;
+      assert.equal(await run({ byHand: true }), 6, 'five fit, the sixth says it');
+      Object.assign(disk, { free: 1e9, says: 2e6 });
+      assert.equal(await run(), 7);
+      assert.deepEqual([there(), ...state(sync)], [12, 'idle', null, 0]);
+    });
+  });
+
   it('merges both sides on the first run and follows the change log of Drive', async () => {
     const { srv, sync, root, folder } = await synced();
     assert.equal(folder.target.label, 'Meine Dateien › Dokumente');

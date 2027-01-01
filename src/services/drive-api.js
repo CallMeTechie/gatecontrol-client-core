@@ -108,7 +108,7 @@ const drive = require('../utils/drive');
 const OV = require('../utils/drive-overview');
 const HC = require('../utils/home-cache');
 const { fetchLan } = require('./home-cache');
-const { markedStream } = require('../utils/foreign-file');
+const { markedStream, fileStream, closed } = require('../utils/foreign-file');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -681,16 +681,17 @@ class DriveApi {
         this.log.info(`Drive: aus dem Heimnetz geladen (${HC.lanWhere(c.lan)}, ${r.bytes} Bytes)`);
         return { bytes: r.bytes, mime: c.mime || null, via: 'lan' };
       } catch (err) {
+        // the server's copy would not fit either
+        if (err && err.code === 'disk_full') throw new DriveError(err.message, { code: 'disk_full' });
         this.log.info(`Drive: Heimnetz-Zwischenspeicher nicht nutzbar (${(err && err.code) || 'error'}) – lade vom Server`);
       }
     }
-    const out = opts.mark === true ? await markedStream(file) : fs.createWriteStream(file);
+    const out = opts.mark === true ? await markedStream(file) : await fileStream(file);
     try {
       const r = await this.download(c.mediaId, out, opts);
       return { ...r, via: 'server' };
-    } catch (err) {
-      out.destroy();
-      throw err;
+    } finally {
+      await closed(out); // the caller renames or removes the file
     }
   }
 

@@ -70,7 +70,7 @@ const Shop = require('../utils/notes-shopping');
 const Ev = require('../utils/notes-events');
 const { guessMime } = require('../utils/gatedrop');
 const { safeFileName } = require('../utils/messenger');
-const { unsafeToOpen, visibleName, openForeign, markInternet, markedStream } = require('../utils/foreign-file');
+const { unsafeToOpen, visibleName, openForeign, markInternet, markedStream, fileStream, closed } = require('../utils/foreign-file');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 
@@ -1260,31 +1260,22 @@ class NotesService extends EventEmitter {
     });
   }
 
-  /** Writes an attachment (decrypted) to `dest`. */
+  /** Writes an attachment (decrypted) to `dest`: whole or not at all, a file that was there stays when it fails. */
   async _attachmentFile(a, vid, keys, dest) {
     await fs.promises.mkdir(path.dirname(dest), { recursive: true });
-    if (!vid) {
-      const out = await markedStream(dest);
-      try {
-        await this.api.streamMedia(a.url, out);
-      } catch (err) {
-        out.destroy();
-        await fs.promises.rm(dest, { force: true }).catch(() => {});
-        throw err;
-      }
-      return;
-    }
-    const tmp = `${dest}.gcv`;
-    const out = fs.createWriteStream(tmp);
+    const part = `${dest}.${crypto.randomBytes(4).toString('hex')}.part`;
+    const enc = `${part}.gcv`;
+    const load = async (out) => {
+      try { await this.api.streamMedia(a.url, out); } finally { await closed(out); }
+    };
     try {
-      await this.api.streamMedia(a.url, out);
-      await NV.decryptFile(keys, vid, tmp, dest, { opened: () => markInternet(dest) });
-    } catch (err) {
-      out.destroy();
-      await fs.promises.rm(dest, { force: true }).catch(() => {});
-      throw err;
+      if (vid) {
+        await load(await fileStream(enc));
+        await NV.decryptFile(keys, vid, enc, part, { opened: () => markInternet(part) });
+      } else await load(await markedStream(part));
+      await fs.promises.rename(part, dest);
     } finally {
-      await fs.promises.rm(tmp, { force: true }).catch(() => {});
+      for (const f of [enc, part]) await fs.promises.rm(f, { force: true }).catch(() => {});
     }
   }
 
