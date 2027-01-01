@@ -68,8 +68,6 @@ jobs:
           cargo build --release --locked --features test-probe
           mkdir -p "/c/Program Files/gc-vpn-test"
           cp target/release/gc-vpn-service.exe target/release/gc-vpn-probe.exe "/c/Program Files/gc-vpn-test/"
-      # der Test vergleicht mit dem, was die App selbst sagt
-      - run: npm ci
       - name: The service
         run: node --test test/vpn-service.win.test.js
         timeout-minutes: 10

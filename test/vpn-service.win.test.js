@@ -12,6 +12,8 @@ const net = require('node:net');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
+// the app asks Windows for the place of reg.exe (koffi, not installed in this job)
+require('../src/utils/windows-paths').systemExe = (name) => path.join(process.env.SystemRoot, 'System32', `${name}.exe`);
 const { getMachineFingerprint } = require('../src/utils/machine-id');
 
 const BIN = process.env.GC_VPN_BIN;
