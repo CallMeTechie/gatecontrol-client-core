@@ -14,6 +14,7 @@ mod service {
     use gc_vpn::access::Access;
     use gc_vpn::device::Device;
     use gc_vpn::hub::Hub;
+    use gc_vpn::reach::Reach;
     use gc_vpn::store::{Kept, Store};
     use gc_vpn::win::http::Web;
     use gc_vpn::win::tunnel::Wg;
@@ -67,7 +68,7 @@ mod service {
     }
 
     /// Der geschützte Ordner und was darin steht. Stimmt etwas nicht, läuft der Dienst trotzdem, nur ohne VPN.
-    fn open(anew: bool) -> Result<Access<Web>, &'static str> {
+    fn open(anew: bool, reach: &Arc<Reach>) -> Result<Access<Web>, &'static str> {
         let (dir, moved) = folder::place().and_then(|d| folder::prepare(&d).map(|n| (d, n > 0))).map_err(|f| {
             log::warn("Der geschützte Ordner ließ sich nicht anlegen", f);
             "folder"
@@ -85,7 +86,7 @@ mod service {
                 return Err("store");
             }
         };
-        let web = Web::new().map_err(|f| {
+        let web = Web::new(reach.clone()).map_err(|f| {
             log::warn("Der Server lässt sich nicht fragen", f);
             "network"
         })?;
@@ -95,7 +96,9 @@ mod service {
     unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
         let name = wide(SERVICE);
         let Ok(stop) = Owned::event().map(Arc::new) else { return };
-        let hub = Arc::new(Hub::new(Device::new(Box::new(open), Wg::default())));
+        let reach = Arc::new(Reach::default());
+        let r = reach.clone();
+        let hub = Arc::new(Hub::new(Device::new(Box::new(move |anew| open(anew, &r)), Wg::default(), reach)));
         let _ = STOP.set((hub.clone(), stop.clone()));
         let Ok(handle) = (unsafe { RegisterServiceCtrlHandlerExW(PCWSTR(name.as_ptr()), Some(handler), None) }) else { return };
         STATUS.store(handle.0, Ordering::SeqCst);

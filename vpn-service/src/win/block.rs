@@ -13,7 +13,7 @@ use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetUnicastIpAddr
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
 use windows::Win32::Security::Authorization::*;
-use windows::Win32::Security::{LookupAccountNameW, PSECURITY_DESCRIPTOR, PSID, SID_NAME_USE};
+use windows::Win32::Security::{CheckTokenMembership, LookupAccountNameW, PSECURITY_DESCRIPTOR, PSID, SID_NAME_USE};
 
 const PROVIDER: GUID = GUID::from_u128(0x6b0f5a0e_2f0c_4c61_9a55_3f6f0f0d7e20);
 const LAYER: GUID = GUID::from_u128(0x6b0f5a0e_2f0c_4c61_9a55_3f6f0f0d7e21);
@@ -211,8 +211,25 @@ impl Values {
     }
 }
 
+/// Trägt dieser Prozess die Dienstkennung? Ohne sie schlösse die Sperre auch den Dienst selbst aus (`sidtype unrestricted`, der Installer).
+fn is_service() -> Result<(), Failed> {
+    let text = wide(service_sid()?);
+    let mut sid = PSID::default();
+    unsafe { ConvertStringSidToSidW(PCWSTR(text.as_ptr()), &mut sid) }.map_err(failed("service_sid"))?;
+    let mut member = windows::core::BOOL::default();
+    let r = unsafe { CheckTokenMembership(None, sid, &mut member) }.map_err(failed("service_token"));
+    unsafe { LocalFree(Some(HLOCAL(sid.0))) };
+    r?;
+    if member.as_bool() {
+        Ok(())
+    } else {
+        Err(Failed("service_token", 1))
+    }
+}
+
 /// Setzt die Sperre, oder ersetzt sie ohne Lücke. Dieselbe gilt auch in der Startphase von Windows, dort nur mit dem Nötigsten.
 pub fn on(b: &Block) -> Result<(), Failed> {
+    is_service()?;
     let mut who = Who::service()?;
     let e = Engine::open()?;
     let mut name = wide("GateControl VPN");

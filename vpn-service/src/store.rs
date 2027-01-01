@@ -106,6 +106,15 @@ pub struct Memory {
     /// Unter dieser Adresse hat der Server zuletzt geantwortet
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered: Option<(String, IpAddr)>,
+    /// Dasselbe für den GateControl-Server
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<(String, IpAddr)>,
+    /// Die Person will die Sperre
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub kill_switch: bool,
+    /// Der Notausgang hat sie ausgesetzt
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub suspended: bool,
 }
 
 #[derive(Clone)]

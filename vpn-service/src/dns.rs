@@ -3,7 +3,11 @@
 //! nichts: HTTPS prüft danach das Zertifikat, WireGuard den Schlüssel.
 
 use crate::conf;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::hash::{BuildHasher, RandomState};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 pub const A: u16 = 1;
 pub const AAAA: u16 = 28;
@@ -11,6 +15,8 @@ const CNAME: u16 = 5;
 const IN: u16 = 1;
 /// So viele Verweise auf andere Namen werden verfolgt
 const HOPS: usize = 8;
+/// So viele Namensserver werden höchstens gefragt
+const SERVERS: usize = 6;
 
 /// Die Frage nach `name`. None: kein Name, den man fragen kann.
 pub fn question(id: u16, name: &str, kind: u16) -> Option<Vec<u8>> {
@@ -146,6 +152,68 @@ fn read(all: &[u8], id: u16, name: &str, kind: u16) -> Option<Reply> {
     Some(Reply::Found(found.into_iter().filter(|(o, a)| names.contains(o) && conf::usable(a)).map(|(_, a)| a).collect()))
 }
 
+fn exchange(server: SocketAddr, q: &[u8], id: u16, name: &str, kind: u16, until: Instant) -> Option<Vec<IpAddr>> {
+    let any: SocketAddr = if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+    let s = UdpSocket::bind(any).ok()?;
+    s.connect(server).ok()?; // nur Antworten von dort
+    s.send(q).ok()?;
+    let mut b = [0u8; 4096];
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        s.set_read_timeout(Some(left)).ok()?;
+        let n = s.recv(&mut b).ok()?;
+        match answer(&b[..n], id, name, kind) {
+            Reply::Found(all) => return Some(all),
+            Reply::Cut => break,
+            Reply::Other => {}
+        }
+    }
+    let left = || Some(until.saturating_duration_since(Instant::now())).filter(|l| !l.is_zero());
+    let mut t = TcpStream::connect_timeout(&server, left()?).ok()?;
+    t.set_read_timeout(left()).ok()?;
+    t.set_write_timeout(left()).ok()?;
+    t.write_all(&[&(q.len() as u16).to_be_bytes(), q].concat()).ok()?;
+    let mut size = [0u8; 2];
+    t.read_exact(&mut size).ok()?;
+    let mut all = vec![0u8; usize::from(u16::from_be_bytes(size))];
+    t.read_exact(&mut all).ok()?;
+    match answer(&all, id, name, kind) {
+        Reply::Found(all) => Some(all),
+        _ => None,
+    }
+}
+
+/// Fragt alle Namensserver zugleich nach IPv4 und IPv6. Es gilt der erste, der zu einer Familie antwortet, IPv4 zuerst.
+pub fn lookup(name: &str, servers: &[SocketAddr], most: Duration) -> Vec<IpAddr> {
+    let until = Instant::now() + most;
+    let (tx, rx) = mpsc::channel();
+    let mut asked = 0;
+    for (i, server) in servers.iter().take(SERVERS).enumerate() {
+        for kind in [A, AAAA] {
+            let id = RandomState::new().hash_one((i, kind)) as u16;
+            let Some(q) = question(id, name, kind) else { return Vec::new() };
+            let (tx, name, server) = (tx.clone(), name.to_string(), *server);
+            if std::thread::Builder::new().spawn(move || drop(tx.send((kind, exchange(server, &q, id, &name, kind, until))))).is_ok() {
+                asked += 1;
+            }
+        }
+    }
+    let (mut v4, mut v6) = (None, None);
+    while asked > 0 && (v4.is_none() || v6.is_none()) {
+        let Ok((kind, r)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) else { break };
+        asked -= 1;
+        let place = if kind == A { &mut v4 } else { &mut v6 };
+        // „gibt es nicht“ von einem zählt erst, wenn kein anderer etwas weiß
+        if r.as_ref().is_some_and(|a| !a.is_empty()) {
+            place.get_or_insert(r.unwrap_or_default());
+        }
+    }
+    v4.unwrap_or_default().into_iter().chain(v6.unwrap_or_default()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +276,59 @@ mod tests {
         // ein Name, der auf sich selbst zeigt
         let here = question(7, NAME, A).unwrap().len() as u8;
         assert_eq!(answer(&reply(0x8180, A, &[record(&[0xc0, here], A, &[192, 0, 2, 1])]), 7, NAME, A), Reply::Other);
+    }
+
+    /// Ein Namensserver auf diesem PC. `cut`: über UDP passt die Antwort nicht.
+    fn server(ip: [u8; 4], cut: bool) -> SocketAddr {
+        let (u, t) = loop {
+            let t = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            if let Ok(u) = UdpSocket::bind(t.local_addr().unwrap()) {
+                break (u, t);
+            }
+        };
+        let at = u.local_addr().unwrap();
+        let reply = move |q: &[u8], cut: bool| {
+            let kind = u16::from_be_bytes([q[q.len() - 4], q[q.len() - 3]]);
+            let records = if kind == A && !cut { vec![record(SAME, A, &ip)] } else { vec![] };
+            let mut m = reply(if cut { 0x8380 } else { 0x8180 }, kind, &records);
+            m[..2].copy_from_slice(&q[..2]);
+            m
+        };
+        std::thread::spawn(move || loop {
+            let mut b = [0u8; 512];
+            let (n, from) = u.recv_from(&mut b).unwrap();
+            // zuerst eine, die nicht dazugehört
+            let mut wrong = reply(&b[..n], false);
+            wrong[0] ^= 1;
+            u.send_to(&wrong, from).unwrap();
+            u.send_to(&reply(&b[..n], cut), from).unwrap();
+        });
+        std::thread::spawn(move || {
+            for s in t.incoming() {
+                let (mut s, mut n) = (s.unwrap(), [0u8; 2]);
+                s.read_exact(&mut n).unwrap();
+                let mut q = vec![0u8; usize::from(u16::from_be_bytes(n))];
+                s.read_exact(&mut q).unwrap();
+                let m = reply(&q, false);
+                s.write_all(&[&(m.len() as u16).to_be_bytes()[..], &m].concat()).unwrap();
+            }
+        });
+        at
+    }
+
+    #[test]
+    fn asks_all_servers_at_once() {
+        let soon = Duration::from_millis(1500);
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let none = silent.local_addr().unwrap();
+        for cut in [false, true] {
+            let at = server([192, 0, 2, 4], cut);
+            assert_eq!(lookup(NAME, &[none, at], soon), ["192.0.2.4".parse::<IpAddr>().unwrap()], "{cut}");
+        }
+        let began = Instant::now();
+        assert!(lookup(NAME, &[none], soon).is_empty());
+        assert!(began.elapsed() < soon * 2);
+        assert!(lookup("not a name", &[none], soon).is_empty() && lookup(NAME, &[], soon).is_empty());
     }
 
     #[test]
