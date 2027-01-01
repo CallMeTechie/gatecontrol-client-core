@@ -350,6 +350,28 @@ class DriveApi {
     return r;
   }
 
+  /**
+   * Is the folder `id` still the one of before? was: { name, areaId, area } — its number, its name and its area must fit: after
+   * a server was set up anew, a number may belong to any other folder. The top folder of an area has no name of its own.
+   */
+  async isPlace(id, was) {
+    let n;
+    try { n = await this.node(id); } catch (err) { if (err && (err.status === 404 || err.status === 403)) return false; throw err; }
+    if (!n.isDir || n.deleted || n.encrypted || !was || !was.areaId || n.areaId !== was.areaId) return false;
+    const a = (await this.areas()).areas.find((x) => x.id === n.areaId);
+    if (!a) return false;
+    const same = (x, y) => !!x && !!y && String(x).normalize('NFC').toLowerCase() === String(y).normalize('NFC').toLowerCase();
+    if (n.parentId === null) return n.id === a.rootId && !was.name && (a.kind === 'mine' || same(a.label, was.area));
+    return same(n.name, was.name) && (a.kind === 'mine' || same(a.label, was.area));
+  }
+
+  /** The place of folder `id` to compare with later (isPlace). */
+  async placeOf(id) {
+    const n = await this.node(id);
+    const a = (await this.areas()).areas.find((x) => x.id === n.areaId);
+    return { name: n.parentId === null ? '' : n.name, areaId: n.areaId, area: a ? a.label : null };
+  }
+
   async node(id) {
     const node = drive.normalizeNode((await this.api('GET', `nodes/${this._id(id)}`)).node);
     if (!node) throw new DriveError('bad node answer', { code: 'bad_response' });

@@ -439,9 +439,14 @@ describe('DriveService', () => {
     assert.throws(() => svc.rememberFolder(0), (e) => e.code === 'invalid');
   });
 
-  for (const [who, change, goes] of [
+  for (const [who, change, goes, answer] of [
     ['the same person with a new access', () => {}, true],
     ['another person', (srv) => { srv.state.meId = 3; }, false],
+    ['the same number with another name, and it is them', (srv) => { srv.state.meName = 'Anna'; }, true, true],
+    ['the same number with another name, and it is not', (srv) => { srv.state.meName = 'Anna'; }, false, false],
+    ['the same person, the number is another folder now', (srv) => { srv.state.nodes.get(10).name = 'Gemeinsame Fotos'; }, false],
+    ['the same person, the folder lies in another area', (srv) => { srv.state.nodes.get(10).areaId = 'family:1'; }, false],
+    ['the same person with a new name at the same installation', (srv, api) => { srv.state.meName = 'Anna'; api.installation = 'c'.repeat(32); }, true],
   ]) {
     it(`files on their way at a change: ${who}`, async () => {
       const { srv, svc, apiClient } = await setup();
@@ -455,14 +460,22 @@ describe('DriveService', () => {
       const upload = svc.api.upload.bind(svc.api);
       let ups = 0;
       svc.api.upload = async (...a) => { const r = await upload(...a); if (++ups === 1) await gate; return r; };
-      const q = await svc.upload(1, files);
-      await until(() => ups === 1);
-      change(srv);
+      const asks = [];
+      svc.on('ask', (e) => asks.push(e));
+      if (/installation/.test(who)) apiClient.installation = 'c'.repeat(32);
+      const q = await svc.upload(10, files);
+      await until(() => ups === 1 && svc._places.get(10));
       apiClient.configure(srv.url, 'gc_new');
+      change(srv, apiClient);
       const reset = svc.resetForNewServer();
       await svc._cancelJob(svc._jobs.get(q.queued[2]));
       go();
       await reset;
+      if (answer !== undefined) {
+        await until(() => asks.length);
+        assert.deepEqual([asks, svc.unsent(), dropped, ups], [[{ count: 2, was: 'Marc', now: 'Anna' }], 2, [], 1]);
+        await svc.answerHeld(answer);
+      }
       const states = () => q.queued.map((id) => svc.transfers().find((t) => t.id === id).state);
       await until(() => !svc._pumping && !svc._held && !svc._queue.length && !states().includes('running'));
       assert.deepEqual(states(), goes ? ['done', 'done', 'cancelled'] : ['skipped', 'skipped', 'cancelled']);

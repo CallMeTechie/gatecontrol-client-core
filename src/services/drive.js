@@ -181,7 +181,7 @@ const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 const { buildSearchablePdf, pagesText } = require('../utils/searchable-pdf');
-const { accountJob, sharedCheck, serverKey, sameOwner } = require('../utils/account-job');
+const { accountJob, sharedCheck, serverKey, ownerOf, whose } = require('../utils/account-job');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -268,8 +268,9 @@ class DriveService extends EventEmitter {
     this.apiClient = apiClient || null;
     this.allowedHosts = typeof allowedHosts === 'function' ? allowedHosts : () => this._defaultHosts();
     this.readPdfText = typeof readPdfText === 'function' ? readPdfText : (file, o) => pdfText(file, { ...o, log: this.log });
-    this._person = null;           // { server, user } of the last GET me
-    this._held = null;             // { jobs }: files that waited when another server or token was set up
+    this._person = null;           // whose Drive it is (account-job.js ownerOf), from the last GET me
+    this._places = new Map();      // folder → its place (DriveApi.placeOf), of files on their way
+    this._held = null;             // { jobs, asked }: files that waited when another server or token was set up
     this._meCache = null;          // { links, guard, incidents, features, at } of the last GET me
     this._guardKey = '';
     this.api = api || new DriveApi({ apiClient, log: this.log, getLang });
@@ -448,14 +449,15 @@ class DriveService extends EventEmitter {
         this._jobs.delete(id);
         if (job.waiting || !job.abort) this._set(id, { state: 'skipped' });
       } else {
-        Object.assign(job, { run: null, waiting: false, owner: this._person });
+        Object.assign(job, { run: null, waiting: false, owner: this._person, place: this._places.get(job.folderId) || null });
         held.push(job);
         this._set(id, { state: 'queued', sent: 0, code: null });
       }
       if (job.abort) job.abort.abort();
     }
-    this._held = held.length ? { jobs: held } : null;
+    this._held = held.length ? { jobs: held, asked: false } : null;
     this._person = null;
+    this._places.clear();
     const server = serverKey(this._scopeNow());
     if (server && this._held && held.some((job) => job.owner.server !== server)) this._dropHeld((job) => job.owner.server !== server);
     for (const w of this._walks.values()) w.cancelled = true;
@@ -520,7 +522,7 @@ class DriveService extends EventEmitter {
         this._retry = Math.min(this._retry + 1, 10);
       }
     }
-    if (this._held) next = Math.min(next, this.timing.retryMaxMs);
+    if (this._held && !this._held.asked) next = Math.min(next, this.timing.retryMaxMs);
     if (this._started) {
       this._timer = setTimeout(() => this.check().catch(() => {}), next);
       if (this._timer.unref) this._timer.unref();
@@ -579,7 +581,7 @@ class DriveService extends EventEmitter {
 
   /** Keeps links / guard of a GET me; a change of the guard goes out as 'guard'. */
   _remember(m) {
-    if (m.me && m.me.id) this._person = { server: serverKey(this._scopeNow()), user: m.me.id };
+    this._person = ownerOf(this.api, m.me) || this._person;
     this._meCache = { features: m.features || [], links: m.links || null, guard: m.guard || null, incidents: m.incidents || [], at: this.now() };
     const g = this._guardView();
     const key = JSON.stringify([g.locked, g.incident && g.incident.id, g.incidents.map((i) => i.id)]);
@@ -2543,6 +2545,7 @@ class DriveService extends EventEmitter {
         let run = null;
         // whose it is, should another access be set up meanwhile
         if (!this._person) this._meFresh(true).catch(() => {});
+        if (!job.vault) this._notePlace(job.folderId);
         try {
           if (job.cancelled) throw new DriveError('upload cancelled', { code: 'cancelled' });
           job.abort = new AbortController();
@@ -2582,18 +2585,53 @@ class DriveService extends EventEmitter {
   /** Files on their way up. */
   unsent() { return this._jobs.size; }
 
-  /** The files that waited at a change go on for the same person at the same server, else they are told as not sent ('dropped'). */
-  async _settleHeld() {
+  /** Where files on their way go, to find it again should another access be set up meanwhile. */
+  _notePlace(folderId) {
+    if (this._places.has(folderId) || typeof this.api.placeOf !== 'function') return;
+    if (this._places.size > 200) this._places.clear();
+    this._places.set(folderId, null);
+    const places = this._places;
+    accountJob(this.api, () => this.api.placeOf(folderId), { anew: true }).then((p) => { if (places.has(folderId)) places.set(folderId, p); }, () => { places.delete(folderId); });
+  }
+
+  /**
+   * The files that waited at a change go on for the same person, into the same folder; those of somebody else are told as not
+   * sent ('dropped'). When it is not certain that it is the same person, they wait for an answer: 'ask' ({ count, was, now }:
+   * the names) → answerHeld(). `sure`: they said so.
+   */
+  async _settleHeld({ sure = false } = {}) {
     if (!this._held) return;
     await this._meFresh(true);
-    this._dropHeld((job) => !sameOwner(job.owner, this._person));
-    for (const job of this._held ? this._held.jobs : []) {
+    const held = this._held;
+    if (!held) return;
+    const of = (job) => { const w = whose(job.owner, this._person); return w === 'unsure' && sure ? 'same' : w; };
+    this._dropHeld((job) => ['server', 'person'].includes(of(job)));
+    const stands = new Map();
+    for (const job of held.jobs.filter((x) => of(x) === 'same')) {
+      if (stands.has(job.folderId)) continue;
+      stands.set(job.folderId, !!job.place && await accountJob(this.api, () => this.api.isPlace(job.folderId, job.place), { anew: true }));
+      if (this._held !== held) return; // once more another access
+    }
+    this._dropHeld((job) => of(job) === 'same' && !stands.get(job.folderId));
+    for (const job of held.jobs.filter((x) => of(x) === 'same')) {
       if (!this._jobs.has(job.id)) continue; // cancelled meanwhile
       job.scope = this._scopeNow();
       this._queue.push(job);
     }
-    this._held = null;
+    held.jobs = held.jobs.filter((job) => this._jobs.has(job.id) && of(job) !== 'same');
+    if (!held.jobs.length) this._held = null;
+    else if (!held.asked) {
+      held.asked = true;
+      this.emit('ask', { count: held.jobs.length, was: held.jobs[0].owner ? held.jobs[0].owner.name : '', now: this._person ? this._person.name : '' });
+    }
     this._pump();
+  }
+
+  /** The answer to 'ask': they are mine (`yes`) and go on, or they are not sent. */
+  async answerHeld(yes) {
+    if (!this._held || !this._held.asked) return;
+    if (yes === true) await this._settleHeld({ sure: true });
+    else { this._dropHeld(() => true); this._held = null; }
   }
 
   _dropHeld(which) {

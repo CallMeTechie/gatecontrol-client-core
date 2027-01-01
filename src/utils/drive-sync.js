@@ -22,6 +22,7 @@
  */
 
 const crypto = require('crypto');
+const { storedOwner } = require('./account-job');
 const drive = require('./drive');
 const SC = require('./scan');
 const { VPN_IF_RE } = require('./home-cache');
@@ -225,7 +226,8 @@ function normalizeFolder(raw) {
     target,
     scope: HASH_RE.test(String(r.scope)) ? r.scope : null,
     // whose folder it is, apart from the device's access: a new one of the same person at the same server goes on with it
-    owner: obj(r.owner) && HASH_RE.test(String(r.owner.server)) && drive.posId(r.owner.user) ? { server: r.owner.server, user: r.owner.user } : null,
+    owner: storedOwner(r.owner),
+    doubt: HASH_RE.test(String(r.doubt)) ? r.doubt : null, // the access with which its Drive folder was not found again
     adopted: bool(r.adopted, false), // goes on with a new access: until both sides were compared once, what is newer in Drive stays
     told: HASH_RE.test(String(r.told)) ? r.told : null, // the access for which the person heard that it stands still
     paused: bool(r.paused, false),

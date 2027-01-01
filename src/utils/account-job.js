@@ -88,7 +88,35 @@ function serverKey(scope) {
   return crypto.createHash('sha256').update(`${u.hostname}:${u.port || 'std'}${u.pathname.replace(/\/+$/, '')}`).digest('hex').slice(0, 16);
 }
 
-/** Is it the same person at the same server? Both { server, user }; not known is no. */
-const sameOwner = (a, b) => !!a && !!b && !!a.server && a.server === b.server && Number.isSafeInteger(a.user) && a.user === b.user;
+const INSTALLATION_RE = /^[0-9a-f]{32,64}$/;
 
-module.exports = { accountJob, accountChanged, sharedCheck, serverKey, sameOwner, jobOf };
+/** Whose something is, to be kept with it: { server, installation, user, name } of a person ({ id, name }) at the server of `api`, or null. */
+function ownerOf(api, person) {
+  const http = api && api.http ? api.http : api;
+  const server = http && typeof http.scope === 'function' ? serverKey(http.scope()) : null;
+  if (!server || !person || !Number.isSafeInteger(person.id) || person.id <= 0) return null;
+  const known = http.apiClient && http.apiClient.installation;
+  return { server, installation: known || null, user: person.id, name: typeof person.name === 'string' ? person.name.slice(0, 200) : '' };
+}
+
+/** A stored owner, or null. */
+function storedOwner(v) {
+  if (!v || typeof v !== 'object' || !/^[0-9a-f]{16}$/.test(String(v.server)) || !Number.isSafeInteger(v.user) || v.user <= 0) return null;
+  return { server: v.server, installation: INSTALLATION_RE.test(String(v.installation)) ? v.installation : null, user: v.user, name: typeof v.name === 'string' ? v.name.slice(0, 200) : '' };
+}
+
+/**
+ * Is it the same person? 'same', 'server' (another server), 'person' (somebody else there) or 'unsure': not known, or the same
+ * number with another name. A server set up anew at the same address gives its numbers to others, so a number alone says
+ * nothing. Only when the server tells which installation it is (ApiClient.installation) may a person have a new name.
+ */
+function whose(was, now) {
+  if (!was || !now) return 'unsure';
+  if (was.server !== now.server) return 'server';
+  const told = !!was.installation && !!now.installation;
+  if (told && was.installation !== now.installation) return 'server';
+  if (was.user !== now.user) return 'person';
+  return told || (!!was.name && was.name === now.name) ? 'same' : 'unsure';
+}
+
+module.exports = { accountJob, accountChanged, sharedCheck, serverKey, ownerOf, storedOwner, whose, INSTALLATION_RE, jobOf };

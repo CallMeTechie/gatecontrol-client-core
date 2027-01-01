@@ -119,7 +119,7 @@ const { guessMime } = require('../utils/gatedrop');
 const { openFolder } = require('../utils/foreign-file');
 const SC = require('../utils/scan');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
-const { accountJob, serverKey } = require('../utils/account-job');
+const { accountJob, serverKey, ownerOf, whose } = require('../utils/account-job');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -239,7 +239,7 @@ class DriveSync extends EventEmitter {
     this._emitTimer = null;
     this._lastEmit = 0;
     this._device = { id: null };
-    this._person = null;           // { scope, user, name } of the access of now (_who)
+    this._person = null;           // { scope, owner } of the access of now (_who)
     this._meAt = 0;
     this._deferrals = new Map();    // `${folder}|${key}` → runs a file waited (still being written)
     this.up = createLimiter(() => this._cfg.settings.upKBs);
@@ -274,29 +274,43 @@ class DriveSync extends EventEmitter {
     return serverKey(typeof this.api.scope === 'function' ? this.api.scope() : '');
   }
 
-  /** Who the access of now belongs to, asked from the server: { scope, user, name }. */
+  /** Who the access of now belongs to, asked from the server: { scope, owner }. */
   async _who() {
     const scope = this._scopeKey();
     if (this._person && this._person.scope === scope) return this._person;
     const { me } = await this.api.me();
-    if (!me.id) throw new DriveError('no person', { code: 'no_user' });
-    this._person = { scope, user: me.id, name: me.name };
+    const owner = ownerOf(this.api, me);
+    if (!owner) throw new DriveError('no person', { code: 'no_user' });
+    this._person = { scope, owner };
     return this._person;
   }
 
   /**
    * Does the folder belong to the access of now? → { ok }, { ask } (who is that? _who()), { adopt } (the same person with a new
-   * access) or { reason }: 'other_server', 'other_person', 'unsure' (nothing is known about its person: continueFolder()).
+   * access) or { reason }: 'other_server', 'other_person', 'unsure' (its person or its Drive folder may be another one:
+   * continueFolder()).
    */
   _belongs(f) {
     const scope = this._scopeKey();
     if (!f.scope || f.scope === scope) return { ok: true };
     const server = this._serverKey();
     if (!server) return { ask: true };
-    if (!f.owner) return { reason: 'unsure' };
-    if (f.owner.server !== server) return { reason: 'other_server' };
+    if (f.owner && f.owner.server !== server) return { reason: 'other_server' };
+    if (!f.owner || f.doubt === scope) return { reason: 'unsure' };
     if (!this._person || this._person.scope !== scope) return { ask: true };
-    return this._person.user === f.owner.user ? { adopt: true } : { reason: 'other_person' };
+    const w = whose(f.owner, this._person.owner);
+    return w === 'same' ? { adopt: true } : { reason: w === 'server' ? 'other_server' : w === 'person' ? 'other_person' : 'unsure' };
+  }
+
+  /** Is its folder in Drive the one it was: number, name and area? (For the access of now.) */
+  async _targetStands(f) {
+    const { nodeId, areaId, label } = f.target;
+    // nothing was sent yet: its folder is made on the first run
+    if (!nodeId) return f.mode === 'backup';
+    const names = String(label || '').split(' › ');
+    if (f.mode === 'backup') return this.api.isPlace(nodeId, { name: f.remoteName || '-', areaId, area: names[0] });
+    // an area may have the separator in its name: then it does not fit, and the folder waits for an answer
+    return this.api.isPlace(nodeId, { name: names.length > 1 ? names[names.length - 1] : '', areaId, area: names[0] });
   }
 
   /**
@@ -305,11 +319,11 @@ class DriveSync extends EventEmitter {
    * the same files are not uploaded again, and nothing is deleted on either side.
    */
   async _adopt(f) {
-    const { scope, user } = this._person;
+    const { scope, owner } = this._person;
     await this._state(f).catch(() => null);
     this._states.set(f.id, freshState(scope));
     await this._writeState(f.id);
-    Object.assign(f, { scope, owner: { server: this._serverKey(), user }, told: null, adopted: true });
+    Object.assign(f, { scope, owner, doubt: null, told: null, adopted: true });
     Object.assign(this._runtime(f.id), { confirm: null, suspect: null, allowDeletes: false, allowSuspect: false, dirty: true });
     this._save();
     this.log.info('Drive sync: a folder goes on with the new access of its person');
@@ -321,7 +335,7 @@ class DriveSync extends EventEmitter {
     if (f.told === scope || f.paused || this._cfg.settings.paused) return;
     f.told = scope;
     this._save();
-    this.emit('stopped', { id: f.id, reason, name: path.win32.basename(f.path) || f.path, person: reason === 'other_person' && this._person ? this._person.name : null });
+    this.emit('stopped', { id: f.id, reason, name: path.win32.basename(f.path) || f.path, person: reason === 'other_person' && this._person ? this._person.owner.name : null });
   }
 
   /**
@@ -333,13 +347,10 @@ class DriveSync extends EventEmitter {
     if (!f) throw new DriveError('no such folder', { code: 'not_found' });
     if (this._belongs(f).reason !== 'unsure') throw new DriveError('nothing to confirm', { code: 'invalid' });
     return accountJob(this.api, async () => {
-      await this._who();
-      let n = null;
-      if (f.target.nodeId) {
-        try { n = await this.api.node(f.target.nodeId); } catch (err) { if (!err || (err.status !== 404 && err.status !== 403)) throw err; }
-      }
-      const name = f.mode === 'backup' ? f.remoteName : String(f.target.label || '').split(' › ').pop();
-      if (!n || !n.isDir || n.deleted || n.encrypted || !name || (n.parentId !== null && S.keyOf(n.name) !== S.keyOf(name))) return { ok: false, code: 'target_other', error: 'its folder in Drive is another one' };
+      const { owner } = await this._who();
+      // asked before it was known who is there now
+      if (f.owner && !['same', 'unsure'].includes(whose(f.owner, owner))) { this._emit(true); throw new DriveError('of somebody else', { code: 'invalid' }); }
+      if (!(await this._targetStands(f))) return { ok: false, code: 'target_other', error: 'its folder in Drive is another one' };
       await this._adopt(f);
       this._emit(true);
       this.sync(f.id, { full: true });
@@ -501,7 +512,7 @@ class DriveSync extends EventEmitter {
       watching: rt.watching,
       lastSyncAt: f.lastSyncAt,
       // 'other_person': who is signed in now (from the server); 'unsure': continueFolder() is offered
-      person: reason === 'other_person' && this._person ? this._person.name : null,
+      person: reason === 'other_person' && this._person ? this._person.owner.name : null,
       canContinue: reason === 'unsure',
     };
   }
@@ -1017,7 +1028,10 @@ class DriveSync extends EventEmitter {
     if (!this._belongs(f).ok) {
       try {
         if (this._belongs(f).ask) await this._who();
-        if (this._belongs(f).adopt) await this._adopt(f);
+        if (this._belongs(f).adopt) {
+          if (await this._targetStands(f)) await this._adopt(f);
+          else { f.doubt = this._scopeKey(); this._save(); }
+        }
       } catch (err) {
         this.log.info(`Drive sync: whose folder it is could not be asked (${codeOf(err)})`);
         if (isNetwork(err)) this._retryLater();
@@ -1143,12 +1157,12 @@ class DriveSync extends EventEmitter {
     this._device.id = m.me.deviceId || null;
     this._meAt = this.now();
     ctx.me = m;
-    if (m.me.id) {
-      this._person = { scope: this._scopeKey(), user: m.me.id, name: m.me.name };
-      const owner = { server: this._serverKey(), user: m.me.id };
+    const owner = ownerOf(this.api, m.me);
+    if (owner) {
+      this._person = { scope: this._scopeKey(), owner };
       let noted = false;
       for (const f of this._cfg.folders) {
-        if (f.scope !== this._person.scope || (f.owner && f.owner.user === owner.user && f.owner.server === owner.server)) continue;
+        if (f.scope !== this._person.scope || JSON.stringify(f.owner) === JSON.stringify(owner)) continue;
         f.owner = owner;
         noted = true;
       }

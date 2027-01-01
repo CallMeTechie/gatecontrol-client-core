@@ -326,7 +326,7 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
     assert.deepEqual([(await svc4.shopping()).pending, srv.state.shopItems.get(list.items[2]).checked], [0, false]);
   });
 
-  for (const [who, running] of [['same', true], ['same', false], ['other person', true], ['other person', false], ['other server', true], ['other server', false], ['unknown', false]]) {
+  for (const [who, running] of [['same', true], ['same', false], ['other person', true], ['other person', false], ['other server', true], ['other server', false], ['unknown', false], ['other name', true], ['other name', false], ['new name', false]]) {
     it(`what waits at a new access: ${who}, ${running ? 'while the app runs' : 'set up while it was closed'}`, async () => {
       const { srv, svc, store } = await setup({ features: [...ALL, 'calendarEvents'] });
       const { list } = seed(srv);
@@ -340,6 +340,8 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
       srv.down = false;
       srv.state.access = ['gc_token', 'gc_new'];
       if (who === 'other person') srv.state.user = { id: 12, name: 'Jenny Muster' };
+      // the same number: a server set up anew – or the person has a new name, which only the installation tells
+      if (who === 'other name' || who === 'new name') srv.state.user = { id: 1, name: 'Jenny Muster' };
       const there = who === 'other server' ? await notesServer({ features: [...ALL, 'calendarEvents'] }) : srv;
       if (there !== srv) cleanup.push(() => there.close());
       const key = there === srv ? 'gc_new' : 'gc_token';
@@ -347,7 +349,13 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
         apiClient: new ApiClient(there.url, key, log), log, store, protect: null, getLang: () => 'de', pushClient: null, notificationCenter: null, dialogPath: () => null, timing: { retryMinMs: 10, retryMaxMs: 20 },
       });
       const dropped = [];
+      const asks = [];
       now.on('dropped', (e) => dropped.push(e));
+      now.on('ask', (e) => asks.push(e));
+      if (who === 'new name') {
+        for (const k of ['notesShopQueue', 'notesEventQueue']) store.set(k, { ...store.get(k), owner: { ...store.get(k).owner, installation: 'c'.repeat(32) } });
+        now.api.http.apiClient.installation = 'c'.repeat(32);
+      }
       if (running) {
         now.api.http.apiClient.configure(there.url, key);
         await now.resetForNewServer();
@@ -357,7 +365,15 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
         await now.check();
       }
       const sent = () => there.state.requests.filter((r) => r.method === 'POST' && /shopping\/ops|events$/.test(r.path)).length;
-      if (who === 'same') {
+      if (who === 'unknown' || who === 'other name') {
+        // it waits, nothing goes out and nothing is lost, until the person says so
+        await now.shopping();
+        await now.check();
+        assert.deepEqual([sent(), dropped, asks, now.unsent()], [0, [], [{ count: 2, was: who === 'unknown' ? '' : 'Max Muster', now: srv.state.user.name }], 2]);
+        now.answerLeft(running);
+        if (!running) assert.deepEqual([dropped, now.unsent()], [[{ count: 2 }], 0]);
+      }
+      if (who === 'same' || who === 'new name' || (who === 'other name' && running)) {
         await now.shopping();
         for (let i = 0; i < 100 && sent() < 2; i++) await new Promise((r) => { setTimeout(r, 10); });
         assert.deepEqual([sent(), srv.state.shopItems.get(list.items[0]).checked, dropped], [2, true, []]);
@@ -366,10 +382,39 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
         assert.deepEqual([sent(), dropped], [0, [{ count: 2 }]]);
       }
       assert.deepEqual(['notesShopQueue', 'notesEventQueue'].map((k) => store.get(k).ops.length), [0, 0]);
-      const left = store.get('notesLeftQueues');
-      assert.deepEqual([left.shop, left.events], [[], []]);
+      assert.deepEqual(store.get('notesLeftQueues') || [], []);
     });
   }
+
+  it('what waits keeps its person without a connection, and is never put with that of somebody unknown', async () => {
+    const { srv, svc, store } = await setup({ features: [...ALL, 'calendarEvents'] });
+    const { list } = seed(srv);
+    await svc.shopping();
+    srv.down = true;
+    await svc.shoppingOps([{ op: 'item_check', id: list.items[0], checked: true }]);
+    svc.stop();
+    const { owner } = store.get('notesShopQueue');
+    assert.equal(owner.user, 1);
+    // started without a connection, and stored again
+    const again = service(srv, { store });
+    await again.check();
+    await again.shoppingOps([{ op: 'item_check', id: list.items[1], checked: true }]);
+    assert.deepEqual([store.get('notesShopQueue').owner, store.get('notesShopQueue').ops.length], [owner, 2]);
+
+    // something of an earlier version lies there already
+    store.set('notesLeftQueues', [{ owner: null, shop: [{ op: 'item_check', id: list.items[2], checked: true }], events: [] }]);
+    srv.down = false;
+    srv.state.access = ['gc_token', 'gc_new'];
+    const asks = [];
+    again.on('ask', (e) => asks.push(e));
+    again.api.http.apiClient.configure(srv.url, 'gc_new');
+    await again.resetForNewServer();
+    await again.check();
+    await again.shopping();
+    for (let i = 0; i < 100 && store.get('notesShopQueue').ops.length; i++) await new Promise((r) => { setTimeout(r, 10); });
+    assert.deepEqual(list.items.slice(0, 3).map((id) => srv.state.shopItems.get(id).checked), [true, true, false]);
+    assert.deepEqual([asks.map((a) => a.count), store.get('notesLeftQueues').length, again.unsent()], [[1], 1, 1]);
+  });
 
   it('a list at a task: the suggestion, attaching, „alles abgehakt“ completes the task — and back', async () => {
     const routes = new Map();
