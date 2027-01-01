@@ -64,6 +64,7 @@ const { MessengerError: MailError } = MessengerApi;
 const JSON_TIMEOUT_MS = 25000;
 const BULK_TIMEOUT_MS = 60000;      // a part of 500 mails: the plugin moves them on the mail server first
 const ACCOUNT_TIMEOUT_MS = 90000;   // adding an account: the server logs in to IMAP and SMTP first
+const AI_WAIT_MS = 10 * 60000;       // a model at home needs minutes
 const IMAGE_TIMEOUT_MS = 20000;
 const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
 // POST ai/<id>/todo/<n>: into a calendar; Mail 1.19.0: taken over as a task (or out again)
@@ -221,6 +222,35 @@ class MailApi {
     const params = mail.searchQuery(query);
     if (!params) throw new MailError('invalid search', { code: 'invalid' });
     return mail.normalizeList(await this.api('GET', 'search', { params, timeout: params.stage && params.stage !== 'far' ? JSON_TIMEOUT_MS : 60000 }));
+  }
+
+  /** „Mit KI“ (feature `aiSearch`): a sentence → filters. Only the sentence and the day go along. */
+  async understand(q, today) {
+    const s = typeof q === 'string' ? q.replace(/\s+/g, ' ').trim() : '';
+    if ([...s].length < 3 || s.length > 300) throw new MailError('invalid sentence', { code: 'invalid' });
+    return mail.normalizeUnderstood(await this._aiAnswer('search/understand', { q: s, ...(typeof today === 'string' ? { today } : {}) }));
+  }
+
+  /**
+   * „Antwort aus den Treffern“: the text of the mails `ids` (≤ 5) goes to the AI. `to`: the receivers the person was shown
+   * (me.aiSearch.recipients) — the server sends nothing when they changed (409 recipients_changed).
+   */
+  async answer({ question, ids, to, today } = {}) {
+    const s = typeof question === 'string' ? question.replace(/\s+/g, ' ').trim() : '';
+    const list = Array.isArray(ids) ? ids.map((x) => this._id(x)) : [];
+    if ([...s].length < 3 || s.length > 300 || !list.length || list.length > 5 || new Set(list).size !== list.length) throw new MailError('invalid question', { code: 'invalid' });
+    return mail.normalizeAnswer(await this._aiAnswer('search/answer', { question: s, ids: list, to: mail.aiRecipients(to), ...(typeof today === 'string' ? { today } : {}) }), list);
+  }
+
+  /** A question to the AI; one that takes longer (a model at home) is fetched until it is there, AI_WAIT_MS at most. */
+  async _aiAnswer(p, body) {
+    const until = Date.now() + AI_WAIT_MS;
+    let r = await this.api('POST', p, { body, timeout: 60000 });
+    while (r && typeof r.pending === 'string') {
+      if (!/^[0-9a-f]{24}$/.test(r.pending) || Date.now() > until) throw new MailError('no answer in time', { code: 'timeout' });
+      r = await this.api('GET', `search/ai/${r.pending}`, { timeout: 60000 });
+    }
+    return r;
   }
 
   async thread(id) { return mail.normalizeThread(await this.api('GET', `threads/${this._id(id)}`)); }
