@@ -223,6 +223,7 @@ function normalizeFolder(raw) {
     target,
     scope: typeof r.scope === 'string' && /^[0-9a-f]{16}$/.test(r.scope) ? r.scope : null,
     paused: bool(r.paused, false),
+    undo: bool(r.undo, false), // "Rückgängig machen" was decided and is not noted in the state yet
     addedAt: drive.msOf(r.addedAt),
     lastSyncAt: drive.msOf(r.lastSyncAt),
   };

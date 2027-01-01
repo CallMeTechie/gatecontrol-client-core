@@ -273,8 +273,8 @@ class DriveSync extends EventEmitter {
       const fresh = !!f && !f.lastSyncAt;
       this._rt.set(id, {
         state: fresh ? 'syncing' : 'idle', reason: fresh ? 'queued' : null, dirty: true, total: 0, done: 0, current: null, failed: 0, failure: null, blocked: 0, blockedName: null,
-        confirm: null, allowDeletes: false, restore: false, files: null, bytes: null, skipped: 0, named: [], pendingDeletes: 0, pendingUntil: null,
-        conflicts: 0, watching: false, suspect: null, allowSuspect: false, undo: false, held: 0, timeTravel: 0,
+        confirm: null, allowDeletes: false, restore: false, files: null, bytes: null, skipped: 0, named: [], apart: [], pendingDeletes: 0, pendingUntil: null,
+        conflicts: 0, watching: false, suspect: null, allowSuspect: false, held: 0, timeTravel: 0,
       });
     }
     return this._rt.get(id);
@@ -335,7 +335,7 @@ class DriveSync extends EventEmitter {
     this._queue.clear();
     this._states.clear();
     this._guard = null;
-    for (const rt of this._rt.values()) { rt.confirm = null; rt.allowDeletes = false; rt.restore = false; rt.suspect = null; rt.allowSuspect = false; rt.undo = false; }
+    for (const rt of this._rt.values()) { rt.confirm = null; rt.allowDeletes = false; rt.restore = false; rt.suspect = null; rt.allowSuspect = false; }
     this._device = { id: null };
     this._meAt = 0;
     this._emit(true);
@@ -407,6 +407,8 @@ class DriveSync extends EventEmitter {
       // what is left out; of these the ones whose name does not go on the other side (the first few)
       skipped: rt.skipped,
       skippedNames: { count: rt.named.length, names: rt.named.slice(0, 5) },
+      // both sides had them until one of them gave them a name the other does not take: { pc, drive } (the names now)
+      apart: { count: rt.apart.length, items: rt.apart.slice(0, 5).map((x) => ({ ...x })) },
       pendingDeletes: rt.pendingDeletes,
       // the first time one of them goes into Drive's trash (ms) or null
       pendingUntil: rt.pendingUntil,
@@ -640,7 +642,9 @@ class DriveSync extends EventEmitter {
     const was = this._isLocked();
     this._guard = g.locked ? { locked: true, incident: g.incident || null } : null;
     if (g.decided === 'undo') {
-      for (const f of this._cfg.folders) { this._runtime(f.id).undo = true; this._noteUndo(f); }
+      // noted at once, in the settings: a state that cannot be written now, or an app that ends, does not lose it
+      for (const f of this._cfg.folders) if (!f.scope || f.scope === this._scopeKey()) f.undo = true;
+      this._save();
       this.log.info('Drive sync: Drive undid the changes of this PC – the files come back from Drive');
     }
     this._emit(true);
@@ -648,16 +652,6 @@ class DriveSync extends EventEmitter {
       this._retry = 0;
       this.syncAll({ full: true });
     }
-  }
-
-  /** "Rückgängig machen" is to be done in this folder, also after a restart. */
-  async _noteUndo(f) {
-    try {
-      const st = await this._state(f);
-      if (!this._runtime(f.id).undo) return; // done meanwhile
-      st.undo = true;
-      await this._writeState(f.id);
-    } catch (err) { this.log.warn(`Drive sync state not written: ${err.code || err.message}`); }
   }
 
   /** A write was refused because Drive stopped this device (423 device_locked). */
@@ -956,7 +950,7 @@ class DriveSync extends EventEmitter {
       ctx.geo = typeof this.api.geoAllowed === 'function' ? await this.api.geoAllowed().catch(() => false) : false;
       await this._ensureTarget(ctx);
       const touched = await this._pullRemote(ctx);
-      if (q.remote && !q.full && !touched && !rt.dirty && rt.watching && !rt.undo && !st.undo && !Object.keys(st.owed).length && st.base && Object.keys(st.base).length) {
+      if (q.remote && !q.full && !touched && !rt.dirty && rt.watching && !f.undo && !st.undo && !Object.keys(st.owed).length && st.base && Object.keys(st.base).length) {
         rt.state = 'idle';
         rt.reason = null;
         return;
@@ -1233,6 +1227,7 @@ class DriveSync extends EventEmitter {
     const unsure = [];      // here, but not looked at: they (and what is below) stay as they are on both sides
     const failed = [];      // … those of them that could not be read (no links)
     const named = new Map(); // left out for the name: key → path
+    const here = new Map();  // … key → { dir, abs, size, mtime, id }
     let skipped = 0;
     let bytes = 0;
     let files = 0;
@@ -1250,14 +1245,21 @@ class DriveSync extends EventEmitter {
         if (e.isSymbolicLink()) { unsure.push(S.keyOf(r)); continue; }
         if (e.isDirectory()) {
           const why = S.excluded(r, { dir: true }, settings);
-          if (why) { skipped++; if (why === 'name') named.set(S.keyOf(r), r); continue; }
+          if (why) {
+            skipped++;
+            if (why === 'name') {
+              named.set(S.keyOf(r), r);
+              here.set(S.keyOf(r), { dir: true, name: e.name, abs: path.join(abs, e.name), id: await idOf(path.join(abs, e.name)) });
+            }
+            continue;
+          }
           out.set(S.keyOf(r), { path: r, dir: true, size: 0, mtime: 0 });
           await walk(path.join(abs, e.name), r);
         } else if (e.isFile()) {
           let s;
           try { s = await fs.promises.stat(path.join(abs, e.name)); } catch { unsure.push(S.keyOf(r)); failed.push(S.keyOf(r)); rt.dirty = true; continue; }
           const why = S.excluded(r, { dir: false, size: s.size }, settings) || (s.size === 0 && !ctx.emptyOk ? 'empty' : null);
-          if (why) { left.add(S.keyOf(r)); if (why !== 'temp') skipped++; if (why === 'name') named.set(S.keyOf(r), r); continue; }
+          if (why) { left.add(S.keyOf(r)); if (why !== 'temp') skipped++; if (why === 'name') { named.set(S.keyOf(r), r); here.set(S.keyOf(r), { dir: false, name: e.name, size: s.size, mtime: Math.floor(s.mtimeMs), id: await idOf(path.join(abs, e.name)) }); } continue; }
           files++;
           bytes += s.size;
           out.set(S.keyOf(r), { path: r, dir: false, size: s.size, mtime: Math.floor(s.mtimeMs) });
@@ -1265,6 +1267,7 @@ class DriveSync extends EventEmitter {
       }
     };
     await walk(root, '');
+    await this._findApart(ctx, out, here, { dirs: unreadable, unsure });
     await this._stillThere(ctx);
     rt.skipped = skipped;
     rt.files = files;
@@ -1290,6 +1293,12 @@ class DriveSync extends EventEmitter {
         continue;
       }
       if (!o.undo && local.has(key) && !unseen(unread, key)) continue;
+      if (S.excluded(r.path, { dir: r.dir }, this._cfg.settings) === 'name') {
+        // renamed in Drive to what does not come to this PC: nothing of the person's was deleted here
+        if (o.undo) this._holdBack(ctx, local, unread, S.keyOf(o.pc));
+        else delete st.base[k];
+        continue;
+      }
       // another file of the same name in Drive now
       if (r.nodeId !== o.nodeId) Object.assign(o, { nodeId: r.nodeId, rev: r.rev, size: r.size, mtime: r.mtime, sha256: r.sha256 });
       o.path = r.path;
@@ -1310,6 +1319,21 @@ class DriveSync extends EventEmitter {
     if (!l || l.dir) return;
     st.quarantine[key] = { size: l.size, mtime: l.mtime };
     delete st.base[key];
+  }
+
+  /** The folder above a held-back file (or one still to be replaced) has another name or place now: held back there. */
+  _followHeld(ctx, local, remote, unread) {
+    const { st } = ctx;
+    const went = [];
+    const look = (k, was) => { if (was && !local.has(k) && !unseen(unread, k) && !unread.left.has(k)) went.push([S.baseName(k), was]); };
+    for (const [k, q] of Object.entries(st.quarantine)) look(k, q);
+    for (const o of Object.values(st.owed)) if (o.undo) look(S.keyOf(o.pc), o.bad);
+    if (!went.length) return;
+    for (const [k, l] of local) {
+      if (l.dir || st.base[k] || st.quarantine[k] || remote.has(k)) continue;
+      const name = S.baseName(k);
+      if (went.some(([n, w]) => n === name && w.size === l.size && w.mtime === l.mtime)) this._holdBack(ctx, local, unread, k);
+    }
   }
 
   /** What could not be looked at when "Rückgängig machen" was noted: what is new there is held back once it can be. */
@@ -1334,7 +1358,14 @@ class DriveSync extends EventEmitter {
     this._holdUnseen(ctx, local, all, unread);
     const back = new Set();
     for (const [k, o] of Object.entries(st.owed)) if (o.undo) { back.add(k); back.add(S.keyOf(o.pc)); }
-    const out = (k) => unread.left.has(k) || back.has(k) || unread.unsure.some((u) => S.under(k, u));
+    const parted = Object.keys(st.parted).filter((k) => all.has(k) && !local.has(k));
+    const apart = [];
+    const told = new Set(); // each name on the PC once, also where it may be one of several
+    for (const k of parted) {
+      const p = st.parted[k].find((x) => !told.has(x.key));
+      if (p) { told.add(p.key); apart.push({ pc: p.name, drive: S.baseName(st.base[k].path) }); }
+    }
+    const out = (k) => unread.left.has(k) || back.has(k) || parted.some((u) => S.under(k, u)) || unread.unsure.some((u) => S.under(k, u));
     const big = new Set(); // in Drive, but left out now
     const named = new Map(unread.named);
     let more = 0;
@@ -1351,7 +1382,11 @@ class DriveSync extends EventEmitter {
         if (r.dir) outDirs.add(k);
         if (sync && st.base[k]) big.add(k);
         // it has such a name only since it was renamed in Drive: the PC keeps it under the old one
-        if (sync && was.has(r.nodeId) && !all.has(was.get(r.nodeId))) big.add(was.get(r.nodeId));
+        if (sync && was.has(r.nodeId) && !all.has(was.get(r.nodeId))) {
+          const old = was.get(r.nodeId);
+          big.add(old);
+          if (!above && local.has(old)) apart.push({ pc: S.baseName(local.get(old).path), drive: S.baseName(r.path) });
+        }
         if (sync && why === 'name' && !named.has(k)) { named.set(k, r.path); more++; }
         continue;
       }
@@ -1359,6 +1394,7 @@ class DriveSync extends EventEmitter {
     }
     ctx.rt.skipped = unread.skipped + more;
     ctx.rt.named = [...named.values()].map((p) => S.baseName(p));
+    ctx.rt.apart = apart;
     const base = {};
     const keep = [...back];
     for (const [k, e] of Object.entries(st.base)) {
@@ -1368,17 +1404,73 @@ class DriveSync extends EventEmitter {
       if (unread.dirs.some((u) => S.under(k, u))) { if (!local.has(k)) local.set(k, { path: e.path, dir: e.dir, size: e.size, mtime: e.mtime }); }
       base[k] = e;
     }
+    this._followHeld(ctx, local, all, unread);
     // held back after "Rückgängig machen" (not uploaded while unchanged)
     const view = new Map();
     for (const [k, l] of local) if (!out(k) && !big.has(k)) view.set(k, l);
     for (const [k, q] of Object.entries(st.quarantine || {})) {
       if (unseen(unread, k) || unread.left.has(k)) continue; // here, only not to be looked at now
       const l = local.get(k);
+      if (!l && !st.base[k] && (unread.failed.length || unread.dirs.length)) continue; // it may be one of those that could not be looked at
       if (!l || l.dir || l.size !== q.size || l.mtime !== q.mtime || st.base[k]) { delete st.quarantine[k]; continue; }
       view.delete(k);
     }
     ctx.rt.held = Object.keys(st.quarantine || {}).length;
     return { base, local: view, remote, keep, owed: Object.keys(st.owed).filter((k) => !st.owed[k].undo) };
+  }
+
+  /**
+   * What the person gave a name on this PC that does not go to Drive: Drive keeps it under the old one. Noted in the state
+   * (`parted`: old key → what it is now; all of them where several look the same, by size and time) when it is found
+   * unchanged, and true as long as one of them is there, also when it is changed then. Only what was not there in the run before (`outside`) can be it: a copy of long ago is not.
+   */
+  async _findApart(ctx, local, here, unread) {
+    const { st } = ctx;
+    const next = {};
+    const gone = (k) => !!st.base[k] && !local.has(k);
+    const known = new Set(Object.values(st.parted).flat().map((p) => p.key)); // by their names
+    const taken = new Set(known);
+    for (const [k, list] of Object.entries(st.parted)) {
+      if (!gone(k)) continue;
+      const still = [];
+      for (const p of list) {
+        if (unseen(unread, p.key)) { still.push(p); continue; } // not to be looked at now: as it was
+        const hk = here.has(p.key) ? p.key : p.id ? [...here.keys()].find((x) => !known.has(x) && here.get(x).id === p.id && here.get(x).dir === st.base[k].dir) : null;
+        if (!hk) continue;
+        still.push({ key: hk, id: here.get(hk).id || p.id, name: here.get(hk).name });
+        taken.add(hk);
+      }
+      if (still.length) next[k] = still;
+    }
+    const seen = new Set(st.outside);
+    const fresh = [...here].filter(([hk]) => !seen.has(hk) && !taken.has(hk));
+    if (fresh.length) {
+      const missing = Object.keys(st.base).filter((k) => gone(k) && !next[k] && !unseen(unread, k)).sort((a, b) => a.length - b.length);
+      const dirs = new Map(); // what is in such a folder, read once
+      for (const k of missing) {
+        if (Object.keys(next).some((x) => S.under(k, x))) continue;
+        const b = st.base[k];
+        const mine = b.dir ? missing.filter((x) => x !== k && S.under(x, k) && !st.base[x].dir) : [];
+        if (b.dir && !mine.length) continue;
+        for (const [hk, h] of fresh) {
+          if (h.dir !== b.dir) continue;
+          if (h.dir && !dirs.has(hk)) dirs.set(hk, await filesIn(h.abs));
+          const same = h.dir
+            ? mine.every((x) => { const s = dirs.get(hk).get(x.slice(k.length + 1)); return s && s.size === st.base[x].size && s.mtime === st.base[x].mtime; })
+            : h.size === b.size && h.mtime === b.mtime;
+          // several that went, or several that came, may look the same: not sure which is which, Drive keeps them all
+          if (same) (next[k] = next[k] || []).push({ key: hk, id: h.id, name: h.name });
+        }
+      }
+    }
+    st.parted = next;
+    st.outside = [...new Set([...here.keys(), ...st.outside.filter((k) => unseen(unread, k))])].slice(0, 10000);
+  }
+
+  /** A move of a folder takes along what is noted below it. */
+  _moveParted(ctx, fromKey, to) {
+    const at = (k) => (S.under(k, fromKey) ? S.keyOf(to) + k.slice(fromKey.length) : k);
+    ctx.st.parted = Object.fromEntries(Object.entries(ctx.st.parted).map(([k, list]) => [at(k), list.map((p) => ({ ...p, key: at(p.key) }))]));
   }
 
   /** What is to come back from Drive is not going to be deleted there: a delete it waits for is called off. */
@@ -1399,9 +1491,11 @@ class DriveSync extends EventEmitter {
     const { f, st, rt } = ctx;
     let { local, unread } = await this._scanLocal(ctx);
     // after "Rückgängig machen" (Drive 1.6 'guard'): the files come back from Drive first
-    if (rt.undo || st.undo) await this._listUndo(ctx, local, unread);
+    if (f.undo || st.undo) await this._listUndo(ctx, local, unread);
     if (Object.values(st.owed).some((o) => o.undo)) {
-      this._settleOwed(ctx, local, S.remoteByPath(st.tree, st.rootId), unread);
+      const all = S.remoteByPath(st.tree, st.rootId);
+      this._settleOwed(ctx, local, all, unread);
+      this._followHeld(ctx, local, all, unread);
       await this._callOff(ctx);
       await this._fetchUndo(ctx);
       ({ local, unread } = await this._scanLocal(ctx));
@@ -1443,12 +1537,16 @@ class DriveSync extends EventEmitter {
     // another folder in its place (another disk under the same letter, a new one of the same name), or not known yet whether
     // it is the one of the last run (a state of an older version): asked however few
     const other = deletes > 0 && !!ctx.place && st.place !== ctx.place;
-    if (!rt.allowDeletes && !rt.restore && (massPc || other || (massDrive && !tt))) {
+    // asked and not answered yet: still a question when there are fewer now
+    const open = st.asked && (deletes > 0 || driveDeletes > 0);
+    if (!rt.allowDeletes && !rt.restore && (open || massPc || other || (massDrive && !tt))) {
       actions = actions.filter((a) => !isDelete(a) && a.op !== 'deleteLocal');
-      rt.confirm = massDrive && !massPc && !other ? { count: driveDeletes, total: p.files, from: 'drive' } : { count: deletes, total: p.files, from: 'pc' };
+      st.asked = true;
+      rt.confirm = driveDeletes > 0 && !massPc && !other && (massDrive || !deletes) ? { count: driveDeletes, total: p.files, from: 'drive' } : { count: deletes, total: p.files, from: 'pc' };
       this.log.info(`Drive sync: ${rt.confirm.count} of ${p.files} files deleted ${rt.confirm.from === 'drive' ? 'in Drive' : 'on this PC'} at once — waiting for the person`);
     } else {
       rt.confirm = null;
+      st.asked = false;
       if (ctx.place) st.place = ctx.place;
     }
     rt.allowDeletes = false;
@@ -1483,7 +1581,9 @@ class DriveSync extends EventEmitter {
     rt.reason = transfers.length ? 'transfer' : null;
     this._emit();
     // a new file that did not go up may be one of those that went, under another name: these stay in Drive until it is there
+    const unseenNames = new Set(unread.failed.filter((k) => !st.base[k]).map((k) => S.baseName(k)));
     const unsent = (a) => {
+      if (unseenNames.size && Object.entries(v.base).some(([k, b]) => !b.dir && S.under(k, a.key) && unseenNames.has(S.baseName(k)))) return true;
       const waiting = transfers.filter((u) => u.op === 'upload' && !u.nodeId && !st.base[u.key]).map((u) => v.local.get(u.key)).filter(Boolean);
       return waiting.length > 0 && Object.entries(v.base).some(([k, b]) => !b.dir && S.under(k, a.key) && waiting.some((l) => l.size === b.size && l.mtime === b.mtime));
     };
@@ -1639,6 +1739,7 @@ class DriveSync extends EventEmitter {
   async _listUndo(ctx, local, unread) {
     const { st, rt } = ctx;
     const remote = S.remoteByPath(st.tree, st.rootId);
+    const owe = (k, r, l, pc) => { st.owed[k] = { path: r.path, pc, dir: false, undo: true, aside: null, bad: l ? { size: l.size, mtime: l.mtime } : null, nodeId: r.nodeId, rev: r.rev, size: r.size, mtime: r.mtime, sha256: r.sha256 }; };
     for (const [k, b] of Object.entries(st.base)) {
       if (b.dir) continue;
       const r = remote.get(k);
@@ -1647,10 +1748,15 @@ class DriveSync extends EventEmitter {
       if (!r) { this._holdBack(ctx, local, unread, k); continue; }
       if (r.dir || (l && l.dir)) continue;
       if (l && l.size === b.size && l.mtime === b.mtime && r.nodeId === b.nodeId && r.rev === b.rev) continue;
-      st.owed[k] = { path: r.path, pc: l ? l.path : b.path, dir: false, undo: true, aside: null, nodeId: r.nodeId, rev: r.rev, size: r.size, mtime: r.mtime, sha256: r.sha256 };
+      owe(k, r, l, l ? l.path : b.path);
     }
-    // files new on the PC (not in the last agreed state, not in Drive): held back
-    for (const [k, l] of local) if (!l.dir && !st.base[k] && !remote.has(k)) this._holdBack(ctx, local, unread, k);
+    // files new on the PC (not in the last agreed state): held back; where Drive has one of that name, it is Drive's that counts
+    for (const [k, l] of local) {
+      if (l.dir || st.base[k]) continue;
+      const r = remote.get(k);
+      if (!r) this._holdBack(ctx, local, unread, k);
+      else if (!r.dir && !st.owed[k]) owe(k, r, l, l.path);
+    }
     st.unseen = [...new Set([...st.unseen, ...unread.dirs, ...unread.failed])];
     st.undo = false;
     try {
@@ -1659,7 +1765,8 @@ class DriveSync extends EventEmitter {
       st.undo = true;
       throw err;
     }
-    rt.undo = false;
+    ctx.f.undo = false;
+    this._save();
     rt.held = Object.keys(st.quarantine).length;
   }
 
@@ -2159,6 +2266,7 @@ class DriveSync extends EventEmitter {
       return false;
     }
     ctx.st.base = S.rebase(ctx.st.base, m.fromKey, m.to);
+    this._moveParted(ctx, m.fromKey, m.to);
     return true;
   }
 
@@ -2174,6 +2282,7 @@ class DriveSync extends EventEmitter {
       return false;
     }
     ctx.st.base = S.rebase(ctx.st.base, m.fromKey, m.to);
+    this._moveParted(ctx, m.fromKey, m.to);
     return true;
   }
 
@@ -2235,7 +2344,7 @@ class DriveSync extends EventEmitter {
 }
 
 function freshState(scope) {
-  return { v: 1, scope: scope || null, rootId: null, cursor: null, tree: null, base: {}, pending: {}, quarantine: {}, owed: {}, unseen: [], undo: false, place: null, lastSyncAt: null, reassert: false };
+  return { v: 1, scope: scope || null, rootId: null, cursor: null, tree: null, base: {}, pending: {}, quarantine: {}, owed: {}, unseen: [], parted: {}, outside: [], undo: false, asked: false, place: null, lastSyncAt: null, reassert: false };
 }
 
 /** Is `k` (or a folder above it) something this PC could not look at in this scan? */
@@ -2252,6 +2361,7 @@ function parseState(raw) {
   st.lastSyncAt = drive.msOf(raw.lastSyncAt);
   st.reassert = raw.reassert === true;
   st.undo = raw.undo === true;
+  st.asked = raw.asked === true;
   st.place = typeof raw.place === 'string' && /^\d{1,20}:\d{1,20}$/.test(raw.place) ? raw.place : null;
   if (raw.tree && typeof raw.tree === 'object') {
     st.tree = {};
@@ -2272,9 +2382,15 @@ function parseState(raw) {
   for (const [k, o] of Object.entries(raw.owed && typeof raw.owed === 'object' ? raw.owed : {})) {
     if (!o || !S.isInside(o.path) || S.keyOf(o.path) !== k || !drive.posId(o.nodeId)) continue;
     if ((o.pc !== undefined && !S.isInside(o.pc)) || (o.aside && !S.isInside(o.aside))) continue;
-    st.owed[k] = { path: o.path, pc: o.pc || o.path, dir: o.dir === true, undo: o.undo === true, aside: o.aside || null,
+    st.owed[k] = { path: o.path, pc: o.pc || o.path, dir: o.dir === true, undo: o.undo === true, aside: o.aside || null, bad: o.bad && drive.count(o.bad.size) !== null && drive.count(o.bad.mtime) !== null ? { size: o.bad.size, mtime: o.bad.mtime } : null,
       nodeId: o.nodeId, rev: drive.count(o.rev) || 0, size: drive.count(o.size) || 0, mtime: drive.msOf(o.mtime), sha256: drive.sha256Of(o.sha256) };
   }
+  for (const [k, list] of Object.entries(raw.parted && typeof raw.parted === 'object' ? raw.parted : {})) {
+    const ok = (Array.isArray(list) ? list : []).filter((p) => p && typeof p.key === 'string' && p.key.length <= 4096).slice(0, 100)
+      .map((p) => ({ key: p.key, id: typeof p.id === 'string' && /^\d{1,20}$/.test(p.id) ? p.id : null, name: S.baseName(typeof p.name === 'string' ? p.name.slice(0, 400) : p.key) }));
+    if (st.base[k] && ok.length) st.parted[k] = ok;
+  }
+  st.outside = (Array.isArray(raw.outside) ? raw.outside : []).filter((k) => typeof k === 'string' && k.length <= 4096).slice(0, 10000);
   st.unseen = (Array.isArray(raw.unseen) ? raw.unseen : []).filter((k) => S.isInside(k)).slice(0, 10000);
   if (!st.rootId) { st.tree = null; st.cursor = null; }
   return st;
@@ -2287,6 +2403,25 @@ async function placeOf(dir) {
     const a = await ask();
     return a && a === await ask() ? a : null;
   } catch { return null; }
+}
+
+/** The number the disk gives a file or folder, as text (on Windows too long for a Number), or null. */
+async function idOf(file) {
+  try { const s = await fs.promises.stat(file, { bigint: true }); return s.ino > 0n ? String(s.ino) : null; } catch { return null; }
+}
+
+/** The files below `dir` → Map 'folder/name' in lower case → { size, mtime }; what cannot be read is missing. */
+async function filesIn(dir, rel = '', out = new Map()) {
+  const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const e of entries) {
+    const r = S.joinRel(rel, e.name);
+    if (e.isDirectory()) await filesIn(path.join(dir, e.name), r, out);
+    else if (e.isFile()) {
+      const s = await fs.promises.stat(path.join(dir, e.name)).catch(() => null);
+      if (s) out.set(S.keyOf(r), { size: s.size, mtime: Math.floor(s.mtimeMs) });
+    }
+  }
+  return out;
 }
 
 /** The keys of `map` below `fromKey` rewritten to below `toPath`. */
