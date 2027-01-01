@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs').promises;
 const os = require('node:os');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
 const { writeConfig, readConfig, removeConfig } = require('../src/utils/tunnel-config');
 
 describe('tunnel-config', () => {
@@ -24,7 +26,7 @@ describe('tunnel-config', () => {
     assert.equal(await readConfig(file), null);
   });
 
-  it('whoever reads meanwhile finds a whole one', async () => {
+  it('read while it is written: always a whole one, without a pause in between', async () => {
     const texts = ['a', 'b'].map((c) => c.repeat(200000));
     await writeConfig(file, texts[0]);
     let done = false;
@@ -32,14 +34,40 @@ describe('tunnel-config', () => {
     const seen = new Set();
     let reads = 0;
     while (!done) {
-      const t = await fs.readFile(file, 'utf8').catch((err) => err.code);
-      seen.add(texts.includes(t) ? 'whole' : `${t.length} characters: ${t.slice(0, 12)}`);
+      const t = await readConfig(file);
+      seen.add(texts.includes(t) ? 'whole' : `${t === null ? 'none' : t.length}`);
       reads++;
-      await new Promise((r) => { setTimeout(r, 1); });
     }
     await writes;
     assert.deepEqual([...seen], ['whole']);
     assert.ok(reads > 5, `${reads}`);
+  });
+
+  it('another program that reads it again and again never finds a part', async () => {
+    const texts = ['a', 'b'].map((c) => c.repeat(200000));
+    await writeConfig(file, texts[0]);
+    // refused for a moment is possible on Windows, an empty or half one is not
+    const reader = spawn(process.execPath, ['-e', `
+      const fs = require('fs'); const seen = {};
+      const end = () => { console.log(JSON.stringify(seen)); process.exit(); };
+      process.stdin.once('data', end);
+      console.log('reads');
+      setInterval(() => {
+        let t; try { t = fs.readFileSync(process.argv[1], 'utf8'); } catch (e) { t = null; }
+        const what = t === null ? 'refused' : t.length === 200000 && new Set(t).size === 1 ? 'whole' : 'part of ' + t.length;
+        seen[what] = (seen[what] || 0) + 1;
+      }, 3);`, file], { stdio: ['pipe', 'pipe', 'inherit'] });
+    let out = '';
+    reader.stdout.on('data', (d) => { out += d; });
+    try {
+      while (!out.includes('reads')) await new Promise((r) => { setTimeout(r, 10); });
+      for (let i = 0; i < 60; i++) await writeConfig(file, texts[i % 2]);
+      reader.stdin.write('end');
+      await once(reader, 'close');
+    } finally { reader.kill(); }
+    const seen = JSON.parse(out.trim().split('\n').at(-1));
+    assert.ok(seen.whole > 0, JSON.stringify(seen));
+    assert.deepEqual(Object.keys(seen).filter((k) => k.startsWith('part')), [], JSON.stringify(seen));
   });
 
   it('at the same time: one after the other, the last one stays', async () => {

@@ -21,11 +21,11 @@
 const { execFile } = require('child_process');
 const { systemExe } = require('../utils/windows-paths');
 const { promisify } = require('util');
-const fs = require('fs').promises;
 
 const execFileAsync = promisify(execFile);
 
 const { validateCidr, IPV4_RE } = require('../utils/validation');
+const { readConfig } = require('../utils/tunnel-config');
 const editions = require('../services/editions');
 
 const LEGACY_RULE_NAME = editions.LEGACY_RDP_ALLOW_RULE_NAME;
@@ -72,7 +72,7 @@ class RdpAllow {
     let vpnSubnet = null;
 
     try {
-      const config = typeof from === 'function' ? await from() : await fs.readFile(from, 'utf-8');
+      const config = typeof from === 'function' ? await from() : await readConfig(from);
       vpnSubnet = this._parseVpnSubnet(config || '');
     } catch (err) {
       this.log.warn('Config could not be parsed for RDP Allow:', err.message);

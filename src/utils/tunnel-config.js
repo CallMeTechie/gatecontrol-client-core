@@ -3,17 +3,19 @@
 /**
  * GateControl – the WireGuard configuration of the app in its own folder (no administrator rights needed)
  *
- *   writeConfig(file, text)   makes the folder, the file only for its owner. Whoever reads meanwhile finds the one before or the
- *                             new one, never an empty or half one
- *   readConfig(file)          → the text, or null when there is none
+ *   writeConfig(file, text)   makes the folder, the file only for its owner. The new one takes the place of the one before in
+ *                             one step
+ *   readConfig(file)          → the text, or null when there is none. Waits for a write under way: always a whole one
  *   removeConfig(file)        it belongs to a server this PC has left
+ *
+ * Everything in the app reads it here. Another program sees a whole one too, unless it holds the file open for seconds: Windows
+ * does not replace an open file, so after that the new text is written in place, and such a program may find a part of it.
  */
 
 const fs = require('fs').promises;
 const path = require('path');
 
-// Windows does not replace a file somebody has open (the kill switch reading it, a virus scanner): that takes a moment only
-const RETRY_MS = [2, 5, 10, 20, 50, 100, 250, 500];
+const RETRY_MS = [2, 5, 10, 20, 50, 100, 250, 500, 1000, 2000]; // another program (a virus scanner) has the file open
 const HELD = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
 async function patient(fn) {
@@ -25,7 +27,7 @@ async function patient(fn) {
   }
 }
 
-let queue = Promise.resolve(); // one after the other: they share the name of the new file
+let queue = Promise.resolve(); // one after the other, reading too: the app must not hold the file against itself
 function inTurn(fn) {
   const run = queue.then(fn);
   queue = run.catch(() => {});
@@ -46,7 +48,7 @@ const writeConfig = (file, text) => inTurn(async () => {
       await patient(() => fs.rename(fresh, file));
     } catch (err) {
       if (!HELD.has(err.code)) throw err;
-      // held for longer than that: written in place, or the connect would fail
+      // still held: in place, or the connect would fail
       await fs.writeFile(file, text, { mode: 0o600 });
       await fs.rm(fresh, { force: true });
     }
@@ -56,9 +58,7 @@ const writeConfig = (file, text) => inTurn(async () => {
   }
 });
 
-async function readConfig(file) {
-  try { return await fs.readFile(file, 'utf-8'); } catch { return null; }
-}
+const readConfig = (file) => inTurn(() => fs.readFile(file, 'utf-8').catch(() => null));
 
 const removeConfig = (file) => inTurn(() => patient(() => fs.rm(file, { force: true })));
 
