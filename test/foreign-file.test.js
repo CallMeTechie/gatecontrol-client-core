@@ -94,8 +94,8 @@ describe('types that are not opened', () => {
       .filter((l) => !/^\s*(?:\*|\/\/)/.test(l) && /openPath['"\]]*(?:\?\.)?\(/.test(l)).map((l) => `${n}: ${l.trim()}`));
     // the app's own installer, checked by hash and signature
     assert.deepEqual(calls, [
-      'services/updater.js: this._openPath = openPath || ((p) => shell.openPath(p));',
-      'services/updater.js: shellError = await this._openPath(file);',
+      'system/updater.js: this._openPath = openPath || ((p) => shell.openPath(p));',
+      'system/updater.js: shellError = await this._openPath(file);',
     ]);
   });
 

@@ -30,6 +30,7 @@ const ScreenInput = require('./services/screen-input');
 const WindowsRdpInfo = require('./services/windows-rdp-info');
 const ConnectionMonitor = require('./services/connection-monitor');
 const Updater = require('./services/updater');
+const UpdateControl = require('./services/update-control');
 const DnsPolicy = require('./services/dns-policy');
 const ClientPolicyService = require('./services/client-policy');
 const PushClient = require('./services/push-client');
@@ -165,6 +166,7 @@ module.exports = {
   WindowsRdpInfo,
   ConnectionMonitor,
   Updater,
+  UpdateControl,
   DnsPolicy,
   ClientPolicyService,
   PushClient,

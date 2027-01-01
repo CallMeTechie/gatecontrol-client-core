@@ -56,10 +56,23 @@
  *     codes: unsupported · invalid · source · firewall; with `detail`, a text
  *     The app uses it through services/remote-desktop-control.js.
  *
+ *   system.update     the app's update: asked for, loaded, checked against its signature, started; updater.js
+ *     state()                       → { ok, seq, ready, downloading, problem, offered, announced, info, policy }
+ *                                     offered: the version the server named; announced: how often one was found ready;
+ *                                     info, policy: as getUpdateInfo() and getUpdatePolicy() of services/update-control.js
+ *     next({ seq })                 → the same, as soon as it is another one than `seq`, at the latest after 25 s
+ *     watch({ on })                 → { ok }   looks by itself: soon, then every 6 hours
+ *     check() · ensure()            → state()   looks now · until a checked one is there, if there is one
+ *     prepare()                     → { ok, version }   the installer is still the checked one; changes nothing
+ *     launch()                      → { ok, via }       checks again, starts it, watches it for a moment
+ *     codes: not_ready · busy · verify_failed · launch_failed · exited; with `detail`, a text
+ *     The app uses it through services/update-control.js.
+ *
  * `source` is where an area gets what an order must not carry (addresses, names, configurations). One that throws: code
  * 'source', its own text stays out.
  *   names() → { internalDns, wgConfig } | null   (as utils/dns-rules.js rulesFor takes it; null: not connected)
  *   config() → the text of the WireGuard configuration | null
+ *   server() → { url, key } | null   where the update is asked for
  *   split()  → networks and names for the tunnel, one in each line | null (what the configuration says)
  */
 
@@ -246,16 +259,76 @@ function remoteDesktop(log, edition, source, parts) {
   });
 }
 
+const NEXT_MS = 25000;
+
+function update(log, edition, source, publicKey, parts) {
+  let seq = 1;
+  let announced = 0;
+  let last = '';
+  let wake = [];
+  const changed = () => {
+    const now = JSON.stringify(stand());
+    if (now === last) return;
+    last = now;
+    seq += 1;
+    for (const w of wake.splice(0)) w();
+  };
+  const service = later(() => {
+    const u = new (require('./updater'))({ log: log || quiet, product: edition, publicKey, server: () => ask(source, 'server', log), onChange: () => changed(), ...parts });
+    u.onUpdateReady = () => { announced += 1; changed(); };
+    u.onPolicyChange = () => changed();
+    return u;
+  });
+  const stand = () => {
+    const u = service();
+    return {
+      ready: u.isUpdateReady(), downloading: u.isDownloading(), problem: u.problem || null, offered: u.latestRelease ? u.latestRelease.version : null,
+      announced, info: u.getUpdateInfo(), policy: u.getUpdatePolicy(),
+    };
+  };
+  const state = () => { const s = stand(); changed(); return { ok: true, seq, ...s }; };
+  const codes = ['not_ready', 'busy', 'verify_failed', 'launch_failed', 'exited'];
+  // the message of Windows names the file; its folder is nobody's business
+  const told = (r) => (r.ok ? r : { ok: false, code: r.code, detail: String(r.message || '').replace(/[A-Za-z]:\\[^"*<>|]*\\/g, '') });
+  return area({
+    log,
+    name: 'update',
+    orders: {
+      state: { run: async () => state() },
+      next: {
+        takes: { seq: 'number' },
+        async run({ seq: known }) {
+          state();
+          if (known === seq) {
+            await new Promise((r) => {
+              const t = setTimeout(r, NEXT_MS);
+              t.unref?.();
+              wake.push(() => { clearTimeout(t); r(); });
+            });
+          }
+          return state();
+        },
+      },
+      watch: { takes: { on: 'flag' }, run: async ({ on }) => { const u = service(); u.stop(); if (on) u.start(u.onUpdateReady); return { ok: true }; } },
+      check: { run: async () => { await service().check(); return state(); } },
+      ensure: { run: async () => { await service().ensureUpdate(); return state(); } },
+      prepare: { codes, run: async () => { const r = await service().prepareInstall(); changed(); return told(r); } },
+      launch: { codes, run: async () => { const r = await service().launchInstaller(); changed(); return told(r); } },
+    },
+  });
+}
+
 /**
  * @param {object} o
  * @param {object} [o.log]
  * @param {'pro'|'community'} o.edition - whose rules (services/editions.js); without it this throws
  * @param {string} [o.exePath] - the exe the rules are for (the app's own)
  * @param {string} [o.resourcesPath] - the folder with bin/wireguard.dll
+ * @param {string} [o.publicKey] - Ed25519 (PEM) updates are signed with; without it none is taken
  * @param {object} [o.source] - see above
  * @param {object} [o.parts] - tests: what an area gets instead of Windows, e.g. { lanRoute: { api, run } }
  */
-function createSystem({ log = null, edition, exePath = process.execPath, resourcesPath, source = {}, parts = {} } = {}) {
+function createSystem({ log = null, edition, exePath = process.execPath, resourcesPath, publicKey, source = {}, parts = {} } = {}) {
   editions.getEdition(edition);
   return Object.freeze({
     lanRoute: lanRoute(log, parts.lanRoute),
@@ -264,6 +337,7 @@ function createSystem({ log = null, edition, exePath = process.execPath, resourc
     killSwitch: killSwitch(log, edition, source, parts.killSwitch),
     tunnel: tunnel(log, resourcesPath, source),
     remoteDesktop: remoteDesktop(log, edition, source, parts.remoteDesktop),
+    update: update(log, edition, source, publicKey, parts.update),
   });
 }
 
