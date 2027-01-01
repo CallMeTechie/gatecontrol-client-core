@@ -382,17 +382,27 @@ function registerBaseHandlers(electronIpc, ctx) {
   }
 
   /**
-   * This PC belongs to `serverUrl` now. The configuration of another server goes: while the new one does not answer, a connect
-   * would take it and build the tunnel to the old one.
+   * This PC asks `serverUrl` from now on → { confirm, back }
+   *   confirm()  the new server took it: the configuration of another one goes. While the new one gives none, a connect would
+   *              take it and build the tunnel to the old one
+   *   back()     it did not: the server before counts again, with its configuration. After a first setup there is none
    */
-  async function useServer(serverUrl, apiKey) {
-    const before = store.get('server.url');
-    store.set('server.url', serverUrl);
-    store.set('server.apiKey', apiKey);
-    apiClient.configure(serverUrl, apiKey);
-    getUpdater()?.configure(serverUrl, apiKey);
-    if (!before || (toServerOrigin(before) || before) === serverUrl || !wgConfigFile) return;
-    try { await removeConfig(wgConfigFile); } catch (err) { log.error(`The configuration of the server before is still there: ${err.message}`); }
+  function useServer(serverUrl, apiKey) {
+    const before = { url: store.get('server.url'), key: store.get('server.apiKey') };
+    const set = (url, key) => {
+      store.set('server.url', url);
+      store.set('server.apiKey', key);
+      apiClient.configure(url, key);
+      getUpdater()?.configure(url, key);
+    };
+    set(serverUrl, apiKey);
+    return {
+      async confirm() {
+        if (!before.url || (toServerOrigin(before.url) || before.url) === serverUrl || !wgConfigFile) return;
+        try { await removeConfig(wgConfigFile); } catch (err) { log.error(`The configuration of the server before is still there: ${err.message}`); }
+      },
+      back() { if (before.url && before.key) set(before.url, before.key); },
+    };
   }
 
   // Writes a (validated) WireGuard config and remembers where it lives.
@@ -491,7 +501,7 @@ function registerBaseHandlers(electronIpc, ctx) {
     }
 
     beforeServerChange();
-    await useServer(serverUrl, data.token);
+    await useServer(serverUrl, data.token).confirm(); // the code is spent: there is no way back
 
     try {
       let peerId = data.peerId;
@@ -530,17 +540,19 @@ function registerBaseHandlers(electronIpc, ctx) {
     apiKey = apiKey.trim();
 
     beforeServerChange();
-    await useServer(serverUrl, apiKey);
+    const now = useServer(serverUrl, apiKey);
 
     try {
       await apiClient.ping();
 
       const info = await apiClient.register();
+      await now.confirm();
       store.set('server.peerId', String(info.peerId));
       apiClient.setPeerId(info.peerId);
       resetForNewServer();
       return { success: true, peerId: info.peerId };
     } catch (err) {
+      now.back();
       return { success: false, error: err.message };
     }
   });

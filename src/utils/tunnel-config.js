@@ -60,6 +60,9 @@ const writeConfig = (file, text) => inTurn(async () => {
 
 const readConfig = (file) => inTurn(() => fs.readFile(file, 'utf-8').catch(() => null));
 
-const removeConfig = (file) => inTurn(() => patient(() => fs.rm(file, { force: true })));
+const removeConfig = (file) => inTurn(async () => {
+  await fs.rm(`${file}.new`, { force: true }).catch(() => {}); // left behind by a write that was cut off
+  await patient(() => fs.rm(file, { force: true }));
+});
 
 module.exports = { writeConfig, readConfig, removeConfig };

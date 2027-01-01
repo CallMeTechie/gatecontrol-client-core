@@ -21,8 +21,10 @@ describe('tunnel-config', () => {
     assert.equal(await readConfig(file), 'two');
     assert.deepEqual(await fs.readdir(path.dirname(file)), ['gc.conf']);
     if (process.platform !== 'win32') assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+    await fs.writeFile(`${file}.new`, 'cut off');
     await removeConfig(file);
     await removeConfig(file);
+    assert.deepEqual(await fs.readdir(path.dirname(file)), []);
     assert.equal(await readConfig(file), null);
   });
 

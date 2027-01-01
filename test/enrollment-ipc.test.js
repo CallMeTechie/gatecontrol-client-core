@@ -65,15 +65,36 @@ describe('another server: its configuration is not taken over', () => {
     try { await fn(file, () => fs.existsSync(file)); } finally { await fsp.rm(dir, { recursive: true }); }
   }
 
-  it('the local one goes, also when the new server does not answer', async () => {
-    for (const down of [false, true]) {
+  const OLD = { 'server.url': 'https://old.example.com', 'server.apiKey': 'gc_old', 'server.peerId': '7' };
+
+  it('the new server took this PC: the local one goes, before anything connects again', async () => {
+    await withFile(async (file, there) => {
+      const { handlers, stored, ctx } = makeCtx({ file });
+      Object.assign(stored, OLD);
+      let atRestart = null;
+      ctx.onServerChanged = () => { atRestart = there(); };
+      const again = {};
+      registerBaseHandlers({ handle: (ch, f) => { again[ch] = f; }, on() {} }, ctx);
+      assert.ok(handlers);
+      assert.equal((await again['server:setup']({}, KEY)).success, true);
+      await new Promise((r) => { setImmediate(r); });
+      assert.deepEqual([there(), atRestart, stored['server.url'], stored['server.peerId']], [false, false, KEY.url, '99']);
+    });
+  });
+
+  it('it did not (no answer, wrong key, no device): all is as before', async () => {
+    for (const step of ['ping', 'register']) {
       await withFile(async (file, there) => {
-        const { handlers, stored, ctx } = makeCtx({ file });
-        stored['server.url'] = 'https://old.example.com';
-        if (down) ctx.apiClient.ping = async () => { throw new Error('timeout'); };
-        assert.equal((await handlers['server:setup']({}, KEY)).success, !down);
-        assert.equal(there(), false);
-        assert.equal(stored['server.url'], KEY.url);
+        const { handlers, stored, ctx, calls } = makeCtx({ file });
+        Object.assign(stored, OLD);
+        const updater = [];
+        ctx.updater.configure = (...a) => updater.push(a);
+        ctx.apiClient[step] = async () => { throw new Error('timeout'); };
+        assert.deepEqual(await handlers['server:setup']({}, KEY), { success: false, error: 'timeout' });
+        assert.equal(there(), true);
+        assert.deepEqual(stored, OLD);
+        assert.deepEqual(calls.configure.at(-1), { url: OLD['server.url'], key: 'gc_old' });
+        assert.deepEqual(updater.at(-1), [OLD['server.url'], 'gc_old']);
       });
     }
   });
