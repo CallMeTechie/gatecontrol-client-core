@@ -39,6 +39,7 @@ class ConnectionMonitor {
     this._peerCheckEveryN = 2; // Check peer status every Nth cycle
     this._peerCheckMinMs = null; // set while push delivers the peer state
     this._lastPeerCheck = 0;
+    this._peerAsking = false;
   }
 
   /**
@@ -193,9 +194,11 @@ class ConnectionMonitor {
       this._peerCheckCounter++;
       if (this._peerCheckCounter < this._peerCheckEveryN) return;
     }
+    if (this._peerAsking) return;
     this._peerCheckCounter = 0;
     this._lastPeerCheck = Date.now();
 
+    this._peerAsking = true;
     try {
       const peerInfo = await this.apiClient.getPeerInfo();
       this.supportBundleRequest(this.apiClient.supportBundleRequest || null);
@@ -205,6 +208,8 @@ class ConnectionMonitor {
       }
     } catch (err) {
       this.log.debug('Peer status check failed:', err.message);
+    } finally {
+      this._peerAsking = false;
     }
   }
 
@@ -218,6 +223,10 @@ class ConnectionMonitor {
     if (this.onStats) {
       this.onStats({ connected: false });
     }
+
+    // Kommt vom Server keine Antwort durch den Tunnel, kann das Gerät gesperrt sein: fragen wie sonst auch, ohne darauf zu
+    // warten. Kommt die Antwort erst beim Neuverbinden, gilt sie auch dort (peerDisabled).
+    this._checkPeerStatus();
 
     if (this.failCount >= this.maxFailures) {
       this.log.error('Max failures reached, triggering reconnect');

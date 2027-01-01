@@ -7,7 +7,7 @@ const { createConnectionFlow, inOrder } = require('../src/lifecycle/connection-f
 const turn = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 
 /** A flow with a tunnel and a kill switch that write down what they do; `hold(name)` stops at a step until released. */
-function setup({ wanted = true, verify, maxRetries = 3, blocks = true, reconnectDelay = () => 1 } = {}) {
+function setup({ wanted = true, verify, maxRetries = 3, blocks = true, reconnectDelay = () => 1, log = { info() {}, warn() {}, debug() {}, error() {} } } = {}) {
   const seen = []; const held = new Map(); const fails = [];
   const at = async (name) => { seen.push(name); const h = held.get(name); if (h) { h.reached(); await h.gate; } };
   const hold = (name) => {
@@ -28,7 +28,7 @@ function setup({ wanted = true, verify, maxRetries = 3, blocks = true, reconnect
     disconnect: async () => { await at('tunnel down'); world.tunnel = false; },
   };
   const flow = createConnectionFlow({
-    log: { info() {}, warn() {}, debug() {}, error() {} }, tunnel, killSwitch, reconnectDelay, maxRetries,
+    log, tunnel, killSwitch, reconnectDelay, maxRetries,
     verify: verify && (async () => { await at('verify'); return verify(); }),
   });
   const says = [];
@@ -177,6 +177,30 @@ describe('connection flow', () => {
     assert.equal(await s.connect(), true);
     assert.equal(await restoring, true);
     assert.deepEqual([s.says, s.seen.filter((x) => x === 'prepare').length], [['connected', 'connected'], 1]);
+  });
+
+  it('… also while an attempt runs: the pause after it is left out, only that one', async () => {
+    const waits = [];
+    const s = setup({ reconnectDelay: (i) => { waits.push(i); return i === 1 ? 60000 : 1; } });
+    await s.connect();
+    const h = s.hold('tunnel');
+    s.fails.push(new Error('a'), new Error('b'));
+    const restoring = s.flow.reconnect(s.handlers);
+    await h.arrived;
+    const asked = s.connect();
+    h.release();
+    assert.deepEqual(await Promise.all([restoring, asked]), [true, true]);
+    assert.deepEqual(waits, [0, 1, 2]);
+  });
+
+  it('a connect that is still busy when the connection is lost: the log names the reason', async () => {
+    const said = [];
+    const s = setup({ log: { info: (m) => said.push(m), warn() {}, debug() {}, error() {} } });
+    const on = s.flow.connect({ ...s.handlers, connected: (run) => run.pause(60000) });
+    while (!s.flow.up) await turn(1);
+    assert.equal(await s.flow.reconnect(s.handlers), true);
+    await on;
+    assert.equal(said.some((m) => /disconnected meanwhile/.test(m)), false, said.join());
   });
 
   it('a disconnect at the very end of a connect counts: nothing is said, a loss later restores nothing', async () => {

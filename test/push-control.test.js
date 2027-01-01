@@ -509,6 +509,23 @@ describe('ConnectionMonitor peer-info cadence', () => {
     assert.equal(m.peerDisabled({ enabled: false }), false, 'once');
   });
 
+  it('no handshake: the server is asked all the same, as often as otherwise; a disabled device is noticed', async () => {
+    let asked = 0; let disabled = 0; let answer = null;
+    const m = new ConnectionMonitor({
+      interval: 10000, log: { info() {}, warn() {}, debug() {}, error() {} },
+      wgService: { getStats: async () => ({ connected: false, handshakeTimestamp: null }) },
+      apiClient: { getPeerInfo: () => { asked++; return new Promise((r) => { answer = r; }); } },
+      isConnecting: () => true, onDisconnect: () => {}, onPeerDisabled: () => { disabled++; },
+    });
+    m.start();
+    for (let i = 0; i < 6; i++) { m.running = true; await m._check(); } // every 2nd time; one question at a time
+    assert.equal(asked, 1);
+    m.stop(); // the connection is being restored meanwhile
+    answer({ enabled: false });
+    await sleep(5);
+    assert.equal(disabled, 1);
+  });
+
   it('peerDisabled() and supportBundleRequest() are safe handlers', () => {
     const { m, support } = monitorWith();
     assert.equal(m.peerDisabled({}), false, 'not running → no handler');

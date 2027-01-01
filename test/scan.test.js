@@ -435,6 +435,8 @@ describe('GateDrop 1.4 (scan)', () => {
   });
 
   it('a download of a file blocked later: the refusal, not "gone"', async () => {
+    // createWriteStream opens the file later: wait for it, the folder is removed after the test
+    const closed = (stream) => new Promise((r) => { stream.once('close', r); stream.destroy(); });
     const srv = await gatedropServer();
     cleanup.push(() => srv.close());
     const apiClient = new ApiClient(srv.url, 'gc_token', log);
@@ -444,14 +446,14 @@ describe('GateDrop 1.4 (scan)', () => {
     srv.state.sends.get(send.id).items[0].scan = INFECTED;
     const sink = fs.createWriteStream(path.join(tmpDir('gd-scan-x-'), 'x.bin'));
     const err = await api.download(mediaId, sink).catch((e) => e);
-    sink.destroy();
+    await closed(sink);
     assert.deepEqual([err.status, err.code], [423, 'quarantined']);
     assert.equal(srv.state.requests.some((r) => r.path.includes('/media/')), false, 'the bytes are not asked for');
     // the media route itself: the JSON refusal of a streamed download, with Retry-After
     srv.state.sends.get(send.id).items[0].scan = { state: 'pending', blocked: true, finding: null };
     const sink2 = fs.createWriteStream(path.join(tmpDir('gd-scan-y-'), 'y.bin'));
     const pending = await api.streamTo(`/api/v1/client/plugins/gatecontrol-gatedrop/media/${mediaId}`, sink2).catch((e) => e);
-    sink2.destroy();
+    await closed(sink2);
     assert.deepEqual([pending.status, pending.code, pending.retryAfter], [423, 'scan_pending', 5]);
     assert.deepEqual(SC.refusalFields(pending), { scan: { state: 'pending', blocked: true, finding: null }, retryAfter: 5 });
   });

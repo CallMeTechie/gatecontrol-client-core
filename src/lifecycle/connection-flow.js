@@ -12,7 +12,7 @@
  *   await flow.disconnect(async () => …)     ends the run under way at once; then the app's own steps, one disconnect after the other
  *   await flow.connect({ prepare, connected, failed })    → is it connected? false is no error: failed() or a disconnect
  *                                            said why. A run under way is joined; while the connection is being restored,
- *                                            the next attempt begins at once
+ *                                            the next attempt begins at once (after the one that runs)
  *   await flow.reconnect({ started, connected, failed })  the connection was lost: up to maxRetries times, with pauses. Nothing
  *                                            happens when there is none any more (a check that was still under way says so late)
  *   await flow.restart(async () => …, { prepare, … })     disconnect, then connect – unless somebody disconnects meanwhile
@@ -60,8 +60,11 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
     const run = {
       kind,
       outdated: false,
-      skip: () => {}, // ends the pause before the next attempt
-      end() { run.outdated = true; end(); },
+      why: null, // what ended it, for the log
+      hurry: false, // somebody asked to connect: the next pause is left out
+      resume: null, // ends the pause that runs
+      skip() { if (run.resume) run.resume(); else run.hurry = true; },
+      end(why) { run.outdated = true; run.why = why; end(); },
       check() { if (run.outdated) throw new Outdated(); },
       async step(fn) {
         run.check();
@@ -70,10 +73,11 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
         return result;
       },
       async pause(ms) {
+        if (run.hurry) { run.hurry = false; run.check(); return; }
         let timer;
         try {
-          await run.step(() => new Promise((r) => { timer = setTimeout(r, ms); if (kind === 'reconnect') run.skip = r; }));
-        } finally { clearTimeout(timer); run.skip = () => {}; }
+          await run.step(() => new Promise((r) => { timer = setTimeout(r, ms); run.resume = r; }));
+        } finally { clearTimeout(timer); run.resume = null; }
       },
     };
     return run;
@@ -116,7 +120,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
         await run.step(() => down);
         return await body(run);
       } catch (err) {
-        if (run.outdated) { log.info('Connecting ended: disconnected meanwhile'); return false; }
+        if (run.outdated) { log.info(`Connecting ended: ${run.why}`); return false; }
         throw err;
       } finally {
         if (current === run) current = null;
@@ -133,7 +137,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
 
     disconnect(steps) {
       stops += 1;
-      if (current) current.end();
+      if (current) current.end('disconnected meanwhile');
       current = null;
       isUp = false;
       const done = down.then(steps);
@@ -143,7 +147,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
 
     connect({ prepare = async () => {}, connected, failed }) {
       // while the connection is being restored: the next attempt begins now
-      if (current) current.skip();
+      if (current && current.kind === 'reconnect') current.skip();
       if (current) return current.done;
       return start('connect', async (run) => {
         try {
@@ -164,7 +168,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
       if (!isUp) return Promise.resolve(false);
       isUp = false;
       // a connect that is still busy with what comes after connecting has lost its connection as well
-      if (current) current.end();
+      if (current) current.end('the connection was lost, it is being restored');
       return start('reconnect', async (run) => {
         let last = null;
         started();
