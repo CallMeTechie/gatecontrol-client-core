@@ -90,6 +90,22 @@ function serverKey(scope) {
 
 const INSTALLATION_RE = /^[0-9a-f]{32,64}$/;
 
+/**
+ * Before it is said who somebody is: has the server told which installation it is, or that it does not know? Only an answer
+ * counts, so this throws like every call while there is none (then it is asked again later, and nobody is taken for somebody).
+ */
+async function knowInstallation(api) {
+  const http = api && api.http ? api.http : api;
+  const client = http && http.apiClient;
+  if (!client || client.installationAsked !== false || typeof client.ping !== 'function') return;
+  const { client: asked } = client;
+  try { await client.ping(); } catch (err) {
+    const e = require('../services/messenger-api').toMessengerError(err);
+    if (e.status !== 404) throw e;
+    if (client.client === asked) client.installationAsked = true; // the page is not there: it does not know
+  }
+}
+
 /** Whose something is, to be kept with it: { server, installation, user, name } of a person ({ id, name }) at the server of `api`, or null. */
 function ownerOf(api, person) {
   const http = api && api.http ? api.http : api;
@@ -108,13 +124,14 @@ function storedOwner(v) {
 /**
  * Is it the same person? 'same', 'server' (another server), 'person' (somebody else there) or 'unsure': not known, or the same
  * number with another name or at another installation, or the same name with another number. A server set up anew at the same address gives its numbers to others, so a number alone says
- * nothing. Only when the server tells which installation it is (ApiClient.installation) may a person have a new name.
+ * nothing. The installation was known and the server does not tell it any more: not certain either. Only when the server tells which installation it is (ApiClient.installation) may a person have a new name.
  */
 function whose(was, now) {
   if (!was || !now) return 'unsure';
   if (was.server !== now.server) return 'server';
   const told = !!was.installation && !!now.installation;
   const named = !!was.name && was.name === now.name;
+  if (was.installation && !now.installation) return was.user === now.user || named ? 'unsure' : 'person';
   if (was.user !== now.user) {
     // restored from a backup the same person may have another number: where the server tells its installation, they decide
     if (told && named) return 'unsure';
@@ -132,4 +149,4 @@ function whyUnsure(was, now) {
   return was.user === now.user ? 'installation' : 'number';
 }
 
-module.exports = { accountJob, accountChanged, sharedCheck, serverKey, ownerOf, storedOwner, whose, whyUnsure, INSTALLATION_RE, jobOf };
+module.exports = { accountJob, accountChanged, sharedCheck, serverKey, knowInstallation, ownerOf, storedOwner, whose, whyUnsure, INSTALLATION_RE, jobOf };
