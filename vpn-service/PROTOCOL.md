@@ -1,8 +1,8 @@
 # gc-vpn-service: Protokoll
 
 Ein Dienst für das VPN, der als System läuft. Die App braucht dann für Verbinden und Trennen keine Administratorrechte. Bisher
-gibt es den Zugang: Der Dienst holt Konfiguration und Richtlinie selbst. Den Tunnel baut er noch nicht auf (`no_tunnel`). Keine App
-liefert ihn aus.
+gibt es den Zugang (der Dienst holt Konfiguration und Richtlinie selbst) und den Tunnel, noch nicht den Kill-Switch
+(`no_kill_switch`). Keine App liefert ihn aus.
 
 ## Verbindung
 
@@ -23,15 +23,17 @@ und die vorige; sonst `{"ok":false,"code":"version","versions":[älteste, neuest
 
 | Auftrag | Antwort |
 |---|---|
-| `{"order":"status"}` | `{"ok":true,"vpn":{"state","problem"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
-| `{"order":"connect"}` | `{"ok":true,"n"}` |
+| `{"order":"status"}` | `{"ok":true,"vpn":{"state","waits","problem","sent","received"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
+| `{"order":"connect"}` | `{"ok":true,"n"}`, sobald der Server geantwortet hat; sonst nach höchstens 20 Sekunden eine Ablehnung, versucht wird es weiter |
 | `{"order":"disconnect"}` | `{"ok":true,"n"}`; beendet ein laufendes Verbinden (dort `ended`) |
 | `{"order":"killswitch","on":true}` oder `false` | `{"ok":true,"n"}` |
 | `{"order":"setup","server","key"}` | `{"ok":true}`: Zugang eingerichtet. Nur mit Administratorrechten |
 | `{"order":"renew","key"}` | `{"ok":true}`: neuer Schlüssel für dasselbe Gerät am eingerichteten Server |
 | `{"order":"look"}` | `{"ok":true}`: nachgesehen, ob sich am Server etwas geändert hat |
 
-`state` ist `not_set_up` oder `ready`. `problem` fehlt, wenn alles stimmt:
+`state` ist `not_set_up`, `off`, `connecting` oder `connected`. `sent` und `received` sind die Bytes seit dem Verbinden. `waits` sagt,
+warum es noch nicht steht: `name` (der Name des Servers lässt sich nicht auflösen), `no_answer` (er antwortet nicht), `driver` (wireguard.dll
+oder ihr Treiber geht nicht), `windows` (etwas anderes in Windows). `problem` betrifft den Zugang und fehlt, wenn alles stimmt:
 
 | `problem` | Bedeutung |
 |---|---|
@@ -40,9 +42,6 @@ und die vorige; sonst `{"ok":false,"code":"version","versions":[älteste, neuest
 | `moved` | Der Ordner hatte einen anderen Besitzer oder andere Rechte und kam beiseite: Das VPN muss neu eingerichtet werden |
 | `network` | Windows gibt keine Verbindungen her |
 | sonst | woran der letzte Abruf scheiterte (`unreachable`, `certificate`, `refused`, `forbidden`, `off`, `answer`). Was vorher galt, gilt weiter |
-
-`problem` fehlt, wenn alles stimmt. `folder`: Der geschützte Ordner ließ sich nicht anlegen. `store`: Was darin steht, ist nicht zu
-lesen; der Dienst lässt es, wie es ist.
 
 `recent` sind die letzten 20 Schaltvorgänge seit dem Start des Dienstes. `n` zählt sie und steht auch in der Antwort auf den
 Auftrag: So erkennt die App, ob sie selbst geschaltet hat. `you` heißt: dasselbe Konto. `program` ist nur ein Hinweis und bei
@@ -67,7 +66,8 @@ Ablehnung: `{"ok":false,"code"}`, nie mit Texten von Windows, Pfaden oder Adress
 | `answer` | der Server hat keine gültige Konfiguration oder Richtlinie geschickt | bleibt |
 | `other_device` | `renew`: Der Schlüssel gehört zu einem anderen Gerät, oder es hat neue WireGuard-Schlüssel | bleibt |
 | `store` | es lässt sich nichts speichern | bleibt |
-| `no_tunnel` | eingerichtet, aber den Tunnel gibt es noch nicht | bleibt |
+| `name`, `no_answer`, `driver`, `windows` | `connect`: noch nicht verbunden, wie `waits`. Der Dienst versucht es weiter, bis jemand trennt | bleibt |
+| `no_kill_switch` | den Kill-Switch gibt es noch nicht | bleibt |
 | `ended` | ein Trennen kam dazwischen, oder der Dienst hält an | bleibt |
 | `not_set_up` | noch kein Zugang eingerichtet | bleibt |
 
@@ -90,6 +90,20 @@ wird erst vollständig daneben, dann umbenannt. Felder, die der Dienst nicht ken
 
 Die Konfiguration (`src/conf.rs`) wird streng gelesen: nur bekannte Felder, jedes höchstens einmal, genau eine Gegenstelle, höchstens 16 KB.
 Befehle (`PostUp` und ähnliche) gibt es nicht.
+
+## Tunnel
+
+Ein Faden hält ihn so, wie er sein soll (`src/tunnel.rs`), alle anderen sagen nur, was gewünscht ist. Er soll stehen, wenn die Richtlinie
+es verlangt, oder wenn jemand verbunden und seitdem nicht getrennt hat. Das steht in `tunnel.json` neben `state.json` und gilt auch
+nach einem Neustart; das Ende des Dienstes oder ein Update zählen nicht als Trennen.
+
+- **Verbunden** heißt: Der letzte Handshake ist höchstens 185 Sekunden her. Nennt die Konfiguration kein Lebenszeichen, gilt eines alle 25 Sekunden.
+- **Adresse des Servers:** zuerst, was der Namensserver jetzt nennt, dann die, unter der er zuletzt geantwortet hat, dann die übrigen, je 10
+  Sekunden lang. Schweigt der Namensserver 3 Sekunden, kommt die bekannte sofort dran. Gemerkt wird nur eine, unter der er geantwortet hat.
+  Dieser PC selbst, `0.0.0.0`, Rundruf und Multicast sind nie ein Server.
+- **Windows** (`src/win/tunnel.rs`): wireguard.dll neben der exe, Adapter `gatecontrol0`; Adressen, Namensserver, MTU und Routen ohne andere
+  Programme. Führt eine Route den Weg zum Server in den Tunnel, bekommt er eine eigene daran vorbei, und sie folgt dem Netz des PCs. Mit dem
+  Trennen ist alles weg; was ein Absturz zurücklässt, räumt das nächste Verbinden auf.
 
 ## Abrufen
 

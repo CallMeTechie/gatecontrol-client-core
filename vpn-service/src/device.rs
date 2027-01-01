@@ -1,11 +1,14 @@
 //! Was der Dienst über dieses Gerät weiß: sein Zugang, was vorgeschrieben ist, und wann er wieder nachsieht.
 
 use crate::access::{Access, Ask, Changed, Why};
+use crate::conf::{self, Conf};
 use crate::hub::Engine;
 use crate::protocol::Order;
 use crate::rules::Rules;
+use crate::store::{Memory, Store};
+use crate::tunnel::{Net, State, Tunnel, PATIENCE};
 use serde_json::{json, Value};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const EVERY: Duration = Duration::from_secs(5 * 60);
@@ -16,8 +19,12 @@ const TRIAL: Duration = Duration::from_secs(210);
 /// Kennt der Server den Schlüssel nicht, wird der Abstand bis hierher immer größer
 const LONGEST: Duration = Duration::from_secs(60 * 60);
 
+/// Abbauen geht schnell; so lange wartet ein Trennen höchstens
+const DOWN: Duration = Duration::from_secs(10);
+
 struct Known {
     set_up: bool,
+    conf: Option<Arc<Conf>>,
     rules: Rules,
     /// Woran es gerade hängt
     problem: Option<&'static str>,
@@ -31,12 +38,29 @@ struct Known {
 /// Öffnet die Ablage. `anew`: Ein Administrator richtet neu ein, eine beschädigte Datei darf beiseite.
 pub type Open<A> = Box<dyn Fn(bool) -> Result<Access<A>, &'static str> + Send + Sync>;
 
-pub struct Device<A> {
+/// Was der Tunnel sich über das Ende des Dienstes hinaus merkt. Lässt es sich nicht speichern, gilt es trotzdem, bis er endet.
+#[derive(Default)]
+struct Notes(Mutex<(Option<Store>, Memory)>);
+
+impl Notes {
+    fn change(&self, f: impl FnOnce(&mut Memory)) {
+        let mut n = lock(&self.0);
+        let before = n.1.clone();
+        f(&mut n.1);
+        if let (true, Some(s)) = (n.1 != before, &n.0) {
+            let _ = s.remember(&n.1);
+        }
+    }
+}
+
+pub struct Device<A, N> {
     open: Open<A>,
     /// None: Der geschützte Ordner oder die Datei darin stimmt nicht
     access: Mutex<Option<Access<A>>>,
     known: Mutex<Known>,
     woken: Condvar,
+    notes: Arc<Notes>,
+    tunnel: Tunnel<N>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -58,13 +82,26 @@ fn next(r: Result<Changed, Why>, asked: bool, refused: u32) -> Duration {
     }
 }
 
-impl<A: Ask> Device<A> {
-    pub fn new(open: Open<A>) -> Self {
+impl<A: Ask, N: Net> Device<A, N> {
+    pub fn new(open: Open<A>, net: N) -> Self {
+        let notes = Arc::new(Notes::default());
+        let n = notes.clone();
         let d = Device {
             open,
             access: Mutex::new(None),
-            known: Mutex::new(Known { set_up: false, rules: Rules::default(), problem: None, moved: false, due: Instant::now(), refused: 0, ended: false }),
+            known: Mutex::new(Known {
+                set_up: false,
+                conf: None,
+                rules: Rules::default(),
+                problem: None,
+                moved: false,
+                due: Instant::now(),
+                refused: 0,
+                ended: false,
+            }),
             woken: Condvar::new(),
+            notes,
+            tunnel: Tunnel::new(net, Box::new(move |a| n.change(|m| m.answered = Some(a.clone())))),
         };
         let _ = d.opened(&mut lock(&d.access), false);
         d
@@ -75,6 +112,9 @@ impl<A: Ask> Device<A> {
         if a.is_none() {
             match (self.open)(anew) {
                 Ok(now) => {
+                    let memory = now.store().memory();
+                    self.tunnel.recall(memory.answered.clone());
+                    *lock(&self.notes.0) = (Some(now.store().clone()), memory);
                     self.note(&now);
                     lock(&self.known).problem = None;
                     *a = Some(now);
@@ -88,10 +128,27 @@ impl<A: Ask> Device<A> {
     /// Nach jeder Änderung: was `status` und die Regeln sagen, ohne auf einen laufenden Abruf zu warten
     fn note(&self, a: &Access<A>) {
         let p = a.kept().policy.unwrap_or_default();
+        let conf = a.kept().config.as_ref().filter(|_| a.is_set_up()).and_then(|t| conf::parse(&t.0).ok()).map(Arc::new);
         let mut k = lock(&self.known);
         k.set_up = a.is_set_up();
+        k.conf = conf;
         k.moved = a.kept().moved;
         (k.rules.always_on, k.rules.kill_switch) = (p.always_on, p.kill_switch);
+        drop(k);
+        self.settle();
+    }
+
+    /// Soll der Tunnel stehen? Ja, wenn die Richtlinie es verlangt, oder wenn jemand verbunden und seitdem nicht getrennt hat.
+    /// → die Nummer des Wunsches
+    fn settle(&self) -> u64 {
+        let k = lock(&self.known);
+        let on = k.rules.always_on || lock(&self.notes.0).1.on;
+        self.tunnel.want(k.conf.clone().filter(|_| on))
+    }
+
+    /// Hält den Tunnel, bis `end`; kehrt zurück, wenn er weg ist.
+    pub fn hold(&self) {
+        self.tunnel.run();
     }
 
     /// Ein Auftrag zum Zugang. Er hält das Schalten nicht auf.
@@ -152,16 +209,30 @@ impl<A: Ask> Device<A> {
     pub fn end(&self) {
         lock(&self.known).ended = true;
         self.woken.notify_all();
+        self.tunnel.end();
     }
 }
 
-impl<A: Ask> Engine for Device<A> {
+impl<A: Ask, N: Net> Engine for Device<A, N> {
     fn rules(&self) -> Rules {
         lock(&self.known).rules
     }
     fn status(&self) -> Value {
         let k = lock(&self.known);
-        let mut v = json!({ "state": if k.set_up { "ready" } else { "not_set_up" } });
+        let t = self.tunnel.seen();
+        let state = match t.state {
+            _ if !k.set_up => "not_set_up",
+            State::Off => "off",
+            State::Connecting => "connecting",
+            State::Connected => "connected",
+        };
+        let mut v = json!({ "state": state });
+        if let Some(w) = t.waits.filter(|_| k.set_up) {
+            v["waits"] = w.into();
+        }
+        if t.state == State::Connected {
+            (v["sent"], v["received"]) = (t.sent.into(), t.received.into());
+        }
         if let Some(p) = k.problem.or(k.moved.then_some("moved")) {
             v["problem"] = p.into();
         }
@@ -170,8 +241,18 @@ impl<A: Ask> Engine for Device<A> {
     fn access(&self, order: &Order) -> Result<(), &'static str> {
         self.of_access(order).map_err(Why::code)
     }
-    fn run(&self, _: &Order, _: &dyn Fn() -> bool) -> Result<(), &'static str> {
-        Err(if lock(&self.known).set_up { "no_tunnel" } else { "not_set_up" })
+    fn run(&self, order: &Order, ended: &dyn Fn() -> bool) -> Result<(), &'static str> {
+        if !lock(&self.known).set_up {
+            return Err("not_set_up");
+        }
+        let on = match order {
+            Order::Connect => true,
+            Order::Disconnect => false,
+            _ => return Err("no_kill_switch"),
+        };
+        self.notes.change(|m| m.on = on);
+        let n = self.settle();
+        self.tunnel.wait(n, if on { PATIENCE } else { DOWN }, ended)
     }
 }
 
@@ -179,9 +260,11 @@ impl<A: Ask> Engine for Device<A> {
 mod tests {
     use super::*;
     use crate::access::{Answer, NoAnswer};
-    use crate::store::{Kept, Secret, Store};
+    use crate::store::{Kept, Secret};
+    use crate::wire::Traffic;
+    use std::net::{IpAddr, SocketAddr};
     use std::path::PathBuf;
-    use std::sync::{mpsc, Arc};
+    use std::sync::mpsc;
 
     const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
@@ -218,6 +301,29 @@ mod tests {
         }
     }
 
+    /// Ein Netz, in dem der Server sofort antwortet, und was damit geschah
+    #[derive(Default)]
+    struct Line(Mutex<Vec<String>>);
+    impl Net for Line {
+        fn resolve(&self, _: &str) -> Vec<IpAddr> {
+            vec!["192.0.2.1".parse().unwrap()]
+        }
+        fn up(&self, c: &Conf, _: SocketAddr) -> Result<(), &'static str> {
+            lock(&self.0).push(c.addresses[0].0.to_string());
+            Ok(())
+        }
+        fn turn(&self, _: &Conf, _: SocketAddr) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn tend(&self, _: IpAddr) {}
+        fn traffic(&self) -> Option<Traffic> {
+            Some(Traffic { handshake: 1, sent: 3, received: 4 })
+        }
+        fn down(&self) {
+            lock(&self.0).push("down".into());
+        }
+    }
+
     struct Dir(PathBuf);
     impl Drop for Dir {
         fn drop(&mut self) {
@@ -225,13 +331,13 @@ mod tests {
         }
     }
 
-    fn device() -> (Arc<Device<Fake>>, Fake, Dir) {
+    fn device() -> (Arc<Device<Fake, Line>>, Fake, Dir) {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let d = std::env::temp_dir().join(format!("gc-vpn-device-{}-{n}", std::process::id()));
         std::fs::create_dir(&d).unwrap();
         let f = Fake { server: Arc::new(Mutex::new(Server { status: 200, auto: "user", n: 2, asked: 0 })), gate: Arc::default() };
-        (Arc::new(Device::new(opens(&f, &d))), f, Dir(d))
+        (Arc::new(Device::new(opens(&f, &d), Line::default())), f, Dir(d))
     }
     /// Wie im Dienst: aus der Datei; eine beschädigte kommt nur beiseite, wenn neu eingerichtet wird
     fn opens(f: &Fake, d: &std::path::Path) -> Open<Fake> {
@@ -255,7 +361,7 @@ mod tests {
     fn set_up() -> Order {
         Order::SetUp { server: "https://gc.example.com".into(), key: key() }
     }
-    fn wait(d: &Device<Fake>) -> Duration {
+    fn wait(d: &Device<Fake, Line>) -> Duration {
         lock(&d.known).due.saturating_duration_since(Instant::now())
     }
 
@@ -267,41 +373,41 @@ mod tests {
         assert_eq!(d.status(), json!({ "state": "not_set_up" }), "das ist kein Problem");
         assert_eq!(d.run(&Order::Connect, &|| false), Err("not_set_up"));
         assert_eq!(d.access(&set_up()), Ok(()));
-        assert_eq!((d.status(), d.rules()), (json!({ "state": "ready" }), Rules { kill_switch: true, ..Rules::default() }));
-        assert_eq!(d.run(&Order::Connect, &|| false), Err("no_tunnel"));
+        assert_eq!((d.status(), d.rules()), (json!({ "state": "off" }), Rules { kill_switch: true, ..Rules::default() }));
+        assert_eq!(d.run(&Order::KillSwitch(true), &|| false), Err("no_kill_switch"));
         lock(&f.server).auto = "always_on";
         assert_eq!(d.access(&Order::Look), Ok(()));
         assert!(d.rules().always_on);
         // ohne Antwort gilt sie weiter
         lock(&f.server).status = 500;
         assert_eq!(d.access(&Order::Look), Err("unreachable"));
-        assert_eq!((d.status(), d.rules().always_on), (json!({ "state": "ready", "problem": "unreachable" }), true));
+        assert_eq!((d.status(), d.rules().always_on), (json!({ "state": "off", "problem": "unreachable" }), true));
         // ein abgelehnter neuer Schlüssel sagt nichts über den, der gilt
         lock(&f.server).status = 200;
         assert_eq!(d.access(&Order::Look), Ok(()));
         lock(&f.server).status = 401;
         assert_eq!(d.access(&Order::Renew { key: key() }), Err("refused"));
-        assert_eq!(d.status(), json!({ "state": "ready" }));
+        assert_eq!(d.status(), json!({ "state": "off" }));
     }
 
     #[test]
     fn without_a_place_to_keep_it_nothing_is_set_up() {
         let (_, f, dir) = device();
         std::fs::remove_dir(&dir.0).unwrap();
-        let d = Arc::new(Device::new(opens(&f, &dir.0)));
+        let d = Arc::new(Device::new(opens(&f, &dir.0), Line::default()));
         let asked = || lock(&f.server).asked;
         assert_eq!(d.status(), json!({ "state": "not_set_up", "problem": "folder" }));
         assert_eq!((d.access(&set_up()), d.access(&Order::Look), asked()), (Err("store"), Err("store"), 0));
         // inzwischen geht es wieder
         std::fs::create_dir(&dir.0).unwrap();
-        assert_eq!((d.access(&set_up()), d.status()), (Ok(()), json!({ "state": "ready" })));
+        assert_eq!((d.access(&set_up()), d.status()), (Ok(()), json!({ "state": "off" })));
     }
 
     #[test]
     fn a_broken_store_waits_for_an_administrator() {
         let (_, f, dir) = device();
         std::fs::write(dir.0.join("state.json"), "{").unwrap();
-        let d = Arc::new(Device::new(opens(&f, &dir.0)));
+        let d = Arc::new(Device::new(opens(&f, &dir.0), Line::default()));
         let w = d.clone();
         let t = std::thread::spawn(move || w.watch());
         for o in [Order::Look, Order::Renew { key: key() }] {
@@ -309,7 +415,7 @@ mod tests {
         }
         assert_eq!(d.status(), json!({ "state": "not_set_up", "problem": "store" }));
         assert_eq!(std::fs::read(dir.0.join("state.json")).unwrap(), b"{");
-        assert_eq!((d.access(&set_up()), d.status()), (Ok(()), json!({ "state": "ready" })));
+        assert_eq!((d.access(&set_up()), d.status()), (Ok(()), json!({ "state": "off" })));
         d.end();
         t.join().unwrap();
     }
@@ -320,12 +426,12 @@ mod tests {
         Store::new(&dir.0).save(&Kept { moved: true, ..Kept::default() }).unwrap();
         // auch nach einem Neustart, bis neu eingerichtet ist
         for _ in 0..2 {
-            let d = Device::new(opens(&f, &dir.0));
+            let d = Device::new(opens(&f, &dir.0), Line::default());
             assert_eq!(d.access(&Order::Look), Err("not_set_up"));
             assert_eq!(d.status(), json!({ "state": "not_set_up", "problem": "moved" }));
         }
-        let d = Device::new(opens(&f, &dir.0));
-        assert_eq!((d.access(&set_up()), d.status()), (Ok(()), json!({ "state": "ready" })));
+        let d = Device::new(opens(&f, &dir.0), Line::default());
+        assert_eq!((d.access(&set_up()), d.status()), (Ok(()), json!({ "state": "off" })));
     }
 
     #[test]
@@ -366,7 +472,7 @@ mod tests {
             let other = Order::SetUp { server: "https://other.example.com".into(), key: Secret(k) };
             assert!(d.access(&other).is_err());
             assert!(wait(&d) <= Duration::from_secs(5));
-            assert_eq!(d.status(), json!({ "state": "ready" }), "über den geltenden Zugang sagt es nichts");
+            assert_eq!(d.status(), json!({ "state": "off" }), "über den geltenden Zugang sagt es nichts");
             lock(&f.server).status = 200;
         }
     }
@@ -397,15 +503,86 @@ mod tests {
     fn a_slow_server_holds_up_nobody_else() {
         let (d, f, _dir) = device();
         d.access(&set_up()).unwrap();
+        let h = held(&d);
         let (tx, rx) = mpsc::channel();
         *lock(&f.gate) = Some(rx);
         let w = d.clone();
         let t = std::thread::spawn(move || w.access(&Order::Look));
         std::thread::sleep(Duration::from_millis(50));
         let began = Instant::now();
-        assert_eq!((d.status(), d.rules().kill_switch, d.run(&Order::Disconnect, &|| false)), (json!({ "state": "ready" }), true, Err("no_tunnel")));
+        assert_eq!((d.status(), d.rules().kill_switch), (json!({ "state": "off" }), true));
+        assert_eq!((d.run(&Order::Connect, &|| false), d.run(&Order::Disconnect, &|| false)), (Ok(()), Ok(())));
         assert!(began.elapsed() < Duration::from_secs(1));
         drop(tx);
         assert_eq!(t.join().unwrap(), Ok(()));
+        d.end();
+        h.join().unwrap();
+    }
+
+    /// Der Faden, der den Tunnel hält, wie im Dienst
+    fn held(d: &Arc<Device<Fake, Line>>) -> std::thread::JoinHandle<()> {
+        let d = d.clone();
+        std::thread::spawn(move || d.hold())
+    }
+    /// Wartet, bis der Tunnel so steht
+    fn until(d: &Device<Fake, Line>, state: &str) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while d.status()["state"] != state {
+            assert!(Instant::now() < end, "{} statt {state}", d.status());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn stays_as_the_person_left_it() {
+        let (d, f, dir) = device();
+        d.access(&set_up()).unwrap();
+        let again = |d: Arc<Device<Fake, Line>>, h: std::thread::JoinHandle<()>| {
+            d.end();
+            h.join().unwrap();
+            let d = Arc::new(Device::new(opens(&f, &dir.0), Line::default()));
+            let h = held(&d);
+            (d, h)
+        };
+        let h = held(&d);
+        assert_eq!(d.run(&Order::Connect, &|| false), Ok(()));
+        assert_eq!(d.status(), json!({ "state": "connected", "sent": 3, "received": 4 }));
+        // ein Neustart ist kein Trennen
+        let (d, h) = again(d, h);
+        until(&d, "connected");
+        assert_eq!(Store::new(&dir.0).memory().answered, Some(("vpn.example.com".into(), "192.0.2.1".parse().unwrap())));
+        assert_eq!(d.run(&Order::Disconnect, &|| false), Ok(()));
+        assert_eq!(d.status(), json!({ "state": "off" }));
+        let (d, h) = again(d, h);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(d.status(), json!({ "state": "off" }));
+        // die Richtlinie verlangt es: auch ohne dass jemand verbindet, und nur solange sie gilt
+        lock(&f.server).auto = "always_on";
+        d.access(&Order::Look).unwrap();
+        until(&d, "connected");
+        lock(&f.server).auto = "user";
+        d.access(&Order::Look).unwrap();
+        until(&d, "off");
+        d.end();
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_new_configuration_is_used_at_once() {
+        let (d, f, _dir) = device();
+        d.access(&set_up()).unwrap();
+        let h = held(&d);
+        d.run(&Order::Connect, &|| false).unwrap();
+        lock(&f.server).n = 7;
+        d.access(&Order::Look).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !lock(&d.tunnel.net().0).iter().any(|a| a == "10.8.0.7") {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        until(&d, "connected");
+        d.end();
+        h.join().unwrap();
+        assert_eq!(*lock(&d.tunnel.net().0), ["10.8.0.2", "down", "10.8.0.7", "down"]);
     }
 }

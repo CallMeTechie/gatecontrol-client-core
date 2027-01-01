@@ -175,6 +175,10 @@ impl<A: Ask> Access<A> {
         &self.kept
     }
 
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
     pub fn is_set_up(&self) -> bool {
         self.kept.server.is_some() && self.kept.key.is_some() && self.kept.config.is_some()
     }
@@ -210,9 +214,9 @@ impl<A: Ask> Access<A> {
         let c = Candidate { server, key: Secret(key.into()), set_up };
         if same_server && self.kept.candidates.len() >= MOST && !self.kept.candidates.contains(&c) {
             // voll: Erst muss sich zeigen, ob einer davon gilt. Ohne Antwort vom Server ginge es mit dem neuen auch nicht.
-            self.sort_out()?;
+            let (_, why) = self.sort_out()?;
             if self.kept.candidates.len() >= MOST {
-                return Err(Why::Unreachable);
+                return Err(why.unwrap_or(Why::Unreachable));
             }
         }
         self.keep(Kept { candidates: self.others(&c).chain([c.clone()]).collect(), ..self.kept.clone() })?;
@@ -625,6 +629,8 @@ mod tests {
             assert_eq!(t.a.renew(&key(c)), Err(Why::Unreachable), "{i}");
         }
         assert_eq!(t.waiting(), [key('c'), key('d'), key('e'), key('b')], "der erste ist nicht verdrängt, f kam nicht mehr dazu");
+        t.says((0..4).map(|_| status(403)));
+        assert_eq!(t.a.renew(&key('f')), Err(Why::Forbidden), "der Server antwortet ja");
         // der Server antwortet wieder: der neueste zuerst, die ungültigen fallen weg
         t.f.asked.lock().unwrap().clear();
         t.says([status(401), status(401), config(&wg(K1, "10.8.0.2"), "h1"), policy("user", "user")]);

@@ -1,7 +1,6 @@
 //! Der Tunnel: Ein Faden hält ihn so, wie er sein soll. Alle anderen sagen nur, was gewünscht ist, und lesen den Stand.
 
 use crate::conf::{self, Conf, Host};
-use crate::store::Memory;
 use crate::wire::Traffic;
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -102,14 +101,17 @@ impl Now {
     }
 }
 
+/// Ein Name und die Adresse, unter der der Server zuletzt geantwortet hat
+pub type Answered = (String, IpAddr);
+pub type OnAnswered = Box<dyn Fn(&Answered) + Send + Sync>;
+
 pub struct Tunnel<N> {
     net: Arc<N>,
     wish: Arc<(Mutex<Wish>, Condvar)>,
     seen: Mutex<Seen>,
     changed: Condvar,
-    /// (Name, Adresse), unter der der Server zuletzt geantwortet hat
-    answered: Mutex<Option<(String, IpAddr)>>,
-    on_answered: Box<dyn Fn(&(String, IpAddr)) + Send + Sync>,
+    answered: Mutex<Option<Answered>>,
+    on_answered: OnAnswered,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -117,15 +119,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl<N: Net> Tunnel<N> {
-    pub fn new(net: N, memory: &Memory, on_answered: Box<dyn Fn(&(String, IpAddr)) + Send + Sync>) -> Self {
-        Tunnel {
-            net: Arc::new(net),
-            wish: Arc::default(),
-            seen: Mutex::default(),
-            changed: Condvar::new(),
-            answered: Mutex::new(memory.answered.clone().filter(|(_, a)| conf::usable(a))),
-            on_answered,
-        }
+    pub fn new(net: N, on_answered: OnAnswered) -> Self {
+        Tunnel { net: Arc::new(net), wish: Arc::default(), seen: Mutex::default(), changed: Condvar::new(), answered: Mutex::default(), on_answered }
+    }
+
+    /// Was von früher bekannt ist
+    pub fn recall(&self, a: Option<Answered>) {
+        *lock(&self.answered) = a.filter(|(_, a)| conf::usable(a));
+    }
+
+    #[cfg(test)]
+    pub fn net(&self) -> &N {
+        &self.net
     }
 
     pub fn seen(&self) -> Seen {
@@ -154,6 +159,10 @@ impl<N: Net> Tunnel<N> {
             let wants = lock(&self.wish.0).conf.is_some();
             if s.wish >= n && (if wants { s.state == State::Connected } else { s.state == State::Off }) {
                 return Ok(());
+            }
+            // daran ändert Warten nichts; versucht wird es trotzdem weiter
+            if let Some(w @ ("driver" | "windows")) = s.waits.filter(|_| wants && s.wish >= n) {
+                return Err(w);
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -320,11 +329,14 @@ impl<N: Net> Tunnel<N> {
         now.questions += 1;
         now.asked = Some((now.questions, at));
         let (n, net, wish, name) = (now.questions, self.net.clone(), self.wish.clone(), name.to_string());
-        std::thread::spawn(move || {
+        let started = std::thread::Builder::new().spawn(move || {
             let all = net.resolve(&name);
             lock(&wish.0).found = Some((n, all));
             wish.1.notify_all();
         });
+        if started.is_err() {
+            lock(&self.wish.0).found = Some((n, Vec::new())); // wie ohne Antwort: gleich noch einmal
+        }
     }
 }
 
@@ -405,9 +417,10 @@ mod tests {
             let kept = Arc::new(Mutex::new(Vec::new()));
             let k = kept.clone();
             let net = Fake { clock: Mutex::new(1), ..Fake::default() };
-            let memory = Memory { on: true, answered: answered.map(|a| (NAMED.to_string(), ip(a))) };
             let at = Instant::now();
-            T { t: Tunnel::new(net, &memory, Box::new(move |a| lock(&k).push(a.clone()))), now: Now::new(None, 0, at), at, kept }
+            let t = Tunnel::new(net, Box::new(move |a| lock(&k).push(a.clone())));
+            t.recall(answered.map(|a| (NAMED.to_string(), ip(a))));
+            T { t, now: Now::new(None, 0, at), at, kept }
         }
         fn names(&self, all: &[&str]) {
             *lock(&self.t.net.names) = all.iter().map(|a| ip(a)).collect();
@@ -551,6 +564,12 @@ mod tests {
         assert_eq!(t.wait(n, soon, &|| false), Ok(()));
         assert_eq!((t.seen().state, t.seen().sent, t.seen().received), (State::Connected, 1, 2));
         assert_eq!(t.want(Some(conf("192.0.2.1"))), n, "dasselbe ist kein neuer Wunsch");
+        *lock(&t.net.fails) = Some("driver");
+        let n = t.want(Some(conf("192.0.2.3")));
+        assert_eq!(t.wait(n, soon, &|| false), Err("driver"));
+        *lock(&t.net.fails) = None;
+        let n = t.want(Some(conf("192.0.2.1")));
+        assert_eq!(t.wait(n, soon, &|| false), Ok(()));
         t.net.said();
         t.end();
         run.join().unwrap();

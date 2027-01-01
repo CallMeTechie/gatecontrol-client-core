@@ -1,0 +1,381 @@
+//! Der Tunnel unter Windows: wireguard.dll neben der exe; Adressen, Namensserver und Routen über iphlpapi, ohne andere Programme.
+
+use super::{failed, log, wide, Failed};
+use crate::conf::{self, Conf};
+use crate::tunnel::Net;
+use crate::wire::{self, Traffic};
+use std::ffi::c_void;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use windows::core::{s, w, GUID, PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::NetworkManagement::IpHelper::*;
+use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows::Win32::Networking::WinSock::*;
+use windows::Win32::System::LibraryLoader::*;
+
+const NAME: &str = "gatecontrol0";
+const KIND: &str = "GateControl";
+/// Immer derselbe, damit Windows nicht jedes Mal ein neues Netz sieht
+const ADAPTER: GUID = GUID::from_u128(0x6b0f5a0e_2f0c_4c61_9a55_3f6f0f0d7e11);
+
+type Create = unsafe extern "system" fn(PCWSTR, PCWSTR, *const GUID) -> *mut c_void;
+type Close = unsafe extern "system" fn(*mut c_void);
+type Luid = unsafe extern "system" fn(*mut c_void, *mut NET_LUID_LH);
+type SetState = unsafe extern "system" fn(*mut c_void, i32) -> i32;
+type SetConf = unsafe extern "system" fn(*mut c_void, *const c_void, u32) -> i32;
+type GetConf = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32) -> i32;
+
+/// wireguard.dll. Ihre Meldungen gehen nirgends hin: Sie nennen Adressen.
+#[derive(Clone, Copy)]
+struct Dll {
+    create: Create,
+    close: Close,
+    luid: Luid,
+    set_state: SetState,
+    set_conf: SetConf,
+    get_conf: GetConf,
+}
+
+impl Dll {
+    /// Nur die neben der exe, und was sie braucht, nur aus System32: In beide Ordner schreibt nur ein Administrator.
+    #[allow(clippy::missing_transmute_annotations)] // das Ziel steht da, die Quelle ist immer FARPROC
+    fn load() -> Result<Dll, Failed> {
+        let file = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("wireguard.dll"))).ok_or(Failed("dll", 2))?;
+        let name = wide(file);
+        let m =
+            unsafe { LoadLibraryExW(PCWSTR(name.as_ptr()), None, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) }.map_err(failed("dll"))?;
+        let f = |name: PCSTR| unsafe { GetProcAddress(m, name) }.ok_or(Failed("dll", 127));
+        // SAFETY: Namen und Formen aus wireguard.h
+        unsafe {
+            Ok(Dll {
+                create: std::mem::transmute::<_, Create>(f(s!("WireGuardCreateAdapter"))?),
+                close: std::mem::transmute::<_, Close>(f(s!("WireGuardCloseAdapter"))?),
+                luid: std::mem::transmute::<_, Luid>(f(s!("WireGuardGetAdapterLUID"))?),
+                set_state: std::mem::transmute::<_, SetState>(f(s!("WireGuardSetAdapterState"))?),
+                set_conf: std::mem::transmute::<_, SetConf>(f(s!("WireGuardSetConfiguration"))?),
+                get_conf: std::mem::transmute::<_, GetConf>(f(s!("WireGuardGetConfiguration"))?),
+            })
+        }
+    }
+}
+
+fn last(step: &'static str) -> Failed {
+    Failed(step, unsafe { GetLastError() }.0)
+}
+
+fn check(step: &'static str, r: WIN32_ERROR) -> Result<(), Failed> {
+    if r == NO_ERROR {
+        Ok(())
+    } else {
+        Err(Failed(step, r.0))
+    }
+}
+
+fn sockaddr(a: IpAddr) -> SOCKADDR_INET {
+    SocketAddr::new(a, 0).into()
+}
+
+fn address(a: &SOCKADDR_INET) -> Option<IpAddr> {
+    // SAFETY: Die Familie sagt, welche Form gilt
+    unsafe {
+        match a.si_family {
+            AF_INET => Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(a.Ipv4.sin_addr.S_un.S_addr)))),
+            AF_INET6 => Some(IpAddr::V6(a.Ipv6.sin6_addr.u.Byte.into())),
+            _ => None,
+        }
+    }
+}
+
+fn route(luid: NET_LUID_LH, to: IpAddr, size: u8, via: SOCKADDR_INET) -> MIB_IPFORWARD_ROW2 {
+    let mut r = MIB_IPFORWARD_ROW2::default();
+    unsafe { InitializeIpForwardEntry(&mut r) };
+    r.InterfaceLuid = luid;
+    r.DestinationPrefix = IP_ADDRESS_PREFIX { Prefix: sockaddr(conf::masked(to, size)), PrefixLength: size };
+    r.NextHop = via;
+    r.Metric = 0;
+    r
+}
+
+/// Alle Routen einer Familie
+fn routes(family: ADDRESS_FAMILY) -> Vec<MIB_IPFORWARD_ROW2> {
+    let mut t = std::ptr::null_mut();
+    unsafe {
+        if GetIpForwardTable2(family, &mut t) != NO_ERROR || t.is_null() {
+            return Vec::new();
+        }
+        let all = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize).to_vec();
+        FreeMibTable(t.cast());
+        all
+    }
+}
+
+fn metric(luid: NET_LUID_LH, family: ADDRESS_FAMILY) -> Option<u32> {
+    let mut i = MIB_IPINTERFACE_ROW { Family: family, InterfaceLuid: luid, ..Default::default() };
+    (unsafe { GetIpInterfaceEntry(&mut i) } == NO_ERROR && i.Connected).then_some(i.Metric)
+}
+
+/// Eine Route nur zu diesem einen Rechner, die jemand gesetzt hat (nicht Windows selbst für eine eigene Adresse)
+fn is_host_route(r: &MIB_IPFORWARD_ROW2, to: IpAddr) -> bool {
+    r.DestinationPrefix.PrefixLength == if to.is_ipv4() { 32 } else { 128 }
+        && r.Protocol == MIB_IPPROTO_NETMGMT
+        && address(&r.DestinationPrefix.Prefix) == Some(to)
+}
+
+struct Up {
+    dll: Dll,
+    adapter: *mut c_void,
+    luid: NET_LUID_LH,
+    allowed: Vec<conf::Net>,
+    /// Der Weg zum Server am Tunnel vorbei
+    beside: Option<MIB_IPFORWARD_ROW2>,
+}
+
+// SAFETY: Der Adapter gehört nur diesem Wert, benutzt wird er unter der Sperre von `Wg`.
+unsafe impl Send for Up {}
+
+impl Up {
+    fn new(dll: Dll, c: &Conf, to: SocketAddr) -> Result<Up, Failed> {
+        let (name, kind) = (wide(NAME), wide(KIND));
+        let adapter = unsafe { (dll.create)(PCWSTR(name.as_ptr()), PCWSTR(kind.as_ptr()), &ADAPTER) };
+        if adapter.is_null() {
+            return Err(last("adapter"));
+        }
+        let mut luid = NET_LUID_LH::default();
+        unsafe { (dll.luid)(adapter, &mut luid) };
+        // ab hier räumt Drop auf, auch wenn ein Schritt scheitert
+        let mut up = Up { dll, adapter, luid, allowed: c.allowed.clone(), beside: None };
+        up.configure(c, to)?;
+        for v6 in [false, true] {
+            if !c.addresses.iter().any(|(a, _)| a.is_ipv6() == v6) {
+                continue;
+            }
+            match up.network(c, v6) {
+                Ok(()) => {}
+                // IPv6 kann in Windows ausgeschaltet sein
+                Err(f) if v6 && c.addresses.iter().any(|(a, _)| a.is_ipv4()) => log::warn("Der Tunnel geht nur mit IPv4", f),
+                Err(f) => return Err(f),
+            }
+        }
+        up.names(c)?;
+        up.tend(to.ip());
+        for (a, size) in &c.allowed {
+            if !c.addresses.iter().any(|(own, _)| own.is_ipv4() == a.is_ipv4()) {
+                continue;
+            }
+            let any = if a.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
+            match unsafe { CreateIpForwardEntry2(&route(luid, *a, *size, sockaddr(any))) } {
+                NO_ERROR | ERROR_OBJECT_ALREADY_EXISTS => {}
+                _ if a.is_ipv6() => {}
+                e => return Err(Failed("route", e.0)),
+            }
+        }
+        if unsafe { (dll.set_state)(adapter, 1) } == 0 {
+            return Err(last("state"));
+        }
+        flush();
+        Ok(up)
+    }
+
+    fn configure(&self, c: &Conf, to: SocketAddr) -> Result<(), Failed> {
+        let words = wire::encode(c, to);
+        if unsafe { (self.dll.set_conf)(self.adapter, words.as_ptr().cast(), (words.len() * 8) as u32) } == 0 {
+            return Err(last("config"));
+        }
+        Ok(())
+    }
+
+    /// Adressen und die Eigenschaften der Schnittstelle
+    fn network(&self, c: &Conf, v6: bool) -> Result<(), Failed> {
+        let family = if v6 { AF_INET6 } else { AF_INET };
+        let mut i = MIB_IPINTERFACE_ROW { Family: family, InterfaceLuid: self.luid, ..Default::default() };
+        // der neue Adapter ist manchmal noch nicht da
+        let mut tries = 0;
+        while let Err(f) = check("interface", unsafe { GetIpInterfaceEntry(&mut i) }) {
+            tries += 1;
+            if f.1 != ERROR_NOT_FOUND.0 || tries > 60 {
+                return Err(f);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for (a, size) in c.addresses.iter().filter(|(a, _)| a.is_ipv6() == v6) {
+            let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+            unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+            row.InterfaceLuid = self.luid;
+            row.Address = sockaddr(*a);
+            row.OnLinkPrefixLength = *size;
+            row.DadState = IpDadStatePreferred;
+            match unsafe { CreateUnicastIpAddressEntry(&row) } {
+                NO_ERROR | ERROR_OBJECT_ALREADY_EXISTS => {}
+                e => return Err(Failed("address", e.0)),
+            }
+        }
+        if let Some(m) = c.mtu {
+            i.NlMtu = u32::from(m);
+        }
+        if c.allowed.iter().any(|(a, size)| *size == 0 && a.is_ipv6() == v6) {
+            (i.UseAutomaticMetric, i.Metric) = (false, 0); // alles durch den Tunnel: Er kommt vor allen anderen
+        }
+        if v6 {
+            i.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
+            i.ManagedAddressConfigurationSupported = false;
+            i.OtherStatefulConfigurationSupported = false;
+        }
+        i.DadTransmits = 0;
+        i.SitePrefixLength = 0; // sonst lehnt Windows es für IPv4 ab
+        check("interface", unsafe { SetIpInterfaceEntry(&mut i) })
+    }
+
+    fn names(&self, c: &Conf) -> Result<(), Failed> {
+        let mut guid = GUID::default();
+        check("dns", unsafe { ConvertInterfaceLuidToGuid(&self.luid, &mut guid) })?;
+        let mut servers = c.dns.clone();
+        if servers.is_empty() {
+            // wie in der App: das erste Gerät im Netz des VPN
+            servers.extend(c.addresses.iter().filter(|(a, _)| a.is_ipv4()).take(1).map(|(a, _)| match conf::masked(*a, 24) {
+                IpAddr::V4(n) => IpAddr::V4(Ipv4Addr::from(u32::from(n) + 1)),
+                a => a,
+            }));
+        }
+        for v6 in [false, true] {
+            let all: Vec<String> = servers.iter().filter(|a| a.is_ipv6() == v6).map(ToString::to_string).collect();
+            if all.is_empty() {
+                continue;
+            }
+            let mut text = wide(all.join(","));
+            let settings = DNS_INTERFACE_SETTINGS {
+                Version: DNS_INTERFACE_SETTINGS_VERSION1,
+                Flags: u64::from(DNS_SETTING_NAMESERVER | if v6 { DNS_SETTING_IPV6 } else { 0 }),
+                NameServer: PWSTR(text.as_mut_ptr()),
+                ..Default::default()
+            };
+            match check("dns", unsafe { SetInterfaceDnsSettings(guid, &settings) }) {
+                Err(f) if !v6 => return Err(f),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Führt eine Route den Weg zum Server in den Tunnel, bekommt er eine eigene daran vorbei, so wie Windows sonst ginge.
+    fn tend(&mut self, to: IpAddr) {
+        let family = if to.is_ipv4() { AF_INET } else { AF_INET6 };
+        let own = unsafe { self.luid.Value };
+        let all = routes(family);
+        let best = all
+            .iter()
+            .filter(|r| unsafe { r.InterfaceLuid.Value } != own && !is_host_route(r, to))
+            .filter(|r| address(&r.DestinationPrefix.Prefix).is_some_and(|p| conf::inside(&to, &(p, r.DestinationPrefix.PrefixLength))))
+            .filter_map(|r| Some((r, std::cmp::Reverse(r.DestinationPrefix.PrefixLength), metric(r.InterfaceLuid, family)?.saturating_add(r.Metric))))
+            .min_by_key(|(_, size, metric)| (*size, *metric))
+            .map(|(r, ..)| r);
+        let want = best
+            .filter(|b| self.allowed.iter().any(|n| conf::inside(&to, n) && n.1 >= b.DestinationPrefix.PrefixLength))
+            .map(|b| route(b.InterfaceLuid, to, if to.is_ipv4() { 32 } else { 128 }, b.NextHop));
+        let same = |a: &MIB_IPFORWARD_ROW2, b: &MIB_IPFORWARD_ROW2| unsafe { a.InterfaceLuid.Value == b.InterfaceLuid.Value } && address(&a.NextHop) == address(&b.NextHop);
+        if best.is_none() {
+            return; // gerade kein Netz: Was da ist, bleibt, bis es wieder eines gibt
+        }
+        // auch eine von früher, die in ein Netz führt, das es nicht mehr gibt
+        for old in all.iter().filter(|r| is_host_route(r, to) && !want.as_ref().is_some_and(|w| same(r, w))) {
+            let _ = unsafe { DeleteIpForwardEntry2(old) };
+        }
+        if let Some(b) = self.beside.take().filter(|b| address(&b.DestinationPrefix.Prefix) != Some(to)) {
+            let _ = unsafe { DeleteIpForwardEntry2(&b) };
+        }
+        if let Some(w) = want {
+            if matches!(unsafe { CreateIpForwardEntry2(&w) }, NO_ERROR | ERROR_OBJECT_ALREADY_EXISTS) {
+                self.beside = Some(w);
+            }
+        }
+    }
+
+    fn traffic(&self) -> Option<Traffic> {
+        let mut words = vec![0u64; 1024];
+        let mut size = (words.len() * 8) as u32;
+        if unsafe { (self.dll.get_conf)(self.adapter, words.as_mut_ptr().cast(), &mut size) } == 0 {
+            return None;
+        }
+        wire::traffic(words.get(..size as usize / 8)?)
+    }
+}
+
+impl Drop for Up {
+    fn drop(&mut self) {
+        // mit dem Adapter gehen seine Adressen, Namensserver und Routen
+        unsafe { (self.dll.close)(self.adapter) };
+        if let Some(b) = self.beside.take() {
+            let _ = unsafe { DeleteIpForwardEntry2(&b) };
+        }
+        flush();
+    }
+}
+
+/// Antworten von vorher gelten mit anderen Namensservern nicht mehr (wie `ipconfig /flushdns`)
+fn flush() {
+    unsafe {
+        let Ok(m) = LoadLibraryExW(w!("dnsapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        if let Some(f) = GetProcAddress(m, s!("DnsFlushResolverCache")) {
+            let f: unsafe extern "system" fn() -> i32 = std::mem::transmute(f);
+            f();
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Wg {
+    dll: Mutex<Option<Dll>>,
+    up: Mutex<Option<Up>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Wg {
+    fn dll(&self) -> Result<Dll, Failed> {
+        let mut d = lock(&self.dll);
+        match *d {
+            Some(d) => Ok(d),
+            None => Dll::load().inspect(|now| *d = Some(*now)),
+        }
+    }
+}
+
+fn said(f: Failed) -> &'static str {
+    log::warn("Der Tunnel ließ sich nicht aufbauen", f);
+    if matches!(f.0, "dll" | "adapter") {
+        "driver"
+    } else {
+        "windows"
+    }
+}
+
+impl Net for Wg {
+    fn resolve(&self, name: &str) -> Vec<IpAddr> {
+        (name, 0u16).to_socket_addrs().map(|all| all.map(|a| a.ip()).collect()).unwrap_or_default()
+    }
+    fn up(&self, c: &Conf, to: SocketAddr) -> Result<(), &'static str> {
+        let up = self.dll().and_then(|d| Up::new(d, c, to)).map_err(said)?;
+        *lock(&self.up) = Some(up);
+        Ok(())
+    }
+    fn turn(&self, c: &Conf, to: SocketAddr) -> Result<(), &'static str> {
+        let mut up = lock(&self.up);
+        let Some(up) = up.as_mut() else { return Err("windows") };
+        up.tend(to.ip());
+        up.configure(c, to).map_err(said)
+    }
+    fn tend(&self, to: IpAddr) {
+        if let Some(up) = lock(&self.up).as_mut() {
+            up.tend(to);
+        }
+    }
+    fn traffic(&self) -> Option<Traffic> {
+        lock(&self.up).as_ref().and_then(Up::traffic)
+    }
+    fn down(&self) {
+        drop(lock(&self.up).take());
+    }
+}

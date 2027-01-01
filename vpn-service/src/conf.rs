@@ -84,6 +84,19 @@ fn net(text: &str) -> Option<Net> {
     Some((a, number(size, 0, if a.is_ipv4() { 32 } else { 128 })? as u8))
 }
 
+/// Steckt `a` in diesem Netz?
+pub fn inside(a: &IpAddr, net: &Net) -> bool {
+    a.is_ipv4() == net.0.is_ipv4() && masked(*a, net.1) == masked(net.0, net.1)
+}
+
+/// Die erste Adresse des Netzes
+pub fn masked(a: IpAddr, size: u8) -> IpAddr {
+    match a {
+        IpAddr::V4(a) => Ipv4Addr::from(u32::from(a) & u32::MAX.checked_shl(32 - u32::from(size.min(32))).unwrap_or(0)).into(),
+        IpAddr::V6(a) => Ipv6Addr::from(u128::from(a) & u128::MAX.checked_shl(128 - u32::from(size.min(128))).unwrap_or(0)).into(),
+    }
+}
+
 /// Eine IPv4-Adresse, auch wenn sie in einer IPv6-Adresse steckt (`::ffff:a.b.c.d`, `::a.b.c.d`, `64:ff9b::a.b.c.d`)
 fn plain(a: &IpAddr) -> IpAddr {
     let IpAddr::V6(v6) = a else { return *a };
@@ -299,6 +312,22 @@ mod tests {
         for a in ["127.8.8.8", "::1", "::", "0.0.0.0", "255.255.255.255", "224.0.0.1", "ff02::1", "::ffff:127.0.0.1", "::ffff:0.0.0.0", "64:ff9b::7f00:1"] {
             assert!(!usable(&a.parse().unwrap()), "{a}");
         }
+    }
+
+    #[test]
+    fn networks() {
+        for (a, size, first) in [
+            ("10.98.7.9", 24, "10.98.7.0"),
+            ("10.98.7.9", 32, "10.98.7.9"),
+            ("10.98.7.9", 0, "0.0.0.0"),
+            ("2001:db8:1::5", 32, "2001:db8::"),
+            ("2001:db8::5", 0, "::"),
+        ] {
+            assert_eq!(masked(a.parse().unwrap(), size), first.parse::<IpAddr>().unwrap(), "{a}/{size}");
+            assert!(inside(&a.parse().unwrap(), &(first.parse().unwrap(), size)));
+        }
+        assert!(!inside(&"10.98.8.1".parse().unwrap(), &("10.98.7.0".parse().unwrap(), 24)));
+        assert!(!inside(&"::1".parse().unwrap(), &("0.0.0.0".parse().unwrap(), 0)));
     }
 
     #[test]
