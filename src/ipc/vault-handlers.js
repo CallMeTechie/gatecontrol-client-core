@@ -43,6 +43,8 @@
  *   vault:setRole          ({ vaultId, userId, role }) → { ok, vault }
  *   vault:removeMember     ({ vaultId, userId }) → { ok, vault }   (vault null after leaving)
  *   vault:keyCheck         ({ vaultId }) → { ok, check: null | 'key' | 'members', code, denied, members: [{ userId, name, safetyNumber, changed }] }
+ *   vault:lost:take        ({ vaultId }) → { ok, vaultId }   a vault the server does not list any more (vaults()[].lost): its entries into a new one
+ *   vault:lost:remove      ({ vaultId, confirmed: true }) → { ok }   its copy here goes
  *   vault:confirmKeys      ({ vaultId, code, deny? } | { vaultId, members: [{ userId, safetyNumber }] }) → like keyCheck ('safety': not what was shown)
  *   vault:emergency        () → { ok, granted, received }
  *   vault:emergencyAdd     ({ userId, waitHours, safetyNumber }) → { ok, emergency }
@@ -228,6 +230,8 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
   handle('vault:createVault', wrap(async (a) => (name(a.name) ? { vault: await s.createVault(a.name) } : invalid())));
   handle('vault:renameVault', wrap(async (a) => (vault.isId(a.id) && name(a.name) ? { vault: await s.renameVault(a.id, a.name) } : invalid())));
   handle('vault:deleteVault', wrap(async (a) => (vault.isId(a.id) ? s.deleteVault(a.id) : invalid())));
+  handle('vault:lost:take', wrap(async (a) => (vault.isId(a.vaultId) ? s.takeLost(a.vaultId) : invalid())));
+  handle('vault:lost:remove', wrap(async (a) => (vault.isId(a.vaultId) && a.confirmed === true ? s.removeLost(a.vaultId) : invalid())));
   handle('vault:people', wrap(async () => ({ people: await s.people() }), passive));
   handle('vault:addMember', wrap(async (a) => (vault.isId(a.vaultId) && userId(a.userId) && vault.ROLES.includes(a.role) && safety(a.safetyNumber)
     ? { vault: await s.addMember(a.vaultId, a.userId, a.role, a.safetyNumber) } : invalid())));

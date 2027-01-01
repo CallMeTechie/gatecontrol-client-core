@@ -2669,6 +2669,7 @@
   "vault": {
     "personalName": "Personal",
     "conflictSuffix": "(conflict)",
+    "lostName": "Recovered vault",
     "backupFileFilter": "Backup codes (text, PDF)",
     "backupFileAll": "All files",
     "keysFileFilter": "Keys (*.jks;*.keystore;*.p12;*.pfx;*.key;*.pub;*.pem;*.ppk)",

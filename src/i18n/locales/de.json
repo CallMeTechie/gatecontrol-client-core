@@ -2669,6 +2669,7 @@
   "vault": {
     "personalName": "Persönlich",
     "conflictSuffix": "(Konflikt)",
+    "lostName": "Übernommener Tresor",
     "backupFileFilter": "Backup-Codes (Text, PDF)",
     "backupFileAll": "Alle Dateien",
     "keysFileFilter": "Schlüssel (*.jks;*.keystore;*.p12;*.pfx;*.key;*.pub;*.pem;*.ppk)",

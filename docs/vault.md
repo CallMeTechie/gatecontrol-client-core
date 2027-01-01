@@ -561,6 +561,20 @@ back), `_catchUp()` takes the server's entries, sends entries it does not have a
 or as a new one. As long as a question about a vault's key is open (or the record is not readable), its entries here
 stay as they are and nothing of it is sent (`back` in the copy: the vaults still to be compared).
 
+### A vault the server does not list any more
+
+`GET sync` names the vaults that ended for this person (`ended: [{ id, at }]`, plugin 1.8.2: deleted, or no member any
+more). Those go from the copy; changes never sent stay until the person has seen them (only these, nothing else of the
+vault). A vault missing **without** that (a backup from before it was made, an earlier plugin) stays: `lost` in the copy,
+`vaults()[].lost` = `{ ended, unsent, taking }`, its entries readable, not writable. Is it listed again, it goes back to
+its place and is compared (`back`).
+
+- `takeLost(vaultId)` → `{ vaultId }`: its entries, unsent changes first, into a new vault of this person. Id and key
+  of the new vault come from the person's user key and the old id, the ids of the entries from both, so a second try,
+  an interruption or another device of the person ends in the same vault with the same entries. Only a vault with exactly
+  that key is written to. An entry leaves the old copy once the server has it in the new vault.
+- `removeLost(vaultId)`: the copy goes, after the page asked.
+
 Drive's vault folders and Tresor notebooks (`services/drive-vault.js` "known keys", DPAPI, prints of the keys only) follow
 the same rules: a wrap that follows the key before (`wrapNext`, `follows`), `keyCheck` / `confirmKey`, error
 `vault_key_check`. `rotate()` gives a new key only to devices approved on this PC or confirmed in the call

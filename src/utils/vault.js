@@ -157,7 +157,9 @@ function parseSync(o) {
     if (!account) return null;
   }
   // 1.8.1: changes when the plugin's data came back from a backup
-  return { seq, account, vaults: o.vaults.map(parseVault).filter(Boolean), items: parseItems(o.items), more: o.more === true, next, epoch: optStr(o, 'epoch') };
+  return { seq, account, vaults: o.vaults.map(parseVault).filter(Boolean), items: parseItems(o.items), more: o.more === true, next, epoch: optStr(o, 'epoch'),
+    // 1.8.2: vaults that ended for this person (deleted, or no member any more); null: this server does not say
+    ended: Array.isArray(o.ended) ? o.ended.filter((e) => isObj(e) && isId(e.id)).map((e) => e.id) : null };
 }
 
 function parsePeople(o) {
@@ -271,12 +273,13 @@ const canManage = (v) => !!v && v.role === 'manage';
  * to be fetched (vault=<id>&since=0) — kept in the copy so an interrupted sync does not skip them.
  */
 function emptyState() {
-  return { account: null, known: false, seq: 0, vaults: [], items: new Map(), outbox: [], lastSyncMs: 0, fresh: [] };
+  return { account: null, known: false, seq: 0, vaults: [], items: new Map(), outbox: [], lastSyncMs: 0, fresh: [], lost: [] };
 }
 
 /**
  * Applies one page of GET sync. The vault list is always complete: a vault
- * missing now is gone (with its entries and unsent saves). A tombstone drops
+ * missing now goes to `lost` with its entries and unsent saves (only the unsent
+ * ones when the server says that it ended). A tombstone drops
  * the entry and an unsent change of it. An older copy of an entry (lower seq
  * or revision) never replaces a newer one.
  */
@@ -290,6 +293,26 @@ function mergePage(state, page, nowMs) {
   for (const [id, it] of state.items) if (vaultIds.has(it.vaultId)) items.set(id, it);
   const purged = new Set();
   const back = (state.back || []).filter((id) => vaultIds.has(id));
+  let outbox = state.outbox.filter((o) => vaultIds.has(o.vaultId));
+  // a vault the server does not list any more: what is here stays (`lost`), unless the server says that it ended — then
+  // only what this device never sent, until the person has seen it
+  const ended = new Set(page.ended || []);
+  const lost = (state.lost || []).filter((l) => !vaultIds.has(l.vault.id))
+    .map((l) => (ended.has(l.vault.id) && !l.ended ? { ...l, items: [], ended: true } : l)).filter((l) => l.items.length || l.outbox.length);
+  for (const v of state.vaults) {
+    if (vaultIds.has(v.id)) continue;
+    const end = ended.has(v.id);
+    const mine = end ? [] : [...state.items.values()].filter((i) => i.vaultId === v.id);
+    const unsent = state.outbox.filter((o) => o.vaultId === v.id);
+    if (mine.length || unsent.length) lost.push({ vault: v, items: mine, outbox: unsent, ended: end, at: nowMs, take: null });
+  }
+  // … and it is listed again: back in its place, compared with the server (_catchUp())
+  for (const l of state.lost || []) {
+    if (!vaultIds.has(l.vault.id)) continue;
+    for (const i of l.items) if (!items.has(i.id)) items.set(i.id, i);
+    outbox = outbox.concat(l.outbox.filter((o) => !outbox.some((x) => x.id === o.id)));
+    if (!back.includes(l.vault.id)) back.push(l.vault.id);
+  }
   for (const i of page.items) {
     const cur = items.get(i.id);
     // (still to be compared with an older server, _catchUp(): what is here stays as it is)
@@ -308,7 +331,8 @@ function mergePage(state, page, nowMs) {
     known: true,
     vaults: page.vaults,
     items,
-    outbox: state.outbox.filter((o) => vaultIds.has(o.vaultId) && !purged.has(o.id)),
+    outbox: outbox.filter((o) => !purged.has(o.id)),
+    lost,
     lastSyncMs: nowMs,
     fresh,
     back,
@@ -337,9 +361,22 @@ function stateToJson(state, owner) {
     outbox: state.outbox,
     fresh: state.fresh || [],
     back: state.back || [],
+    lost: state.lost || [],
     hadKeys: state.hadKeys === true,
     before: state.before || null,
     epoch: state.epoch || null,
+  };
+}
+
+/** A vault the server does not list any more, as it is here: { vault, items, outbox, ended, at, take: null | { id, sent } }. */
+function parseLost(o) {
+  const v = isObj(o) ? parseVault(o.vault) : null;
+  if (!v) return null;
+  const sent = isObj(o.take) && isObj(o.take.sent) ? Object.entries(o.take.sent).filter(([a, b]) => isId(a) && isId(b)) : [];
+  return {
+    vault: v, items: parseItems(o.items), outbox: (Array.isArray(o.outbox) ? o.outbox : []).map(parseSaveItem).filter(Boolean),
+    ended: o.ended === true, at: long(o, 'at') || 0,
+    take: isObj(o.take) && isId(o.take.id) ? { id: o.take.id, sent: Object.fromEntries(sent) } : null,
   };
 }
 
@@ -359,6 +396,7 @@ function stateFromJson(o, owner) {
     fresh: Array.isArray(o.fresh) ? o.fresh.filter(isId) : [],
     // vaults whose entries are still to be compared with a server brought back from a backup
     back: (Array.isArray(o.back) ? o.back : []).filter(isId),
+    lost: (Array.isArray(o.lost) ? o.lost : []).map(parseLost).filter(Boolean),
     // known keys (vault-trust.js): made on this device before; `before`: the vaults as an earlier version left them
     hadKeys: o.hadKeys === true,
     before: o.hadKeys === true ? null : (Array.isArray(o.before) ? o.before : Array.isArray(o.vaults) ? o.vaults : []).map(parseVault).filter(Boolean),

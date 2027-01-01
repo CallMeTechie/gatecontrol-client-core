@@ -31,6 +31,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
     wall: true,              // the Familie plugin with a wall tablet is there (targets.wall)
     seq: 0,
     epoch: null,             // plugin 1.8.1: another one after a backup was brought back
+    ended: null,             // plugin 1.8.2: uid → Set of vaults that ended for this person; null: an earlier plugin
     offline: false,
     plugin,
     calls: [],
@@ -66,7 +67,9 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
   };
   const listFor = (uid) => [...srv.vaults.values()].filter((v) => v.members.has(uid)).sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'personal' ? -1 : 1));
   const itemView = (it) => ({ ...it, blob: it.state === 'purged' ? null : it.blob });
+  const end = (vid, ...uids) => { if (srv.ended) for (const u of uids) srv.ended.set(u, (srv.ended.get(u) || new Set()).add(vid)); };
   const dropVault = (vid) => {
+    if (srv.vaults.has(vid)) end(vid, ...srv.vaults.get(vid).members.keys());
     for (const [iid, it] of srv.items) if (it.vaultId === vid) { srv.items.delete(iid); srv.history.delete(iid); }
     srv.vaults.delete(vid);
   };
@@ -176,6 +179,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
         more,
         next: more ? rows[rows.length - 1].seq : seq,
         ...(srv.epoch ? { epoch: srv.epoch } : {}),
+        ...(srv.ended ? { ended: [...(srv.ended.get(uid) || [])].map((x) => ({ id: x, at: now() })) } : {}),
       };
     }
     if (a === 'vaults') {
@@ -210,6 +214,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
         if (!srv.accounts.has(target)) throw fail('no_account');
         if (v.members.has(target)) throw fail('exists');
         v.members.set(target, { role: B.role, sealedKey: b64(B.sealedKey), pendingKey: null });
+        if (srv.ended && srv.ended.has(target)) srv.ended.get(target).delete(v.id);
         next();
         srv.pushes.push({ to: target, topic: 'share', event: 'shared', data: { vault: v.id } });
         return { vault: vaultView(v, uid) };
@@ -236,6 +241,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
         if (v.members.size === 1) { dropVault(v.id); return { vault: null }; }
         if (m.role === 'manage' && managers(v).length <= 1) throw fail('last_manager');
         v.members.delete(target);
+        end(v.id, target);
         v.needsRekey = true;
         return { vault: target === uid ? null : vaultView(v, uid) };
       }

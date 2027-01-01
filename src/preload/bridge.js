@@ -541,6 +541,9 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       createVault:      (name) => ipcRenderer.invoke('vault:createVault', { name }),
       renameVault:      (id, name) => ipcRenderer.invoke('vault:renameVault', { id, name }),
       deleteVault:      (id) => ipcRenderer.invoke('vault:deleteVault', { id }),
+      // a vault the server does not list any more (vaults()[].lost): into a new vault / the copy here goes
+      lostTake:         (vaultId) => ipcRenderer.invoke('vault:lost:take', { vaultId }),
+      lostRemove:       (vaultId, confirmed) => ipcRenderer.invoke('vault:lost:remove', { vaultId, confirmed: confirmed === true }),
       people:           () => ipcRenderer.invoke('vault:people'),
       // safetyNumber: the one of people() that was shown and compared
       addMember:        (vaultId, userId, role, safetyNumber) => ipcRenderer.invoke('vault:addMember', { vaultId, userId, role, safetyNumber }),
