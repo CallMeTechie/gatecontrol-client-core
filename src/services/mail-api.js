@@ -116,6 +116,9 @@ class MailApi {
   constructor({ apiClient, log, http = null, getLang = null, sleep = null, now = Date.now } = {}) {
     this.log = log || noopLog();
     this.http = http || new MessengerApi({ apiClient, log: this.log });
+    // Every request, not only a GET: its answer is compared with the sign-in of now. Searches and the AI are asked with POST, and
+    // the answer to a change says something about the account of before as well.
+    this.http.strict = true;
     this.getLang = typeof getLang === 'function' ? getLang : () => null;
     this._sleep = typeof sleep === 'function' ? sleep : (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
     this.now = now;

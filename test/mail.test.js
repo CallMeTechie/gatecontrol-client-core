@@ -389,6 +389,41 @@ describe('MailService', () => {
     srv.state.searchSuperseded = false;
   });
 
+  it('another sign-in while a POST runs: no answer of the account before comes through, whatever was asked — nor its refusal', async () => {
+    const calls = {
+      search: (s) => s.search({ q: 'rechnung', stage: 'quick', sid: 'w1' }),
+      understand: (s) => s.understand('Rechnung vom Stromanbieter'),
+      answer: (s) => s.answerFromMails({ question: 'Wann läuft er aus?', ids: [101], to: null }),
+      flags: (s) => s.flags([101], { unread: false }),
+      discover: (s) => s.discover('anna@example.com'),
+    };
+    for (const [name, call] of Object.entries(calls)) {
+      for (const refused of [false, true]) {
+        const { svc, srv, apiClient } = await setup({ features: ['mail', 'searchLive', 'aiSearch', 'searchPost'] });
+        await svc.me();
+        let posts = 0;
+        const other = () => { posts++; apiClient.apiKey = 'gc_other'; };
+        apiClient.client.interceptors.response.use((r) => {
+          if (r.config.method !== 'post') return r;
+          other();
+          return refused ? Promise.reject(Object.assign(new Error('refused'), { response: { status: 409, data: { error: { code: 'busy' } }, headers: {} }, config: r.config })) : r;
+        });
+        await assert.rejects(call(svc), (e) => e.code === 'server_changed', `${name} ${refused}`);
+        assert.equal(posts, 1, `${name}: asked once`);
+        assert.ok(srv.state.requests.length);
+      }
+    }
+  });
+
+  it('the plugin is updated while the app runs: the next check learns what it can, the search changes its way without a restart', async () => {
+    const { svc, srv } = await setup({ features: ['mail', 'searchLive'] });
+    const way = async () => { await svc.search({ q: 'rechnung', stage: 'quick', sid: 'w1' }); return srv.state.requests.filter((x) => x.path.endsWith('/api/search')).pop().method; };
+    assert.equal(await way(), 'GET');
+    srv.state.features = ['mail', 'searchLive', 'searchPost'];
+    await svc.check();
+    assert.equal(await way(), 'POST');
+  });
+
   it('another sign-in while the AI answers: the answer about the mails of before does not come through', async () => {
     const { svc, srv, apiClient } = await setup({ features: ['mail', 'aiSearch'] });
     const real = svc.api.api.bind(svc.api);
