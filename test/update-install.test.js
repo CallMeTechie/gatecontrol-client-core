@@ -18,7 +18,7 @@ const t = (k) => ({
   'update.installVpnRestored': 'VPN wieder verbunden.',
 }[k] || k);
 
-function harness({ ready = true, prepare = { ok: true, version: '1.2.0' }, launch = { ok: true, via: 'spawn' }, connected = true, reconnectFails = false, ensure = undefined, onStarted = undefined } = {}) {
+function harness({ ready = true, prepare = { ok: true, version: '1.2.0' }, launch = { ok: true, via: 'spawn' }, connected = true, reconnectFails = false, ensure = undefined, onStarted = undefined, blocking = false, offByPerson = false } = {}) {
   const events = [];
   const status = [];
   const prepares = Array.isArray(prepare) ? prepare.slice() : null;
@@ -41,7 +41,9 @@ function harness({ ready = true, prepare = { ok: true, version: '1.2.0' }, launc
     isConnected: () => isConnected,
     disconnect: async () => { events.push('disconnect'); isConnected = false; },
     reconnect: async () => { events.push('reconnect'); if (reconnectFails) throw new Error('no handshake'); isConnected = true; },
-    liftFirewall: async () => { events.push('firewall'); },
+    liftFirewall: async () => { events.push('firewall'); blocking = false; },
+    isBlocking: () => blocking,
+    isOffByPerson: () => offByPerson,
     quit: () => { events.push('quit'); },
     quitDelayMs: 5,
     onStarted,
@@ -53,6 +55,16 @@ function harness({ ready = true, prepare = { ok: true, version: '1.2.0' }, launc
 const settle = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 
 describe('createUpdateInstaller', () => {
+  it('the installer does not start: a block without a connection comes back, a disconnect of the person stays', async () => {
+    const launch = { ok: false, code: 'launch_failed' };
+    const blocked = harness({ launch, connected: false, blocking: true });
+    await blocked.install();
+    assert.deepEqual(blocked.events, ['prepare', 'firewall', 'launch', 'reconnect']);
+    const off = harness({ launch, connected: true, offByPerson: true });
+    assert.equal((await off.install()).vpnRestored, undefined);
+    assert.ok(!off.events.includes('reconnect'));
+  });
+
   it('verifies first, then tunnel down, installer start, quit', async () => {
     const h = harness();
     assert.deepEqual(await h.install(), { ok: true, via: 'spawn' });
@@ -61,11 +73,11 @@ describe('createUpdateInstaller', () => {
   });
 
   it('says what was before, only when the installer runs, and before the app ends', async () => {
-    for (const connected of [true, false]) {
-      const h = harness({ connected, onStarted: (was) => h.events.push(was) });
+    for (const was of [{ connected: true, blocking: true, offByPerson: false }, { connected: false, blocking: true, offByPerson: false }, { connected: true, blocking: false, offByPerson: true }]) {
+      const h = harness({ ...was, onStarted: (w) => h.events.push(w) });
       await h.install();
       await settle();
-      assert.deepEqual(h.events.slice(-3), ['launch', { connected }, 'quit']);
+      assert.deepEqual(h.events.slice(-3), ['launch', was, 'quit']);
     }
     const failed = harness({ launch: { ok: false, code: 'exited' }, onStarted: () => failed.events.push('started') });
     await failed.install();

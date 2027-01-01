@@ -20,6 +20,7 @@
  *   flow.busy                                a run is under way, or a restart disconnects and will connect again
  *   flow.reconnecting                        … to restore a lost connection
  *   flow.stops                               how often disconnect() was called: has somebody disconnected since?
+ *   flow.offByPerson                         the person disconnected (disconnect(…, { byPerson: true })) and nothing has connected since
  *
  * prepare(run) and connected(run) wait through `run`:
  *   await run.step(() => …)   its result; throws when the run is out of date, before and after (the app lets it through)
@@ -52,6 +53,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
   let current = null; // the run under way: { kind, done }
   let stops = 0;
   let restarts = 0; // restarts that still disconnect
+  let offByPerson = false;
   let isUp = false; // connected, as far as the flow knows
   let down = Promise.resolve(); // the disconnects under way
 
@@ -142,9 +144,11 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
     get busy() { return !!current || restarts > 0; },
     get reconnecting() { return !!current && current.kind === 'reconnect'; },
     get stops() { return stops; },
+    get offByPerson() { return offByPerson; },
 
-    disconnect(steps) {
+    disconnect(steps, { byPerson = false } = {}) {
       stops += 1;
+      if (byPerson) offByPerson = true;
       if (current) current.end('disconnected meanwhile');
       current = null;
       isUp = false;
@@ -154,6 +158,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
     },
 
     connect({ prepare = async () => {}, connected, failed }) {
+      offByPerson = false;
       // while the connection is being restored: the next attempt begins now
       if (current && current.kind === 'reconnect') current.skip();
       if (current) return current.done;

@@ -14,8 +14,9 @@ const UPDATED = ['app.exe', '--updated'];
 describe('after an update', () => {
   it('the start by the installer finds what was, once', () => {
     const s = memory();
-    remember(s, { connected: true, hidden: true }, { now: 1000 });
-    assert.deepEqual(take(s, UPDATED, { now: 20000 }), { connected: true, hidden: true });
+    const was = { connected: true, blocking: true, offByPerson: false, hidden: true };
+    remember(s, was, { now: 1000 });
+    assert.deepEqual(take(s, UPDATED, { now: 20000 }), was);
     assert.equal(s.m.size, 0);
     assert.equal(take(s, UPDATED, { now: 20000 }), null);
   });
@@ -44,17 +45,32 @@ describe('after an update', () => {
 
   it('only a clear yes is a yes', () => {
     const s = memory();
-    remember(s, { connected: 1, hidden: undefined }, { now: 1 });
-    assert.deepEqual(take(s, UPDATED, { now: 2 }), { connected: false, hidden: false });
+    remember(s, { connected: 1, blocking: 'x', hidden: undefined }, { now: 1 });
+    assert.deepEqual(take(s, UPDATED, { now: 2 }), { connected: false, blocking: false, offByPerson: false, hidden: false });
   });
 
-  it('connects when it was connected; the policy comes first', () => {
+  it('a store that cannot be written does not keep the app from starting', () => {
+    const s = memory();
+    remember(s, { connected: true });
+    s.delete = () => { throw new Error('ENOSPC'); };
+    assert.equal(take(s, UPDATED).connected, true);
+  });
+
+  it('connects as it was; the policy comes first', () => {
     const on = { autoConnect: true, forced: false };
     const off = { autoConnect: false, forced: false };
-    assert.equal(connectsAtStart(null, on), true);
-    assert.equal(connectsAtStart(null, off), false);
-    assert.equal(connectsAtStart({ connected: true }, off), true);
-    assert.equal(connectsAtStart({ connected: false }, on), false);
-    assert.equal(connectsAtStart({ connected: false }, { autoConnect: true, forced: true }), true);
+    const was = (o) => ({ connected: false, blocking: false, offByPerson: false, hidden: true, ...o });
+    for (const [state, withOn, withOff] of [
+      [null, true, false],
+      [was({ connected: true }), true, true],
+      [was({ blocking: true }), true, true], // the connection was lost, the kill switch blocked
+      [was({}), true, false],
+      [was({ offByPerson: true }), false, false],
+      [was({ offByPerson: true, connected: true, blocking: true }), false, false], // the disconnect was still under way
+    ]) {
+      assert.equal(connectsAtStart(state, on), withOn, JSON.stringify(state));
+      assert.equal(connectsAtStart(state, off), withOff, JSON.stringify(state));
+      assert.equal(connectsAtStart(state, { autoConnect: true, forced: true }), true);
+    }
   });
 });
