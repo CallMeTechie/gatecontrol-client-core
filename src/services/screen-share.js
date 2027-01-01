@@ -89,13 +89,15 @@ class ScreenShare extends EventEmitter {
     this.s = { requestId, ref, allowed: mode === 'control' ? 'control' : 'view', mode: 'view', viewer: viewerName ? String(viewerName).slice(0, 120) : null,
       state: 'connecting', since: null, paused: false, ended: false, ws: null, ready: false, attempt: 0, config: null, display: null, desk: 'default',
       fails: { at: 0, n: 0 }, timers: new Set(), pingTimer: null, deskTimer: null, reason: null };
+    const { s } = this;
     this._emit();
     try {
       const c = await this.capture.start(this.capture.primaryIndex(), { fps: FPS, bitrate: BITRATE });
-      if (!this.s || this.s.ended) return this.status();
+      if (this.s !== s || s.ended) return this.status();
       this.s.display = c.display;
       this.s.size = { width: c.width, height: c.height };
     } catch (err) {
+      if (this.s !== s || s.ended) return this.status(); // ended meanwhile, not failed
       this.end('failed', (err && err.code) || 'capture_failed');
       throw Object.assign(new Error('capture failed'), { code: (err && err.code) || 'capture_failed' });
     }

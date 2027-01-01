@@ -45,6 +45,7 @@
  */
 
 const MessengerApi = require('./messenger-api');
+const { knowInstallation } = require('../utils/account-job');
 const GateDropApi = require('./gatedrop-api');
 const N = require('../utils/notes');
 const E = require('../utils/notes-events');
@@ -102,7 +103,10 @@ class NotesApi {
     return list.find((x) => x && x.id === N.PLUGIN_ID) || null;
   }
 
-  async me() { return N.normalizeMe(await this.api('GET', 'me')); }
+  async me() {
+    await knowInstallation(this);
+    return N.normalizeMe(await this.api('GET', 'me'));
+  }
 
   // ── menu, views, search ──────────────────────────────────
 

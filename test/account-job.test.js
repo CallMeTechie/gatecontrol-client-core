@@ -442,6 +442,8 @@ describe('whose something is', () => {
       [{ installation: A, name: 'Anna' }, 'same', { installation: A }], [{ installation: B }, 'unsure', { installation: A }],
       [{ installation: B, name: 'Anna' }, 'unsure', { installation: A }], [{ installation: B, user: 3, name: 'Anna' }, 'server', { installation: A }], [{ installation: A, user: 3, name: 'Anna' }, 'person', { installation: A }],
       [{ installation: A, user: 3 }, 'unsure', { installation: A }], [{ installation: B, user: 3 }, 'unsure', { installation: A }], [{ name: '' }, 'unsure', { name: '' }],
+      // it was known, and the server does not say it (any more)
+      [{}, 'unsure', { installation: A }], [{ name: 'Anna' }, 'unsure', { installation: A }], [{ user: 3 }, 'unsure', { installation: A }], [{ user: 3, name: 'Anna' }, 'person', { installation: A }],
     ]) assert.equal(whose({ ...was, ...before }, { ...was, ...now }), expected, JSON.stringify([before, now]));
     assert.deepEqual([[null, was], [was, { ...was, name: 'Anna' }], [was, { ...was, installation: B }], [was, { ...was, user: 3 }], [was, { ...was, name: '' }]].map((x) => whyUnsure(...x)), ['unknown', 'name', 'installation', 'number', 'unknown']);
     assert.deepEqual([whose(null, was), whose(was, null)], ['unsure', 'unsure']);

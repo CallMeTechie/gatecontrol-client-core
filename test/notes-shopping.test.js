@@ -417,6 +417,35 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
     assert.equal(srv.state.shopItems.get(list.items[0]).checked, true);
   });
 
+  it('which installation it is must be answered before anything goes on; known before and not told now: asked', async () => {
+    const A = 'a'.repeat(32);
+    const { srv, svc } = await setup({ features: [...ALL, 'calendarEvents'] });
+    const { list } = seed(srv);
+    srv.state.ping = { installation: A };
+    const api = svc.api.http.apiClient;
+    await api.ping();
+    await svc.shopping();
+    srv.down = true;
+    await svc.shoppingOps([{ op: 'item_check', id: list.items[0], checked: true }]);
+    srv.down = false;
+    srv.state.access = ['gc_token', 'gc_b'];
+    srv.state.pingFails = true; // the same number and name, and no word about the installation
+    api.configure(srv.url, 'gc_b');
+    await svc.resetForNewServer();
+    await svc.check();
+    const sent = () => srv.state.shopItems.get(list.items[0]).checked;
+    assert.deepEqual([sent(), svc.question(), svc.unsent()], [false, null, 1]);
+    srv.state.pingFails = false;
+    srv.state.ping = null;
+    await svc.check();
+    assert.deepEqual([sent(), svc.question() && svc.question().why, svc.unsent()], [false, 'installation', 1]);
+    srv.state.ping = { installation: A };
+    api.installationAsked = false;
+    await svc.check();
+    for (let i = 0; i < 100 && !sent(); i++) await new Promise((r) => { setTimeout(r, 10); });
+    assert.deepEqual([sent(), svc.question()], [true, null]);
+  });
+
   it('what waits keeps its person without a connection, and is never put with that of somebody unknown', async () => {
     const { srv, svc, store } = await setup({ features: [...ALL, 'calendarEvents'] });
     const { list } = seed(srv);

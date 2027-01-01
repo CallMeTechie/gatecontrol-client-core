@@ -250,7 +250,7 @@ describe('DriveService', () => {
     const { link } = await svc.createLink({ nodeId: 12, mode: 'download', expires: '7d', pin: '4711' });
     assert.ok(link.url.startsWith('https://gc.example.com/s/'));
     assert.equal(link.pin, true);
-    assert.deepEqual(srv.state.requests.at(-1).body, { nodeId: 12, mode: 'download', expires: '7d', pin: '4711' });
+    assert.deepEqual(srv.state.requests.findLast((r) => r.method === 'POST').body, { nodeId: 12, mode: 'download', expires: '7d', pin: '4711' });
     assert.equal((await svc.links()).links.length, 1);
     assert.deepEqual(await svc.endLink(link.token), { ok: true, ended: true });
     assert.equal((await svc.links()).links[0].active, false);
@@ -622,6 +622,36 @@ describe('DriveService', () => {
       assert.deepEqual([at, jobs, svc.question()], [at, ['eins.txt'], null]);
       assert.equal(svc._transfers.find((x) => x.id === q.queued[0]).state, 'done', at);
     }
+  });
+
+  it('which installation it is must be answered before a file goes on; known before and not told now: asked', async () => {
+    const A = 'a'.repeat(32);
+    const { srv, svc, apiClient } = await setup({});
+    srv.state.ping = { installation: A };
+    await apiClient.ping();
+    await svc.me();
+    srv.state.tokens = ['gc_token', 'gc_b'];
+    const file = path.join(tmpDir('drive-inst-'), 'eins.txt');
+    fs.writeFileSync(file, 'eins');
+    let go;
+    const gate = new Promise((r) => { go = r; });
+    const upload = svc.api.upload.bind(svc.api);
+    let ups = 0;
+    svc.api.upload = async (...x) => { ups++; if (ups === 1) await gate; return upload(...x); };
+    await svc.upload(10, [file]);
+    await until(() => ups === 1 && svc._places.get(10));
+    srv.state.pingFails = true;
+    apiClient.configure(srv.url, 'gc_b');
+    const reset = svc.resetForNewServer();
+    go();
+    await reset;
+    await svc.check();
+    assert.deepEqual([ups, svc.question(), svc.unsent()], [1, null, 1]);
+    srv.state.pingFails = false;
+    srv.state.ping = null;
+    await svc.check();
+    await until(() => svc.question());
+    assert.deepEqual([ups, svc.question().why], [1, 'installation']);
   });
 
   it('files waiting for a second folder go on as well: where they go is known from the beginning', async () => {
