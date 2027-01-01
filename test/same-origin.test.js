@@ -20,7 +20,7 @@ Module._resolveFilename = function found(request, ...rest) {
   return request === 'electron' ? require.resolve('./fixtures/electron-stub') : resolve.call(this, request, ...rest);
 };
 const Updater = require('../src/system/updater');
-const { isRedirected, sameServer } = require('../src/utils/same-origin');
+const { isRedirected, redirectTarget, sameServer } = require('../src/utils/same-origin');
 const { makeSelfSigned } = require('./fixtures/self-signed');
 const { API } = require('./fixtures/messenger-server');
 
@@ -62,7 +62,19 @@ describe('same origin', () => {
     assert.deepEqual(other.seen, []);
     assert.deepEqual(told, [other.url], 'the app hears once where to');
     assert.deepEqual((await api.client.get('/stays')).data, { ok: true });
+    // taken back after a while of its own answers, or with another server
+    let now = Date.now();
+    api.now = () => now;
+    for (let i = 0; i < 5; i++) await api.client.get('/stays');
+    assert.equal(api.redirectedTo, other.url);
+    now += 61 * 1000;
+    await api.client.get('/stays');
     assert.deepEqual([told, api.redirectedTo], [[other.url, null], null]);
+    await assert.rejects(api.ping(), redirected);
+    api.configure(own.url, 'gc_token');
+    assert.deepEqual(told, [other.url, null, other.url, null]);
+    const name = (n) => `https://${`${'a'.repeat(63)}.`.repeat(4).slice(0, n)}`;
+    assert.deepEqual([redirectTarget({ to: name(250) }), redirectTarget({ to: name(254) })], [name(250), null]);
   });
 
   it('the same host from http to https is the one step that is fine', () => {

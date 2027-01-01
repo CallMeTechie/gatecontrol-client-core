@@ -129,19 +129,30 @@ describe('another server: its configuration is not taken over', () => {
     assert.deepEqual([stored, calls.configure], [OLD, []]);
   });
 
-  it('a spent code whose device cannot be registered: the new server counts, and everything hears of it', async () => {
+  it('a spent code whose device cannot be registered yet: the server of before stays, the same code goes on', async () => {
     const original = ApiClient.redeemSetupCode;
-    ApiClient.redeemSetupCode = async () => ({ ok: true, token: 'gc_minted', peerId: null, config: null });
+    let redeems = 0;
+    ApiClient.redeemSetupCode = async () => {
+      if (++redeems > 1) throw Object.assign(new Error('x'), { code: 'invalid_code' });
+      return { ok: true, token: 'gc_minted', peerId: null, config: null };
+    };
     try {
-      const { handlers, stored, ctx } = makeCtx();
+      const { handlers, stored, ctx, calls } = makeCtx();
+      const CODE = { url: KEY.url, apiKey: 'ab12 cd34 ef56 7890' };
       Object.assign(stored, OLD);
-      let resets = 0;
-      ctx.onServerChanged = () => { resets++; };
-      registerBaseHandlers({ handle: (ch, f) => { handlers[ch] = f; }, on() {} }, ctx);
+      const { register } = ctx.apiClient;
       ctx.apiClient.register = async () => { throw new Error('timeout'); };
-      assert.deepEqual(await handlers['server:setup']({}, { url: KEY.url, apiKey: 'ab12 cd34 ef56 7890' }), { success: false, error: 'timeout' });
-      await new Promise((r) => { setImmediate(r); });
-      assert.deepEqual([stored['server.url'], stored['server.apiKey'], resets], [KEY.url, 'gc_minted', 1]);
+      const r = await handlers['server:setup']({}, CODE);
+      assert.equal(r.success, false);
+      assert.match(r.error, /timeout/);
+      assert.match(r.error, /demselben Code|same code/);
+      assert.deepEqual([stored, calls.configure], [OLD, []]);
+      ctx.apiClient.register = register;
+      assert.equal((await handlers['server:setup']({}, CODE)).success, true);
+      assert.deepEqual([stored['server.url'], stored['server.apiKey'], stored['server.peerId'], redeems], [KEY.url, 'gc_minted', '99', 1]);
+      // used up now
+      assert.equal((await handlers['server:setup']({}, CODE)).success, false);
+      assert.equal(redeems, 2);
     } finally { ApiClient.redeemSetupCode = original; }
   });
 

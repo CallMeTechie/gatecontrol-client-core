@@ -497,48 +497,51 @@ function registerBaseHandlers(electronIpc, ctx) {
    * WireGuard config when the server sent one. The existing setup stays
    * untouched until the redeem succeeded.
    */
+  // What a setup code gave while the device could not be registered with it: kept for another try, until the app ends.
+  let redeemed = null;
   const enrollWithCode = (rawUrl, code) => oneSetup(() => enroll(rawUrl, code));
 
   async function enroll(rawUrl, code) {
     const serverUrl = toServerOrigin(rawUrl);
     if (!serverUrl) return { success: false, error: t('server.enrollHttps') };
-    let data;
-    try {
-      data = await ApiClientClass.redeemSetupCode(serverUrl, code, {
-        clientVersion: apiClient.clientVersion,
-        clientPlatform: apiClient.clientPlatform,
-      });
-    } catch (err) {
-      log.warn(`Setup code redeem failed: ${err.message}`);
-      return { success: false, error: enrollErrorMessage(err) };
+    let data = redeemed && redeemed.serverUrl === serverUrl && redeemed.code === code ? redeemed.data : null;
+    if (!data) {
+      try {
+        data = await ApiClientClass.redeemSetupCode(serverUrl, code, {
+          clientVersion: apiClient.clientVersion,
+          clientPlatform: apiClient.clientPlatform,
+        });
+      } catch (err) {
+        log.warn(`Setup code redeem failed: ${err.message}`);
+        return { success: false, error: enrollErrorMessage(err) };
+      }
+      redeemed = { serverUrl, code, data };
     }
 
-    const probe = apiClient.probe(serverUrl, data.token);
-    let peerId = data.peerId;
-    let failed = null;
-    if (!peerId) { try { peerId = (await probe.register()).peerId; } catch (err) { failed = err; } }
+    // The code is spent now. Until the device is registered the server of before stays; the same code goes on from here.
     try {
-      // the code is spent: there is no way back, also when the device could not be registered
+      const probe = apiClient.probe(serverUrl, data.token);
+      const peerId = data.peerId || (await probe.register()).peerId;
       await takeServer(serverUrl, data.token, probe);
-      if (peerId) {
-        store.set('server.peerId', String(peerId));
-        apiClient.setPeerId(peerId);
-      }
+      redeemed = null;
+      store.set('server.peerId', String(peerId));
+      apiClient.setPeerId(peerId);
       if (data.config) {
         const validation = validateWgConfig(data.config);
         if (validation.ok) {
-          await writeTunnelConfig(data.config);
+          await writeTunnelConfig(data.config).catch((err) => log.error(`The configuration was not written: ${err.message}`));
         } else {
           log.warn('Setup code config rejected: ' + validation.errors.join(', '));
         }
       }
+      resetForNewServer();
+      log.info(`Set up via setup code (peer ${peerId})`);
+      return { success: true, peerId, enrolled: true };
     } catch (err) {
-      failed = failed || err;
+      log.warn(`Setup code: the device is not registered yet: ${err.message}`);
+      const error = isRedirected(err) ? t('server.redirected') : err.message;
+      return { success: false, error: t(store.get('server.url') ? 'server.enrollAgain' : 'server.enrollAgainFirst', { error }) };
     }
-    resetForNewServer();
-    if (failed) return { success: false, error: isRedirected(failed) ? t('server.redirected') : failed.message };
-    log.info(`Set up via setup code (peer ${peerId})`);
-    return { success: true, peerId, enrolled: true };
   }
 
   handle('server:setup', async (_, { url, apiKey } = {}) => {
