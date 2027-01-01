@@ -722,14 +722,14 @@ function listQuery(q = {}) {
   return p;
 }
 
-const SEARCH_WORD_MAX = 80;
+const SEARCH_WORD_MAX = 40;   // it goes into the address of a GET: 4 lists of 8 and 8 senders stay far below what a server takes
 
 /** { words, from } of a search with a choice, checked and cut to what the plugin takes, or null. */
 function searchChoice(v) {
   const o = obj(v);
   if (!o) return null;
   const list = (l, max) => arr(l).map((w) => line(w, SEARCH_WORD_MAX)).filter((w) => w && [...w].length >= 2).slice(0, max);
-  return { words: arr(o.words).map((g) => list(g, 8)).filter((g) => g.length).slice(0, 8), from: list(o.from, 8) };
+  return { words: arr(o.words).map((g) => list(g, 8)).filter((g) => g.length).slice(0, 4), from: list(o.from, 8) };
 }
 
 /**
@@ -743,11 +743,14 @@ function normalizeAnswer(v, ids) {
   return { answer: answer.length ? answer : null, dropped: count(o.dropped) || 0, sent: count(o.sent) || ids.length, recipients: aiRecipients(o.recipients) };
 }
 
-const searchDay = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) ? v : null);
+const searchDay = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v ? v : null);
 
-/** Who may get what goes to the AI: [{ name, local }], or null when the server does not say. `local`: a model at home. */
+/**
+ * Who may get what goes to the AI: [{ name, local }], or null when the server does not say. `local`: a model at home. One that is not
+ * at home and has no name stays (name: null) — the person has to see that somebody else gets it too.
+ */
 function aiRecipients(v) {
-  const l = arr(v).map(obj).filter(Boolean).slice(0, 5).map((r) => ({ name: line(r.name, 60), local: r.local === true })).filter((r) => r.name || r.local);
+  const l = arr(v).map(obj).filter(Boolean).slice(0, 5).map((r) => ({ name: line(r.name, 60), local: r.local === true }));
   return l.length ? l : null;
 }
 

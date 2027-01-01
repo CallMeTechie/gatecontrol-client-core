@@ -64,6 +64,8 @@ const { MessengerError: MailError } = MessengerApi;
 const JSON_TIMEOUT_MS = 25000;
 const BULK_TIMEOUT_MS = 60000;      // a part of 500 mails: the plugin moves them on the mail server first
 const ACCOUNT_TIMEOUT_MS = 90000;   // adding an account: the server logs in to IMAP and SMTP first
+const AI_PAUSE_MS = 1000;
+const AI_MISSED_MAX = 3;
 const AI_WAIT_MS = 10 * 60000;       // a model at home needs minutes
 const IMAGE_TIMEOUT_MS = 20000;
 const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
@@ -111,6 +113,7 @@ class MailApi {
     this.log = log || noopLog();
     this.http = http || new MessengerApi({ apiClient, log: this.log });
     this.getLang = typeof getLang === 'function' ? getLang : () => null;
+    this._sleep = typeof sleep === 'function' ? sleep : (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
     this.media = new GateDropApi({
       http: this.http, log: this.log, sleep,
       mediaPath: mail.MEDIA_PATH, maxFileBytes: mail.MAX_UPLOAD_BYTES, label: 'Mail',
@@ -245,10 +248,24 @@ class MailApi {
   /** A question to the AI; one that takes longer (a model at home) is fetched until it is there, AI_WAIT_MS at most. */
   async _aiAnswer(p, body) {
     const until = Date.now() + AI_WAIT_MS;
-    let r = await this.api('POST', p, { body, timeout: 60000 });
+    const who = this.scope();
+    // another sign-in meanwhile: the answer is about the mails of the one before
+    const mine = (r) => { if (this.scope() !== who) throw new MailError('server changed', { code: 'server_changed' }); return r; };
+    let r = mine(await this.api('POST', p, { body, timeout: 60000 }));
+    let missed = 0;
     while (r && typeof r.pending === 'string') {
       if (!/^[0-9a-f]{24}$/.test(r.pending) || Date.now() > until) throw new MailError('no answer in time', { code: 'timeout' });
-      r = await this.api('GET', `search/ai/${r.pending}`, { timeout: 60000 });
+      // the server waits itself before it answers; should it not, never a flood
+      await this._sleep(AI_PAUSE_MS);
+      mine(null);
+      try {
+        r = await this.api('GET', `search/ai/${r.pending}`, { timeout: 60000 });
+        missed = 0;
+      } catch (err) {
+        // a short gap in the connection does not cost the answer
+        if (!err || !err.transient || ++missed > AI_MISSED_MAX) throw err;
+      }
+      mine(null);
     }
     return r;
   }
