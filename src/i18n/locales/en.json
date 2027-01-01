@@ -132,6 +132,8 @@
     "noUpdateAvailable": "No update available"
   },
   "notify": {
+    "noHandshake": "The VPN server does not answer. Try again in a moment.",
+    "noConfig": "The server cannot be reached right now, and no VPN is set up on this PC yet. Try again later.",
     "connected": "VPN connected",
     "disconnected": "VPN disconnected",
     "connectionError": "Connection error",

@@ -14,6 +14,7 @@ const { t, getLocale } = require('../i18n');
 const { validateWgConfig } = require('@callmetechie/gatecontrol-config-hash');
 const ApiClient = require('../services/api-client');
 const { normalizeCode, toServerOrigin, parseEnrollmentLink } = require('../utils/enrollment');
+const { removeConfig } = require('../utils/tunnel-config');
 const { openExternalSafely } = require('../utils/external-url');
 const { AppSignin } = require('../services/app-signin');
 const { signinErrorMessage, isDirectoryId } = require('../utils/app-signin');
@@ -380,6 +381,30 @@ function registerBaseHandlers(electronIpc, ctx) {
     }
   }
 
+  /**
+   * This PC asks `serverUrl` from now on → { confirm, back }
+   *   confirm()  the new server took it: the configuration of another one goes. While the new one gives none, a connect would
+   *              take it and build the tunnel to the old one
+   *   back()     it did not: the server before counts again, with its configuration. After a first setup there is none
+   */
+  function useServer(serverUrl, apiKey) {
+    const before = { url: store.get('server.url'), key: store.get('server.apiKey') };
+    const set = (url, key) => {
+      store.set('server.url', url);
+      store.set('server.apiKey', key);
+      apiClient.configure(url, key);
+      getUpdater()?.configure(url, key);
+    };
+    set(serverUrl, apiKey);
+    return {
+      async confirm() {
+        if (!before.url || (toServerOrigin(before.url) || before.url) === serverUrl || !wgConfigFile) return;
+        try { await removeConfig(wgConfigFile); } catch (err) { log.error(`The configuration of the server before is still there: ${err.message}`); }
+      },
+      back() { if (before.url && before.key) set(before.url, before.key); },
+    };
+  }
+
   // Writes a (validated) WireGuard config and remembers where it lives.
   async function writeTunnelConfig(content) {
     await wgService.writeConfig(wgConfigFile, content);
@@ -476,10 +501,7 @@ function registerBaseHandlers(electronIpc, ctx) {
     }
 
     beforeServerChange();
-    store.set('server.url', serverUrl);
-    store.set('server.apiKey', data.token);
-    apiClient.configure(serverUrl, data.token);
-    getUpdater()?.configure(serverUrl, data.token);
+    await useServer(serverUrl, data.token).confirm(); // the code is spent: there is no way back
 
     try {
       let peerId = data.peerId;
@@ -518,20 +540,19 @@ function registerBaseHandlers(electronIpc, ctx) {
     apiKey = apiKey.trim();
 
     beforeServerChange();
-    store.set('server.url', serverUrl);
-    store.set('server.apiKey', apiKey);
-    apiClient.configure(serverUrl, apiKey);
-    getUpdater()?.configure(serverUrl, apiKey);
+    const now = useServer(serverUrl, apiKey);
 
     try {
       await apiClient.ping();
 
       const info = await apiClient.register();
+      await now.confirm();
       store.set('server.peerId', String(info.peerId));
       apiClient.setPeerId(info.peerId);
       resetForNewServer();
       return { success: true, peerId: info.peerId };
     } catch (err) {
+      now.back();
       return { success: false, error: err.message };
     }
   });

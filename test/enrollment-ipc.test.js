@@ -38,7 +38,7 @@ function makeCtx(overrides = {}) {
     updater: { configure() {} },
     log: { info() {}, warn() {}, error() {} },
     connectTunnel() {}, disconnectTunnel() {}, toggleKillSwitch() {}, installUpdate() {}, getTunnelState() {},
-    wgConfigFile: 'wg.conf',
+    wgConfigFile: overrides.file || 'wg.conf',
     ...(overrides.media ? { media: overrides.media } : {}),
   };
   if (overrides.media) {
@@ -47,10 +47,83 @@ function makeCtx(overrides = {}) {
   }
   const ipcMain = { handle: (ch, fn) => { handlers[ch] = fn; }, on() {} };
   registerBaseHandlers(ipcMain, ctx);
-  return { handlers, stored, written, calls };
+  return { handlers, stored, written, calls, ctx };
 }
 
 const VALID_CONFIG = '[Interface]\nPrivateKey = x\n[Peer]\nPublicKey = y';
+
+describe('another server: its configuration is not taken over', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const fsp = fs.promises;
+  const KEY = { url: 'https://new.example.com', apiKey: 'gc_key' };
+
+  async function withFile(fn) {
+    const dir = await fsp.mkdtemp(path.join(require('node:os').tmpdir(), 'gc-server-'));
+    const file = path.join(dir, 'wg.conf');
+    await fsp.writeFile(file, 'OLD');
+    try { await fn(file, () => fs.existsSync(file)); } finally { await fsp.rm(dir, { recursive: true }); }
+  }
+
+  const OLD = { 'server.url': 'https://old.example.com', 'server.apiKey': 'gc_old', 'server.peerId': '7' };
+
+  it('the new server took this PC: the local one goes, before anything connects again', async () => {
+    await withFile(async (file, there) => {
+      const { handlers, stored, ctx } = makeCtx({ file });
+      Object.assign(stored, OLD);
+      let atRestart = null;
+      ctx.onServerChanged = () => { atRestart = there(); };
+      const again = {};
+      registerBaseHandlers({ handle: (ch, f) => { again[ch] = f; }, on() {} }, ctx);
+      assert.ok(handlers);
+      assert.equal((await again['server:setup']({}, KEY)).success, true);
+      await new Promise((r) => { setImmediate(r); });
+      assert.deepEqual([there(), atRestart, stored['server.url'], stored['server.peerId']], [false, false, KEY.url, '99']);
+    });
+  });
+
+  it('it did not (no answer, wrong key, no device): all is as before', async () => {
+    for (const step of ['ping', 'register']) {
+      await withFile(async (file, there) => {
+        const { handlers, stored, ctx, calls } = makeCtx({ file });
+        Object.assign(stored, OLD);
+        const updater = [];
+        ctx.updater.configure = (...a) => updater.push(a);
+        ctx.apiClient[step] = async () => { throw new Error('timeout'); };
+        assert.deepEqual(await handlers['server:setup']({}, KEY), { success: false, error: 'timeout' });
+        assert.equal(there(), true);
+        assert.deepEqual(stored, OLD);
+        assert.deepEqual(calls.configure.at(-1), { url: OLD['server.url'], key: 'gc_old' });
+        assert.deepEqual(updater.at(-1), [OLD['server.url'], 'gc_old']);
+      });
+    }
+  });
+
+  it('the same server again, or the first one: it stays', async () => {
+    for (const before of ['https://new.example.com', 'https://new.example.com/', undefined]) {
+      await withFile(async (file, there) => {
+        const { handlers, stored, ctx } = makeCtx({ file });
+        if (before) stored['server.url'] = before;
+        ctx.apiClient.ping = async () => { throw new Error('timeout'); };
+        await handlers['server:setup']({}, KEY);
+        assert.equal(there(), true, String(before));
+      });
+    }
+  });
+
+  it('a setup code without a configuration', async () => {
+    const original = ApiClient.redeemSetupCode;
+    ApiClient.redeemSetupCode = async () => ({ ok: true, token: 'gc_minted', peerId: 5, config: null });
+    try {
+      await withFile(async (file, there) => {
+        const { handlers, stored } = makeCtx({ file });
+        stored['server.url'] = 'https://old.example.com';
+        assert.equal((await handlers['server:setup']({}, { url: KEY.url, apiKey: 'ab12 cd34 ef56 7890' })).success, true);
+        assert.equal(there(), false);
+      });
+    } finally { ApiClient.redeemSetupCode = original; }
+  });
+});
 
 describe('server:setup with a setup code', () => {
   let original;

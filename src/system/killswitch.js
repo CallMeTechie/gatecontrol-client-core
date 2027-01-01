@@ -43,6 +43,7 @@ const execFileAsync = promisify(execFile);
 
 const dns = require('dns').promises;
 const { validateIp, validateCidr, IPV4_RE } = require('../utils/validation');
+const { readConfig } = require('../utils/tunnel-config');
 const { validateWgConfig } = require('@callmetechie/gatecontrol-config-hash');
 const editions = require('../services/editions');
 
@@ -316,7 +317,7 @@ class KillSwitch {
   async _plan(from) {
     this.log.info('Enabling kill-switch...');
 
-    const config = typeof from === 'function' ? await from() : await fs.readFile(from, 'utf-8');
+    const config = typeof from === 'function' ? await from() : await readConfig(from);
     if (!config) throw fail('off', 'Kill-Switch: keine WireGuard-Konfiguration');
 
     // Fail-closed: Config validieren, bevor irgendetwas an der Firewall
