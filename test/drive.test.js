@@ -477,8 +477,13 @@ describe('DriveService', () => {
       await reset;
       if (answer !== undefined) {
         await until(() => asks.length);
-        assert.deepEqual([asks, svc.unsent(), dropped, ups], [[{ count: 2, was: 'Marc', now: srv.state.meName || 'Marc', why: srv.state.meName ? 'name' : srv.state.meId ? 'number' : 'installation' }], 2, [], 1]);
-        await svc.answerHeld(answer);
+        const { id } = asks[0];
+        assert.deepEqual([asks, svc.unsent(), dropped, ups], [[{ id, count: 2, was: 'Marc', now: srv.state.meName || 'Marc', why: srv.state.meName ? 'name' : srv.state.meId ? 'number' : 'installation' }], 2, [], 1]);
+        assert.deepEqual(svc.question(), asks[0]);
+        for (const wrong of [[true], ['x', true], [undefined, true], [id]]) assert.equal(await svc.answerHeld(...wrong), false);
+        assert.deepEqual([svc.unsent(), dropped], [2, []]);
+        assert.equal(await svc.answerHeld(id, answer), true);
+        assert.deepEqual([svc.question(), await svc.answerHeld(id, answer)], [null, false]);
       }
       const states = () => q.queued.map((id) => svc.transfers().find((t) => t.id === id).state);
       await until(() => !svc._pumping && !svc._held && !svc._queue.length && !states().includes('running'));
@@ -490,6 +495,134 @@ describe('DriveService', () => {
       assert.ok(files.every((f) => fs.existsSync(f)));
     });
   }
+
+  it('an answer to the question of an access before does not count for the one of now', async () => {
+    const { srv, svc, apiClient } = await setup();
+    srv.state.tokens = ['gc_token', 'gc_b', 'gc_c'];
+    const dir = tmpDir('drive-q-');
+    const file = path.join(dir, 'eins.txt');
+    fs.writeFileSync(file, 'eins');
+    let go;
+    const gate = new Promise((r) => { go = r; });
+    const upload = svc.api.upload.bind(svc.api);
+    let ups = 0;
+    svc.api.upload = async (...a) => { ups++; if (ups === 1) await gate; return upload(...a); };
+    await svc.upload(10, [file]);
+    await until(() => ups === 1 && svc._places.get(10));
+    const told = [];
+    svc.on('question', (q) => told.push(q && q.now));
+    const change = async (token, name) => { srv.state.meName = name; apiClient.configure(srv.url, token); await svc.resetForNewServer(); await until(() => svc.question()); return svc.question(); };
+    const first = change('gc_b', 'Anna');
+    go();
+    const b = await first;
+    const c = await change('gc_c', 'Kim');
+    assert.notEqual(b.id, c.id);
+    assert.deepEqual(told, ['Anna', null, 'Kim']);
+    assert.equal(await svc.answerHeld(b.id, true), false);
+    assert.deepEqual([ups, svc.unsent(), svc.question()], [1, 1, c]);
+
+    // another access while the answer is on its way
+    const me = svc.api.me.bind(svc.api);
+    let hold;
+    const held = new Promise((r) => { hold = r; });
+    svc.api.me = async () => { svc.api.me = me; await held; return me(); };
+    const late = svc.answerHeld(c.id, true);
+    srv.state.meName = 'Anna';
+    apiClient.configure(srv.url, 'gc_b');
+    const reset = svc.resetForNewServer();
+    hold();
+    assert.equal(await late, false);
+    await reset;
+    await until(() => svc.question());
+    assert.deepEqual([ups, svc.question().now], [1, 'Anna']);
+    assert.equal(await svc.answerHeld(svc.question().id, true), true);
+    await until(() => !svc._pumping && !svc._jobs.size);
+    assert.equal(ups, 2);
+
+    // taken back in the list of transfers: nothing to answer any more
+    svc.api.upload = async (...a) => { ups++; await new Promise((r) => { a[1].signal.addEventListener('abort', r); }); throw new Error('aborted'); };
+    fs.writeFileSync(path.join(dir, 'zwei.txt'), 'zwei');
+    await svc.upload(10, [path.join(dir, 'zwei.txt')]);
+    await until(() => ups === 3 && svc._places.get(10));
+    await change('gc_c', 'Kim');
+    svc.cancelUploads();
+    assert.deepEqual([svc.question(), svc.unsent(), told.at(-1)], [null, 0, null]);
+  });
+
+  for (const [what, later, when, start = (srv, api) => { srv.state.meId = 3; api.installation = 'c'.repeat(32); }] of [
+    ['another number', (srv) => { srv.state.meId = 4; }, 'before'],
+    ['another name', (srv) => { srv.state.meName = 'Lena'; }, 'before', (srv) => { srv.state.meName = 'Anna'; }],
+    ['another number while the folder is asked for', (srv) => { srv.state.meId = 4; }, 'within'],
+    ['another number, seen by another question', (srv) => { srv.state.meId = 4; }, 'seen'],
+  ]) {
+    it(`an answer does not count when the same access belongs to somebody else since: ${what}`, async () => {
+      const { srv, svc, apiClient } = await setup();
+      srv.state.tokens = ['gc_token', 'gc_b'];
+      if (when !== 'before' || what !== 'another name') apiClient.installation = 'c'.repeat(32);
+      const dir = tmpDir('drive-k1-');
+      const file = path.join(dir, 'eins.txt');
+      fs.writeFileSync(file, 'eins');
+      let go;
+      const gate = new Promise((r) => { go = r; });
+      const upload = svc.api.upload.bind(svc.api);
+      let ups = 0;
+      svc.api.upload = async (...x) => { ups++; if (ups === 1) await gate; return upload(...x); };
+      await svc.upload(10, [file]);
+      await until(() => ups === 1 && svc._places.get(10));
+      apiClient.configure(srv.url, 'gc_b');
+      start(srv, apiClient); // not certain: asked
+      const reset = svc.resetForNewServer();
+      go();
+      await reset;
+      await until(() => svc.question());
+      const first = svc.question();
+      const asks = [];
+      const dropped = [];
+      svc.on('ask', (q) => asks.push(q));
+      svc.on('dropped', (e) => dropped.push(e.count));
+      if (when === 'within') {
+        const isPlace = svc.api.isPlace.bind(svc.api);
+        svc.api.isPlace = async (...x) => { const r = await isPlace(...x); later(srv); await svc.me(); return r; };
+      } else later(srv);
+      if (when === 'seen') {
+        await svc.me();
+        assert.notEqual(svc.question().id, first.id);
+      }
+      assert.equal(await svc.answerHeld(first.id, true), false);
+      const now = svc.question();
+      assert.notEqual(now.id, first.id);
+      assert.deepEqual([now.now, asks, ups, svc.unsent(), dropped], [srv.state.meName || 'Marc', [now], 1, 1, []]);
+      // the new one counts
+      if (when !== 'within') {
+        assert.equal(await svc.answerHeld(now.id, true), true);
+        await until(() => !svc._pumping && !svc._jobs.size);
+        assert.deepEqual([ups, svc.question()], [2, null]);
+      }
+    });
+  }
+
+  it('the same access set up anew while a file goes up under a new name: it arrives once', async () => {
+    for (const at of ['upload', 'extra', 'commit']) {
+      const { srv, svc } = await setup();
+      const file = path.join(tmpDir('drive-once-'), 'eins.txt');
+      fs.writeFileSync(file, 'eins');
+      const jobs = [];
+      let reset = null;
+      // what runs does not notice that it was stopped
+      const again = async () => { if (!reset) { await until(() => svc._person && svc._places.get(10)); reset = svc.resetForNewServer(); await until(() => !svc._held); } };
+      const upload = svc.api.upload.bind(svc.api);
+      svc.api.upload = async (...x) => { const r = await upload(x[0], { ...x[1], signal: null }); if (at === 'upload') await again(); return r; };
+      const extra = svc._commitExtra.bind(svc);
+      svc._commitExtra = async (...x) => { const r = await extra(...x); if (at === 'extra') await again(); return r; };
+      const commit = svc.api.commit.bind(svc.api);
+      svc.api.commit = async (c) => { const r = await commit(c); jobs.push(c.name); if (at === 'commit') await again(); return r; };
+      const q = await svc.upload(10, [file]);
+      svc._jobs.get(q.queued[0]).choice = 'rename';
+      await until(() => reset && !svc._pumping && !svc._jobs.size && !svc._held);
+      assert.deepEqual([at, jobs, svc.question()], [at, ['eins.txt'], null]);
+      assert.equal(svc._transfers.find((x) => x.id === q.queued[0]).state, 'done', at);
+    }
+  });
 
   it('files waiting for a second folder go on as well: where they go is known from the beginning', async () => {
     const { srv, svc, apiClient } = await setup();
