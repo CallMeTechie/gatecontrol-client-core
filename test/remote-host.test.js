@@ -7,8 +7,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const RemoteHost = require('../src/services/remote-host');
 const RemoteHostApi = require('../src/services/remote-host-api');
-const RdpSessionFirewall = require('../src/services/rdp-session-firewall');
-const WindowsRdpInfo = require('../src/services/windows-rdp-info');
+const RdpSessionFirewall = require('../src/system/rdp-session-firewall');
+const WindowsRdpInfo = require('../src/system/windows-rdp-info');
 
 const KEY = 'fw_abcdefghijklmnop';
 const RQ = 'rq_abcdefghijklmnop';

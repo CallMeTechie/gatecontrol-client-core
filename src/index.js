@@ -8,13 +8,10 @@
 'use strict';
 
 // ── Services ────────────────────────────────────────────────
-const WireGuardService = require('./services/wireguard-native');
 const TunnelControl = require('./services/tunnel-control');
 const ApiClient = require('./services/api-client');
-const KillSwitch = require('./services/killswitch');
 const KillSwitchControl = require('./services/killswitch-control');
 const editions = require('./services/editions');
-const RdpAllow = require('./services/rdp-allow');
 const { remoteDesktopControl } = require('./services/remote-desktop-control');
 const RemoteHost = require('./services/remote-host');
 const RemoteHostApi = require('./services/remote-host-api');
@@ -22,16 +19,12 @@ const RemoteTerm = require('./services/remote-term');
 // … and the files of these sessions; those of this PC with the rights of the person signed in
 const RemoteFiles = require('./services/remote-files');
 const UserFiles = require('./services/user-files');
-const RdpSessionFirewall = require('./services/rdp-session-firewall');
 // Fernzugriff stage 7: "Bildschirm teilen" (capture, sender of gc-screen.v1, SendInput)
 const ScreenCapture = require('./services/screen-capture');
 const ScreenShare = require('./services/screen-share');
 const ScreenInput = require('./services/screen-input');
-const WindowsRdpInfo = require('./services/windows-rdp-info');
 const ConnectionMonitor = require('./services/connection-monitor');
-const Updater = require('./services/updater');
 const UpdateControl = require('./services/update-control');
-const DnsPolicy = require('./services/dns-policy');
 const ClientPolicyService = require('./services/client-policy');
 const PushClient = require('./services/push-client');
 const NotificationCenter = require('./services/notification-center');
@@ -50,7 +43,6 @@ const CamerasService = require('./services/cameras');
 const GateDropService = require('./services/gatedrop');
 const GateDropApi = require('./services/gatedrop-api');
 const GateDropListener = require('./services/gatedrop-listener');
-const GateDropFirewall = require('./system/gatedrop-firewall'); // until both apps use createSystem
 const DriveService = require('./services/drive');
 const DriveVaultViews = require('./services/drive-vault-view');
 const DriveApi = require('./services/drive-api');
@@ -149,28 +141,21 @@ const { createBridgeApi, createSubscriber, createMediaBridge } = require('./prel
 
 module.exports = {
   // Services
-  WireGuardService,
   TunnelControl,
   ApiClient,
-  KillSwitch,
   KillSwitchControl,
   editions,
-  RdpAllow,
   remoteDesktopControl,
   RemoteHost,
   RemoteHostApi,
   RemoteTerm,
   RemoteFiles,
   UserFiles,
-  RdpSessionFirewall,
   ScreenCapture,
   ScreenShare,
   ScreenInput,
-  WindowsRdpInfo,
   ConnectionMonitor,
-  Updater,
   UpdateControl,
-  DnsPolicy,
   ClientPolicyService,
   PushClient,
   NotificationCenter,
@@ -189,7 +174,6 @@ module.exports = {
   GateDropService,
   GateDropApi,
   GateDropListener,
-  GateDropFirewall,
   DriveService,
   DriveStreamService,
   // Drive plugin 1.22: the viewer of vault files (SCHEME 'gcvault', SCHEME_PRIVILEGES for registerSchemesAsPrivileged)
