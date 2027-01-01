@@ -4,8 +4,8 @@
 
 use super::{caller, failed, log, wide, Failed, Owned, PIPE};
 use crate::hub::{refuse, Engine, Hub};
-use crate::limits::{Kind, Pace};
-use crate::protocol::{self, Lines, OLDEST, VERSION};
+use crate::limits::INSTANCES;
+use crate::protocol::{self, Lines, Order, OLDEST, VERSION};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,8 +20,9 @@ use windows::Win32::System::IO::*;
 
 // 0x12019b: lesen und schreiben ohne FILE_CREATE_PIPE_INSTANCE. ML: darunter weder lesen noch schreiben.
 const RIGHTS: &str = "D:P(D;;GA;;;NU)(D;;GA;;;BG)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)S:(ML;;NWNR;;;ME)";
-const INSTANCES: usize = 16;
 const READ_MS: u32 = 2000;
+/// Auf dem Platz nur zum Trennen: Wer trennen will, tut es gleich
+const READ_EXTRA_MS: u32 = 500;
 const WRITE_MS: u32 = 2000;
 const AGAIN_MS: u32 = 5000;
 
@@ -93,9 +94,9 @@ impl Line<'_> {
         self.finish(&o, begun, WRITE_MS).is_some_and(|n| n as usize == text.len())
     }
 
-    /// Die nächste ganze Zeile, höchstens READ_MS nach der letzten Antwort, auch wenn sie tröpfelt.
-    fn next(&self, lines: &mut Lines) -> Option<Result<Vec<u8>, &'static str>> {
-        let until = Instant::now() + Duration::from_millis(READ_MS as u64);
+    /// Die nächste ganze Zeile, höchstens `ms` nach der letzten Antwort, auch wenn sie tröpfelt.
+    fn next(&self, lines: &mut Lines, ms: u32) -> Option<Result<Vec<u8>, &'static str>> {
+        let until = Instant::now() + Duration::from_millis(ms as u64);
         let mut buf = [0u8; 4096];
         loop {
             if let Some(l) = lines.next_line() {
@@ -124,7 +125,7 @@ impl Line<'_> {
         let Some(mut place) = hub.limits.enter(&caller::account_to_count(self.pipe)) else { return };
         let mut lines = Lines::default();
         let mut greeted = false;
-        while let Some(line) = self.next(&mut lines) {
+        while let Some(line) = self.next(&mut lines, if place.only_to_disconnect() { READ_EXTRA_MS } else { READ_MS }) {
             let Some(who) = caller::who(self.pipe) else { return self.last(&refuse("account")) };
             // beim Annehmen ließ sich das Konto vielleicht noch nicht feststellen
             if !place.belongs_to(&who.account) {
@@ -134,15 +135,15 @@ impl Line<'_> {
                 Ok(l) => l,
                 Err(code) => return self.last(&refuse(code)),
             };
+            if greeted && place.only_to_disconnect() && protocol::order(&line) != Ok(Order::Disconnect) {
+                return self.last(&refuse("too_many"));
+            }
             let answer = if greeted {
                 match hub.answer(&line, &who, &|| caller::who(self.pipe)) {
                     Ok(v) => v,
                     Err(v) => return self.last(&v),
                 }
             } else {
-                if hub.limits.message(&who.account, Kind::Status, Instant::now()) != Pace::Now {
-                    return self.last(&refuse("too_many"));
-                }
                 match protocol::hello(&line) {
                     Ok(v) => json!({ "ok": true, "version": v }),
                     Err(code) => return self.last(&json!({ "ok": false, "code": code, "versions": [OLDEST, VERSION] })),

@@ -138,12 +138,23 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     assert.equal(admin('ask', order('status'))[1].ok, true);
     assert.ok(Date.now() - began < 5000, `${Date.now() - began} ms`);
     const [{ opened, open }] = await held;
-    assert.ok(opened > 4 && open <= 4, `${opened} opened, ${open} stay open`);
+    assert.ok(opened > 5 && open <= 5, `${opened} opened, ${open} stay open`);
 
     const many = await asPerson('ask', ...Array(40).fill('x')); // short: Windows takes 1024 characters for another account
     assert.deepEqual(many.slice(0, 31), [hello, ...Array(30).fill(refused('invalid'))], 'refused ones count too');
     assert.deepEqual([many[31], many[32].closed], [refused('too_many'), true]);
     assert.equal(admin('ask', order('status'))[1].ok, true);
+  });
+
+  it('an account whose connections are all in use can still switch off, and nothing else', async () => {
+    await stop();
+    await start();
+    const busy = asPerson('busy', '4', '9000');
+    await sleep(4000);
+    for (let i = 0; i < 2; i++) assert.deepEqual(await asPerson('ask', order('disconnect')), [hello, refused('not_set_up')]);
+    assert.deepEqual(await asPerson('ask', order('status')), [hello, refused('too_many')]);
+    assert.equal(admin('ask', order('status'))[1].ok, true);
+    assert.deepEqual(await busy, [4]);
   });
 
   it('runs without the pipe when its name is taken, and takes it as soon as it is free', async () => {

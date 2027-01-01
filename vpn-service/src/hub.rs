@@ -151,7 +151,8 @@ impl<E: Engine> Hub<E> {
         if order == Order::Connect {
             lock(&self.waiting).remove(&caller.account);
         }
-        if !turn {
+        // hält der Dienst an, sehen das alle, die warten: niemand ist danach mehr an der Reihe
+        if !turn || stopping() {
             return Err("ended");
         }
         let ended = || order == Order::Connect && (stopping() || self.disconnects.load(Ordering::SeqCst) != seen);
@@ -349,6 +350,12 @@ mod tests {
 
     #[test]
     fn the_end_of_the_service_ends_what_runs_and_what_waits() {
+        for _ in 0..200 {
+            end_once();
+        }
+    }
+
+    fn end_once() {
         let (hub, first) = running();
         let h = hub.clone();
         let second = std::thread::spawn(move || ask(&h, br#"{"order":"killswitch","on":true}"#, "b"));
@@ -356,6 +363,7 @@ mod tests {
         hub.end();
         assert_eq!([first.join().unwrap(), second.join().unwrap()], [refuse("ended"), refuse("ended")]);
         assert_eq!(*lock(&hub.engine.log), ["connect…"]);
+        assert_eq!(ask(&hub, DISCONNECT, "a"), refuse("ended"), "danach beginnt nichts mehr");
     }
 
     #[test]

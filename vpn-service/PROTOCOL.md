@@ -40,7 +40,7 @@ Ablehnung: `{"ok":false,"code"}`, nie mit Texten von Windows, Pfaden oder Adress
 |---|---|---|
 | `invalid` | kein gültiger Auftrag | bleibt; bei der ersten Nachricht endet sie |
 | `too_long`, `version`, `account` | zu lange Zeile; andere Fassung; wer fragt, ist nicht festzustellen oder nicht zugelassen | endet |
-| `too_many` | zu viele Nachrichten (30 je Minute und Konto, `status` und Begrüßung eigens 240), Schaltvorgänge (10) oder Verbindungen | bleibt nur bei Schaltvorgängen |
+| `too_many` | zu viele Nachrichten (30 je Minute und Konto, `status` eigens 240), Schaltvorgänge (10) oder Verbindungen | bleibt nur bei Schaltvorgängen |
 | `waiting` | von diesem Konto wartet schon ein Verbinden | bleibt |
 | `session` | geschaltet wird nur aus einer Sitzung, die gerade benutzt wird | bleibt |
 | `policy` | eine Richtlinie schreibt es vor, auch für Administratoren | bleibt |
@@ -50,6 +50,7 @@ Ablehnung: `{"ok":false,"code"}`, nie mit Texten von Windows, Pfaden oder Adress
 
 Trennen wird nie wegen einer Zahl abgelehnt. Es zählt für sich; ab dem 31. in einer Minute wartet jedes weitere eine Sekunde.
 
-Je Konto höchstens 4 von 16 Verbindungen; eine fünfte schließt der Dienst sofort, oder mit `too_many` nach der ersten Nachricht, wenn
-das Konto erst dann feststeht. Kommt 2 Sekunden lang keine ganze Zeile, schließt
+Je Konto höchstens 4 von 16 Verbindungen. Eine fünfte ist nur zum Trennen: begrüßen, `disconnect`, und nach einer halben Sekunde ohne
+Zeile ist Schluss; jeder andere Auftrag endet mit `too_many`. Auch wenn alle Konten zusammen 15 belegen, bleibt so eine frei. Jede
+weitere schließt der Dienst sofort. Kommt 2 Sekunden lang keine ganze Zeile, schließt
 er auch.

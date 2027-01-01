@@ -6,6 +6,7 @@
 //!   big <bytes>        eine Zeile dieser Länge
 //!   half               eine halbe Zeile → nach wie vielen Millisekunden der Dienst schließt
 //!   hold <n> <ms>      n Verbindungen, die nichts schicken → wie viele davon kurz danach noch offen sind
+//!   busy <n> <ms>      n begrüßte Verbindungen, die immer wieder nach dem Stand fragen → wie viele bis zum Schluss Antwort bekamen
 //!   low                mit niedriger Stufe verbinden → Fehlercode
 //!   network            Name und Kennwort über stdin: als Anmeldung aus dem Netz verbinden → Fehlercode
 //!   open               nur öffnen → Fehlercode
@@ -27,6 +28,7 @@ fn main() {
         "big" => win::say(&["x".repeat(ms(0) as usize)]),
         "half" => win::half(),
         "hold" => win::hold(ms(0), ms(1)),
+        "busy" => win::busy(ms(0), ms(1)),
         "low" => win::low(),
         "network" => win::network(),
         "open" => win::just_open(),
@@ -136,6 +138,29 @@ mod win {
             let _more: Vec<File> = (0..n).filter_map(|_| once().ok()).collect();
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    pub fn busy(n: u64, ms: u64) {
+        let until = Instant::now() + Duration::from_millis(ms);
+        let all: Vec<_> = (0..n)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut pipe = open().expect("open");
+                    let mut answers = BufReader::new(pipe.try_clone().unwrap());
+                    let mut ask = |line: &str| {
+                        let mut a = String::new();
+                        pipe.write_all(line.as_bytes()).is_ok() && matches!(answers.read_line(&mut a), Ok(1..)) && a.contains("\"ok\":true")
+                    };
+                    let mut ok = ask("{\"hello\":1}\n");
+                    while ok && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(1000));
+                        ok = ask("{\"order\":\"status\"}\n");
+                    }
+                    ok
+                })
+            })
+            .collect();
+        println!("{}", all.into_iter().filter_map(|t| t.join().ok()).filter(|ok| *ok).count());
     }
 
     fn as_token(t: &Owned) -> i32 {
