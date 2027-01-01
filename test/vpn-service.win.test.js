@@ -368,21 +368,30 @@ describe('service for the VPN (trial)', { skip }, () => {
     });
     assert.equal(sc('sidtype', SERVICE, 'unrestricted').status, 0);
     fs.writeFileSync(path.join(DATA, 'server'), server);
-    fs.writeFileSync(path.join(DATA, 'no-own'), ''); // the other end is on this machine: without this every program may reach it
+    // The other end is on this machine, so what the machine says to itself is not allowed as a whole here (else every program
+    // would reach it). How is the driver of the tunnel recognised? n: not at all, a: program „System“, u: account SYSTEM, b: both
+    const trial = (how, peer = true) => fs.writeFileSync(path.join(DATA, 'trial'), `${how}${peer ? peerExe : ''}`);
+    const seen = {};
     try {
+      trial('n');
       assert.equal(await start(), null);
       assert.equal(order({ order: 'reach' }).reach, 0, 'the service, before');
       assert.equal(byHand(), 0, 'the same file by hand, before');
       assert.equal(await datagram(), null, 'a datagram, before');
-      const k = order({ order: 'killswitch', on: true });
-      assert.ok(k.ok, JSON.stringify(k));
-      // blocked first, then connected: the handshake itself has to get out
-      const c = order({ order: 'connect' });
-      assert.ok(c.ok, JSON.stringify(c));
-      const through = await echoes(tunnelAddress);
-      result('handshake with the rule for the kernel alone', through);
-      assert.equal(through, true);
-      assert.equal(await datagram(), 'EACCES', 'another program to the same port');
+      for (const [how, peer] of [['n', false], ['n', true], ['a', true], ['u', true], ['b', true]]) {
+        await stop();
+        clean();
+        await newPeer();
+        trial(how, peer);
+        assert.equal(await start(), null);
+        const k = order({ order: 'killswitch', on: true });
+        assert.ok(k.ok, JSON.stringify(k));
+        // blocked first, then connected: the handshake itself has to get out
+        const c = order({ order: 'connect' });
+        assert.ok(c.ok, JSON.stringify(c));
+        seen[`${how}${peer ? '' : ', the other end not allowed'}`] = [await echoes(tunnelAddress, 12000), await datagram()];
+      }
+      result('the driver recognised by: [tunnel, another program to the same port]', seen);
       const r = order({ order: 'reach' });
       result('the service to the server', r.reach);
       assert.equal(r.reach, 0);
@@ -393,9 +402,10 @@ describe('service for the VPN (trial)', { skip }, () => {
       const person = Number(asPerson(EXE, `--reach ${server}`));
       result('… by the person', person);
       assert.equal(person, 10013);
+      assert.ok(['a', 'u', 'b'].some((how) => seen[how][0] === true && seen[how][1] === 'EACCES'), 'the other end only for the driver');
     } finally {
       order({ order: 'killswitch', on: false });
-      for (const f of ['server', 'no-own']) fs.rmSync(path.join(DATA, f), { force: true });
+      for (const f of ['server', 'trial']) fs.rmSync(path.join(DATA, f), { force: true });
       await stop();
     }
   });

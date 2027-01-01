@@ -59,8 +59,9 @@ impl Control {
         if !self.block {
             return Ok(());
         }
-        let own = !data().join("no-own").exists();
-        block::on(self.tunnel.as_ref().map(|t| t.luid), Self::conf().ok().map(|c| c.endpoint), server(), own)
+        let trial =
+            std::fs::read_to_string(data().join("trial")).ok().and_then(|t| Some((*t.as_bytes().first()?, std::path::PathBuf::from(t.get(1..)?.trim()))));
+        block::on(self.tunnel.as_ref().map(|t| t.luid), Self::conf().ok().map(|c| c.endpoint), server(), trial)
     }
 
     fn connect(&mut self) -> Result<(), Failed> {

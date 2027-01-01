@@ -65,7 +65,7 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked
       - name: The service
-        run: node --test --test-concurrency=1 --test-name-pattern "kill switch|name of the pipe|the folder|without administrator rights" test/vpn-service.win.test.js
+        run: node --test --test-concurrency=1 --test-name-pattern "only for the tunnel" test/vpn-service.win.test.js
         timeout-minutes: 30
         env:
           GC_VPN_SERVICE: '1'

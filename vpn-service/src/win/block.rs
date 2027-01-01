@@ -23,11 +23,16 @@ struct Who {
     app: *mut FWP_BYTE_BLOB,
     user: Option<FWP_BYTE_BLOB>,
     sd: PSECURITY_DESCRIPTOR,
+    any_app: bool,
 }
 
 impl Who {
-    fn kernel() -> Result<Who, Failed> {
-        Who::new("System", None)
+    /// Der Treiber des Tunnels. Der Versuch vergleicht, woran man ihn erkennt: 'a' Programm, 'u' Konto, 'b' beides, sonst nichts.
+    fn kernel(how: u8) -> Result<Who, Failed> {
+        let system = Some("S-1-5-18".to_string());
+        let mut w = Who::new("System", if matches!(how, b'u' | b'b') { system } else { None })?;
+        w.any_app = !matches!(how, b'a' | b'b');
+        Ok(w)
     }
 
     fn service() -> Result<Who, Failed> {
@@ -36,7 +41,7 @@ impl Who {
     }
 
     fn new(app: impl AsRef<std::ffi::OsStr>, sid: Option<String>) -> Result<Who, Failed> {
-        let mut w = Who { app: std::ptr::null_mut(), user: None, sd: PSECURITY_DESCRIPTOR::default() };
+        let mut w = Who { app: std::ptr::null_mut(), user: None, sd: PSECURITY_DESCRIPTOR::default(), any_app: false };
         let app = wide(app);
         check("filter_app", unsafe { FwpmGetAppIdFromFileName0(PCWSTR(app.as_ptr()), &mut w.app) })?;
         if let Some(sid) = sid {
@@ -50,7 +55,10 @@ impl Who {
     }
 
     fn conditions(&mut self) -> Vec<FWPM_FILTER_CONDITION0> {
-        let mut c = vec![cond(FWPM_CONDITION_ALE_APP_ID, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0_0 { byteBlob: self.app }, FWP_MATCH_EQUAL)];
+        let mut c = Vec::new();
+        if !self.any_app {
+            c.push(cond(FWPM_CONDITION_ALE_APP_ID, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0_0 { byteBlob: self.app }, FWP_MATCH_EQUAL));
+        }
         if let Some(u) = &mut self.user {
             c.push(cond(FWPM_CONDITION_ALE_USER_ID, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_CONDITION_VALUE0_0 { sd: u }, FWP_MATCH_EQUAL));
         }
@@ -128,10 +136,16 @@ fn cond(field: GUID, kind: FWP_DATA_TYPE, value: FWP_CONDITION_VALUE0_0, how: FW
 
 /// Erlaubt bleiben: der PC selbst, der Tunnel, die Adresse vom Router (DHCP); die Gegenstelle des Tunnels nur für den Kern,
 /// der Server nur für diesen Dienst.
-/// `own`: Verbindungen dieses PCs zu sich selbst. Der Versuch lässt sie weg, denn dort liegt die Gegenstelle auf demselben
-/// Rechner, und mit ihnen käme jedes Programm zu ihr.
-pub fn on(tunnel: Option<u64>, endpoint: Option<(Ipv4Addr, u16)>, server: Option<(Ipv4Addr, u16)>, own: bool) -> Result<(), Failed> {
-    let (mut kernel, mut service) = (Who::kernel()?, Who::service()?);
+/// `trial`: Im Versuch liegt die Gegenstelle auf demselben Rechner. Verbindungen dieses PCs zu sich selbst sind dann nicht
+/// allgemein erlaubt, sonst käme jedes Programm zu ihr; genannt sind das Merkmal für den Treiber und das Programm der Gegenstelle.
+pub fn on(
+    tunnel: Option<u64>,
+    endpoint: Option<(Ipv4Addr, u16)>,
+    server: Option<(Ipv4Addr, u16)>,
+    trial: Option<(u8, std::path::PathBuf)>,
+) -> Result<(), Failed> {
+    let (mut kernel, mut service) = (Who::kernel(trial.as_ref().map_or(b'a', |t| t.0))?, Who::service()?);
+    let mut peer = trial.as_ref().filter(|t| t.1.is_absolute()).map(|t| Who::new(&t.1, None)).transpose()?;
     let e = Engine::open()?;
     let mut name: Vec<u16> = super::wide("GateControl VPN (Versuch)");
     let show = FWPM_DISPLAY_DATA0 { name: PWSTR(name.as_mut_ptr()), description: PWSTR::null() };
@@ -177,7 +191,10 @@ pub fn on(tunnel: Option<u64>, endpoint: Option<(Ipv4Addr, u16)>, server: Option
         ] {
             let loopback = FWP_CONDITION_VALUE0_0 { uint32: FWP_CONDITION_FLAG_IS_LOOPBACK };
             let connects = layer == FWPM_LAYER_ALE_AUTH_CONNECT_V4;
-            if own || !connects {
+            if let (Some(p), true) = (&mut peer, connects) {
+                add(layer, true, &mut p.conditions())?;
+            }
+            if trial.is_none() || !connects {
                 add(layer, true, &mut [cond(FWPM_CONDITION_FLAGS, FWP_UINT32, loopback, FWP_MATCH_FLAGS_ALL_SET)])?;
             }
             if let Some(mut luid) = tunnel {
