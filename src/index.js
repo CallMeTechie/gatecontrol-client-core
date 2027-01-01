@@ -15,6 +15,7 @@ const KillSwitch = require('./services/killswitch');
 const KillSwitchControl = require('./services/killswitch-control');
 const editions = require('./services/editions');
 const RdpAllow = require('./services/rdp-allow');
+const { remoteDesktopControl } = require('./services/remote-desktop-control');
 const RemoteHost = require('./services/remote-host');
 const RemoteHostApi = require('./services/remote-host-api');
 const RemoteTerm = require('./services/remote-term');
@@ -151,6 +152,7 @@ module.exports = {
   KillSwitchControl,
   editions,
   RdpAllow,
+  remoteDesktopControl,
   RemoteHost,
   RemoteHostApi,
   RemoteTerm,
