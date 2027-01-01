@@ -156,7 +156,8 @@ function parseSync(o) {
     account = parseAccount(o.account);
     if (!account) return null;
   }
-  return { seq, account, vaults: o.vaults.map(parseVault).filter(Boolean), items: parseItems(o.items), more: o.more === true, next };
+  // 1.8.1: changes when the plugin's data came back from a backup
+  return { seq, account, vaults: o.vaults.map(parseVault).filter(Boolean), items: parseItems(o.items), more: o.more === true, next, epoch: optStr(o, 'epoch') };
 }
 
 function parsePeople(o) {
@@ -307,6 +308,7 @@ function mergePage(state, page, nowMs) {
     outbox: state.outbox.filter((o) => vaultIds.has(o.vaultId) && !purged.has(o.id)),
     lastSyncMs: nowMs,
     fresh,
+    epoch: page.epoch || state.epoch || null,
   };
 }
 
@@ -330,6 +332,8 @@ function stateToJson(state, owner) {
     items: [...state.items.values()],
     outbox: state.outbox,
     fresh: state.fresh || [],
+    back: state.back === true,
+    epoch: state.epoch || null,
   };
 }
 
@@ -347,6 +351,8 @@ function stateFromJson(o, owner) {
     outbox: Array.isArray(o.outbox) ? o.outbox.map(parseSaveItem).filter(Boolean) : [],
     lastSyncMs: long(o, 'lastSyncMs') || 0,
     fresh: Array.isArray(o.fresh) ? o.fresh.filter(isId) : [],
+    back: o.back === true,
+    epoch: optStr(o, 'epoch'),
   };
 }
 

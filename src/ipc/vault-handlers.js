@@ -42,6 +42,8 @@
  *   vault:addMember        ({ vaultId, userId, role }) → { ok, vault }
  *   vault:setRole          ({ vaultId, userId, role }) → { ok, vault }
  *   vault:removeMember     ({ vaultId, userId }) → { ok, vault }   (vault null after leaving)
+ *   vault:keyCheck         ({ vaultId }) → { ok, check: null | 'key' | 'members', code, members: [{ userId, name, safetyNumber, changed }] }
+ *   vault:confirmKeys      ({ vaultId, code } | { vaultId, members: [{ userId, safetyNumber }] }) → like keyCheck ('safety': not what was shown)
  *   vault:emergency        () → { ok, granted, received }
  *   vault:emergencyAdd     ({ userId, waitHours }) → { ok, emergency }
  *   vault:emergencyRemove  ({ id }) → { ok }
@@ -231,6 +233,15 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
   handle('vault:setRole', wrap(async (a) => (vault.isId(a.vaultId) && userId(a.userId) && vault.ROLES.includes(a.role)
     ? { vault: await s.setRole(a.vaultId, a.userId, a.role) } : invalid())));
   handle('vault:removeMember', wrap(async (a) => (vault.isId(a.vaultId) && userId(a.userId) ? { vault: await s.removeMember(a.vaultId, a.userId) } : invalid())));
+
+  // a new key of a shared vault: what a person has to look at, and what they confirmed
+  handle('vault:keyCheck', wrap(async (a) => (vault.isId(a.vaultId) ? s.keyCheck(a.vaultId) : invalid()), passive));
+  handle('vault:confirmKeys', wrap(async (a) => {
+    const members = Array.isArray(a.members) ? a.members.slice(0, 50) : null;
+    if (!vault.isId(a.vaultId) || (members ? !members.every((m) => m && userId(m.userId) && typeof m.safetyNumber === 'string' && m.safetyNumber.length <= 80)
+      : typeof a.code !== 'string' || !/^[0-9a-f]{16}$/.test(a.code))) return invalid();
+    return s.confirmKeys(a.vaultId, members ? { members } : { code: a.code });
+  }));
 
   // emergency access
   handle('vault:emergency', wrap(() => s.emergency(), passive));

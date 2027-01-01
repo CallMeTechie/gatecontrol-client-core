@@ -12,6 +12,7 @@ Everything is end-to-end encrypted: the server only ever sees ciphertext.
 | `VaultService` (`src/services/vault.js`) | Availability via `GET /api/v1/client/plugins`, account (setup, unlock, recovery, new password, delete), sync with an offline outbox, entries, vaults / members / roles, key changes, emergency access, import, tags (index, rename / remove across vaults), backup codes (paste, files, PDF, ticks, conflicts of ticks merged), auto-lock, "remember unlock", clipboard, pushes |
 | `registerBaseHandlers(…, { vault })` | IPC `vault:*` (`src/ipc/vault-handlers.js` lists arguments and answers) and the events `vault:state`, `vault:push` |
 | `createBridgeApi()` → `window.gatecontrol.vault` | Renderer API |
+| `src/utils/vault-trust.js` | The keys of the vaults this app knows, see "Known keys" |
 | `vaultUtil` (`src/utils/vault.js`) | Pure helpers: server JSON, merge of the offline copy, entry JSON v1, TOTP (RFC 6238), password generator / strength, matching by web address, import (Bitwarden JSON; CSV of Chrome / Edge, Bitwarden, 1Password, KeePass, Firefox, Vault's own export), CSV export, API keys (formats, expiry, notes with keys), tags (cleaning, index, suggestions, filter, renaming), backup codes (normalising, reading text and PDF lines, target, merge, CSV line), push context |
 | `wifiScan` (`src/services/wifi-scan.js`) | Wi-Fi networks nearby for Wi-Fi entries (Windows Native Wifi API via koffi), see below |
 | `totpQr` (`src/services/totp-qr.js`), `totpQrUtil` (`src/utils/totp-qr.js`) | 2FA keys from QR codes (screen, clipboard, image file) for the entry editor, see below |
@@ -33,6 +34,8 @@ No new runtime dependency (libsodium-wrappers-sumo is already there for `vaultCr
 - **Windows Hello unlock**: only when the person turns it on — the user key
   wrapped by a key only a Windows Hello signature gives, the record
   DPAPI-protected in `<dir>/hello-<owner>.bin` (see below).
+- **Known keys**: the vault keys this app knows, wrapped with the user key, in
+  `<dir>/known-<hash of the public key>.bin` (see below).
 - **Settings** (auto-lock minutes): `<dir>/settings.json`.
 - **Renderer**: lists get titles, user names and metadata; secrets only through
   `entry()`, `history()` and `copy()` (main writes the clipboard and clears it
@@ -523,3 +526,31 @@ limit; the app's `MAX_FAILS` only moves the person to the master password.
 - On a real Windows PC (manual): turn on (both prompts in front of the app),
   unlock, cancel ×3 → master password, Hello reset / PIN removed →
   `hello_invalid`, Remote Desktop → unavailable, quick search (Strg+Alt+P).
+
+## Known keys
+
+The app remembers the keys of the vaults (`utils/vault-trust.js`, local only: no part of the plugin's format).
+Everything is readable with whatever key opens it; **written** is only with a known key:
+
+- the key a vault was made with here, or had when it came to this device (for a copy of an earlier version: as the
+  copy held it);
+- a new key made by a holder of the one before. The sealed key is a `crypto_box_seal` like any other; its one-time key
+  pair comes from `HMAC-SHA256(key before, "gcv1:next:<vaultId>:<rev>:" ‖ recipient's public key ‖ new key)`
+  (`sealNext`, `follows`; vectors `test/fixtures/vault-next-key-vectors.json`, the same for every app);
+- a key a person confirmed (`keyCheck(vaultId)` → `check: 'key'` with its `code`, `confirmKeys(vaultId, { code })`). Until
+  then entries stay readable and changes wait in the outbox (`vaults()[].check`).
+
+The personal vault keeps its key and its kind. A key change (someone left) gives the new key only to members whose
+safety number was compared here: added on this device, or confirmed (`check: 'members'`, `confirmKeys(vaultId, {
+members })`). A change that was interrupted goes on only with a key made by a holder of the vault's key of now, or one
+confirmed.
+
+Older keys stay known, so a save made before a key change goes out after a lock, and a **backup brought back** reads as
+before. Is the server's state older than the copy (`epoch` of the sync changed, or its counter or a key generation went
+back), `_catchUp()` takes the server's entries, sends entries it does not have and keeps different ones as a copy
+"(Konflikt)" — once, also with several devices.
+
+Drive's vault folders and Tresor notebooks (`services/drive-vault.js` "known keys", DPAPI, prints of the keys only) follow
+the same rules: a wrap that follows the key before (`wrapNext`, `follows`), `keyCheck` / `confirmKey`, error
+`vault_key_check`. `rotate()` gives a new key only to devices approved on this PC or confirmed in the call
+(`vault_devices_check` with what to confirm).

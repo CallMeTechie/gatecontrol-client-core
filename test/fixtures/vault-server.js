@@ -30,6 +30,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
     shares: new Map(),       // id → Wi-Fi share (plugin 1.4.0): { id, itemId, vaultId, target, ssid, security, password, hidden, expiresAt, createdBy }
     wall: true,              // the Familie plugin with a wall tablet is there (targets.wall)
     seq: 0,
+    epoch: null,             // plugin 1.8.1: another one after a backup was brought back
     offline: false,
     plugin,
     calls: [],
@@ -174,6 +175,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
         items: rows.map(itemView),
         more,
         next: more ? rows[rows.length - 1].seq : seq,
+        ...(srv.epoch ? { epoch: srv.epoch } : {}),
       };
     }
     if (a === 'vaults') {

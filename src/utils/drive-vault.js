@@ -224,6 +224,36 @@ function suite(PREFIX) {
     return b64u(Buffer.concat([Buffer.from([VERSION]), hpkeSeal(pubRaw, wrapInfo(vaultId, keyVersion), Buffer.alloc(0), key32(tk, 'vault key'), o)]));
   }
 
+  /**
+   * The ephemeral key of a wrap that says which key it follows: HMAC-SHA256(TK before, "<prefix>:next:<vaultId>:<version>:"
+   * ‖ recipient's public key ‖ new TK). An HPKE wrap like any other — every app opens it.
+   */
+  function nextEphemeral(before, tk, pubRaw, vaultId, keyVersion) {
+    const privateRaw = crypto.createHmac('sha256', key32(before, 'vault key')).update(`${PREFIX}:next:${vaultId}:${keyVersion}:`)
+      .update(key32(pubRaw, 'public key')).update(key32(tk, 'vault key')).digest();
+    return { privateRaw, publicRaw: publicFromPrivate(privateRaw) };
+  }
+
+  /** The new TK wrapped by a holder of the TK before it. */
+  function wrapNext(tk, pubRaw, before, vaultId, keyVersion) {
+    const ephemeral = nextEphemeral(before, tk, pubRaw, vaultId, keyVersion);
+    try { return wrapKey(tk, pubRaw, vaultId, keyVersion, { ephemeral }); } finally { ephemeral.privateRaw.fill(0); }
+  }
+
+  /** Does `wrap` (opened: `tk`) come from a holder of the TK `before`? */
+  function follows(wrap, tk, pubRaw, before, vaultId, keyVersion) {
+    try {
+      const e = nextEphemeral(before, tk, pubRaw, vaultId, keyVersion);
+      e.privateRaw.fill(0);
+      return crypto.timingSafeEqual(e.publicRaw, unb64u(wrap, WRAP_BYTES, 'wrap').subarray(1, 33));
+    } catch {
+      return false;
+    }
+  }
+
+  /** What a device remembers of a TK (never the key). */
+  const keyPrint = (tk) => sha256(Buffer.from(`${PREFIX}:known-key:`), key32(tk, 'vault key')).toString('hex').slice(0, 32);
+
   /** A wrap → TK, with the device's (or the recovery key's) raw private and public key. */
   function unwrapKey(wrap, privRaw, pubRaw, vaultId, keyVersion) {
     const b = unb64u(wrap, WRAP_BYTES, 'wrap');
@@ -562,7 +592,7 @@ function suite(PREFIX) {
 
   return {
     PREFIX,
-    deviceId, safetyNumber, hpkeSeal, hpkeOpen, openProof, newVaultKey, newVaultId, wrapKey, unwrapKey, encryptName, decryptName, nameVersion, keyOf, header, parseHeader, cipherSize, plainSize, encryptBuffer, decryptBuffer, encryptFile, decryptFile, openContent, newRecoveryKey, formatRecoveryKey, parseRecoveryKey, recoveryKeyPair, recoveryAuth,
+    deviceId, safetyNumber, hpkeSeal, hpkeOpen, openProof, newVaultKey, newVaultId, wrapKey, wrapNext, follows, keyPrint, unwrapKey, encryptName, decryptName, nameVersion, keyOf, header, parseHeader, cipherSize, plainSize, encryptBuffer, decryptBuffer, encryptFile, decryptFile, openContent, newRecoveryKey, formatRecoveryKey, parseRecoveryKey, recoveryKeyPair, recoveryAuth,
   };
 }
 

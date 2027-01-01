@@ -112,6 +112,44 @@ function openSealed(sealed, publicKey, secretKey) {
   return out;
 }
 
+/**
+ * A vault's new key (generation `rev`) sealed by someone who holds the key before it: a crypto_box_seal like any other
+ * (every app opens it), whose one-time key pair is not random but HMAC-SHA256(key before, "gcv1:next:<vaultId>:<rev>:" ‖
+ * recipient's public key ‖ new key). follows() works it out again — so an app that knows the key before sees that the
+ * new one comes from a holder of it.
+ */
+function nextSeed(before, next, vaultId, rev, publicKey) {
+  return Uint8Array.from(require('node:crypto').createHmac('sha256', bytes(before, KEY_BYTES, 'key'))
+    .update(utf8(`gcv1:next:${vaultId}:${rev}:`)).update(publicKey).update(bytes(next, KEY_BYTES, 'key')).digest());
+}
+
+function sealNext(next, publicKey, before, vaultId, rev) {
+  const pk = bytes(publicKey, 32, 'publicKey');
+  const esk = nextSeed(before, next, vaultId, rev, pk);
+  const epk = sodium.crypto_scalarmult_base(esk);
+  const both = new Uint8Array(64);
+  both.set(epk);
+  both.set(pk, 32);
+  const box = sodium.crypto_box_easy(bytes(next, KEY_BYTES, 'key'), sodium.crypto_generichash(24, both, null), pk, esk);
+  sodium.memzero(esk);
+  const out = new Uint8Array(32 + box.length);
+  out.set(epk);
+  out.set(box, 32);
+  return b64(out);
+}
+
+/** Does `sealed` (opened: `next`) come from a holder of `before`? */
+function follows(sealed, next, publicKey, before, vaultId, rev) {
+  try {
+    const esk = nextSeed(before, next, vaultId, rev, bytes(publicKey, 32, 'publicKey'));
+    const ok = sodium.memcmp(sodium.crypto_scalarmult_base(esk), bytes(sealed, null, 'sealed').slice(0, 32));
+    sodium.memzero(esk);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 // ── master key ──────────────────────────────────────────────
 
 /** A new kdf for the account: Argon2id, 64 MiB, 3 passes, a fresh salt. */
@@ -366,7 +404,7 @@ function wipe(...keys) {
 
 module.exports = {
   ready, VaultCryptoError, AD, ITEM_TYPES, DEFAULT_KDF, KDF_BOUNDS,
-  b64, unb64, newId, wrap, unwrap, seal, openSealed,
+  b64, unb64, newId, wrap, unwrap, seal, openSealed, sealNext, follows,
   newKdf, masterKey, formatRecoveryKey, parseRecoveryKey,
   createAccount, keysFrom, unlock, unlockWithRecovery, changePassword, recover,
   newVaultKey, sealKey, vaultKeys, encryptName, decryptName, safetyNumber,

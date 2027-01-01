@@ -85,7 +85,10 @@
  *   drive:vault:approve   ({ vaultId, deviceId, safetyNumber }) → { ok, device }
  *   drive:vault:decline   ({ vaultId, deviceId }) → { ok, device }
  *   drive:vault:recover   ({ vaultId, recoveryKey }) → { ok, state }
- *   drive:vault:rotate    ({ vaultId }) → { ok, vault, recoveryKey }
+ *   drive:vault:rotate    ({ vaultId, devices?: [{ deviceId, safetyNumber }], newRecovery? }) → { ok, vault, recoveryKey }
+ *                         or { ok: false, code: 'vault_devices_check', check: { devices: [{ deviceId, name, platform, userId, safetyNumber }], recovery } }
+ *   drive:vault:key-check ({ vaultId }) → { ok, check: null | 'key', keyVersion, code }
+ *   drive:vault:key-confirm ({ vaultId, code }) → the same ('safety': not the key that was shown)
  *   drive:vault:local:forget ({ vaultId, nodeId }) → { ok, forgotten, trashed }   Drive 1.32 'vaultLocal': "Platzhalter
  *                         entfernen" of a folder that lies only on another device (409 conflict purge_pending | state);
  *                         a write into a placeholder fails with 409 local_only | local_moving and its deviceName
@@ -203,6 +206,8 @@ function fail(err) {
     if (Number.isSafeInteger(b.nodeId) && b.nodeId > 0) out.nodeId = b.nodeId;
   }
   if (b && typeof b.purgeAt === 'string' && b.purgeAt.length <= 40 && Number.isFinite(Date.parse(b.purgeAt))) out.purgeAt = b.purgeAt;
+  // a new vault key: the devices a person confirms first (services/drive-vault.js rotate)
+  if (out.code === 'vault_devices_check' && err.check) out.check = err.check;
   // Drive 1.19: the virus scan's refusal (423 scan_pending | quarantined | scan_blocked, 422 infected, 503
   // scan_unavailable) → its scan, finding, retryAfter
   return { ...out, ...SC.refusalFields(err) };
@@ -475,7 +480,12 @@ function registerDriveHandlers(handle, { drive: s, sync = null, maps = null, str
   handle('drive:vault:approve', byVault(async (a) => (isVaultId(a.deviceId) && isStr(a.safetyNumber, 30) ? s.vaultApprove(a.vaultId, a.deviceId, a.safetyNumber) : invalid())));
   handle('drive:vault:decline', byVault(async (a) => (isVaultId(a.deviceId) ? s.vaultDecline(a.vaultId, a.deviceId) : invalid())));
   handle('drive:vault:recover', byVault(async (a) => (isStr(a.recoveryKey, 200) ? s.vaultRecover(a.vaultId, a.recoveryKey) : invalid())));
-  handle('drive:vault:rotate', byVault(async (a) => s.vaultRotate(a.vaultId)));
+  handle('drive:vault:rotate', byVault(async (a) => {
+    const devices = Array.isArray(a.devices) ? a.devices.slice(0, 500) : [];
+    return devices.every((d) => d && isVaultId(d.deviceId) && isStr(d.safetyNumber, 30)) ? s.vaultRotate(a.vaultId, { devices, newRecovery: a.newRecovery === true }) : invalid();
+  }));
+  handle('drive:vault:key-check', byVault(async (a) => s.vaultKeyCheck(a.vaultId)));
+  handle('drive:vault:key-confirm', byVault(async (a) => (isStr(a.code, 16) ? s.vaultConfirmKey(a.vaultId, a.code) : invalid())));
   handle('drive:vault:local:forget', byVault(async (a) => (isId(a.nodeId) ? s.vaultLocalForget(a.vaultId, a.nodeId) : invalid())));
   // Drive 1.35 'vaultDelete': "Tresor löschen" (at once and for good)
   handle('drive:vault:delete-info', byVault(async (a) => s.vaultDeleteInfo(a.vaultId)));
