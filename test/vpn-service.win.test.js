@@ -515,10 +515,17 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       const last = await one('connect');
       say(JSON.stringify(last));
       if (!last.ok) {
-        for (let i = 0; i < 20; i++) {
-          say(`${JSON.stringify(await vpn())} ${app.value()} ${powershell("(Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceDescription -like 'GateControl*' } | ForEach-Object { \"$($_.Name) $($_.InterfaceGuid) $($_.Status)\" }) -join ', '")}`);
-          await sleep(1500);
-        }
+        // what Windows has thrown away since, to or from the other end
+        const port = /:(\d+)\s*$/m.exec(/Endpoint = .*/.exec(wg())[0])[1];
+        const file = path.join(BIN, 'events.xml');
+        spawnSync('netsh', ['wfp', 'show', 'netevents', `file=${file}`, 'timewindow=40']);
+        const all = fs.readFileSync(file, 'latin1').replace(/\0/g, '').split(/<item>(?=\s*<header>)/).filter((e) => e.includes(`Port>${port}<`));
+        const of = (e, name) => (new RegExp(`<${name}>([^<]*)<`).exec(e) || [])[1];
+        say(`port ${port}, ${all.length} events`);
+        for (const e of all.slice(-12)) say(['type', 'localAddrV4', 'localPort', 'remoteAddrV4', 'remotePort', 'asString', 'userId', 'filterId', 'layerId', 'msFwpDirection', 'isLoopback'].map((n) => `${n}=${of(e, n)}`).join(' '));
+        say(powershell("(Get-NetUDPEndpoint | Where-Object { $_.OwningProcess -in 4,(Get-Process gc-vpn-service).Id,(Get-Process wg-peer).Id } | ForEach-Object { \"$($_.LocalAddress):$($_.LocalPort) $($_.OwningProcess)\" }) -join ', '"));
+        say(`off: ${JSON.stringify(await one('killswitch', { on: false }))}`);
+        for (let i = 0; i < 12; i++) { say(JSON.stringify(await vpn())); await sleep(1500); }
       }
       assert.equal(last.ok, true, JSON.stringify(last));
     } finally {
