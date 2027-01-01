@@ -81,6 +81,8 @@ const FEATURES = Object.freeze(['mail', 'ai', 'microsoft', 'drive', 'familyCalen
   'freeBusy', 'calendarSharing', 'resources', 'bookingRequests',
   // Mail 1.13: POST messages/copy, settings.swipe + confirmDelete, undo tokens, all: true + GET messages/ids, threads: true
   'copy', 'swipeV2', 'undo', 'bulkAll', 'threadScope',
+  // Mail 1.20.4: messages/delete { purge } — for good only what the person chose in the trash
+  'purge',
   // Mail 1.19.0: the AI's to-dos are suggestions — POST ai/<id>/todo/<n> { action: 'task' | 'untask' }, `taken` per to-do
   'todoTasks']);
 const INVITES = Object.freeze(['request', 'cancel', 'reply', 'counter']);

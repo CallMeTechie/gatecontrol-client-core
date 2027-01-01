@@ -25,6 +25,7 @@ const crypto = require('node:crypto');
 const { pimState, pimRoute, contactSuggestions, invitationView } = require('./mail-pim-server');
 const { planState, planRoute, PLAN_FEATURES } = require('./mail-plan-server');
 
+// Mail 1.20.4 (feature `purge`): messages/delete { purge } as the plugin answers it
 const MAIL13_FEATURES = ['copy', 'swipeV2', 'undo', 'bulkAll', 'threadScope'];
 const SWIPES_OLD = ['archive', 'delete', 'read', 'none'];
 const SWIPES_V2 = ['archive', 'delete', 'read', 'flag', 'move', 'junk', 'none'];
@@ -477,6 +478,14 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
           return done('copy');
         }
         if (seg[1] === 'archive') { for (const m of ms) m.folderId = archive(m.accountId).id; return done('archive'); }
+        if (seg[1] === 'delete' && state.features.includes('purge')) {
+          const there = ms.filter((m) => m.folderId === trash(m.accountId).id);
+          if (body.purge === undefined && there.length === ms.length) return err(res, 409, 'in_trash', { hint: { de: 'Die Mails liegen schon im Papierkorb.', en: 'These mails are in the trash already.' } });
+          if (body.purge === true) { ms = there; before.splice(0, before.length, ...before.filter((b) => there.some((m) => m.id === b.id))); for (const m of there) { state.messages.delete(m.id); purged.push(m.id); } return done('delete', { purged, kept: [] }); }
+          for (const m of ms) m.folderId = trash(m.accountId).id;
+          before.splice(0, before.length, ...before.filter((b) => !there.some((m) => m.id === b.id)));
+          return done('delete', { purged, kept: there.map((m) => m.id) });
+        }
         if (seg[1] === 'delete') {
           for (const m of ms) { if (m.folderId === trash(m.accountId).id) { state.messages.delete(m.id); purged.push(m.id); } else m.folderId = trash(m.accountId).id; }
           return done('delete', { purged });

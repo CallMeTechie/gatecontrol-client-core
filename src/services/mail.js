@@ -715,15 +715,17 @@ class MailService extends EventEmitter {
   /**
    * archive | delete | junk | move (folderId) | copy (folderId, Mail 1.13 `copy`) | tab (tab) of mails (≤ 2000;
    * `threads`: their conversations) → { ok, items, count, ids, undo, purged, partial? }; they leave the cached lists
-   * (a copy leaves them where they are).
+   * (a copy leaves them where they are). `purge` (delete): those of `ids` the person was shown in the trash and agreed
+   * to delete for good — with Mail 1.20.4 (`purge`) only they go for good, the others into the trash in any case.
    */
-  async act(action, ids, { folderId = null, tab = null, threads = false } = {}) {
+  async act(action, ids, { folderId = null, tab = null, threads = false, purge = [] } = {}) {
     return this._run(async () => {
       const th = { threads: await this._threads(threads) };
       let r;
       if (action === 'move') r = await this.api.move(ids, folderId, th);
       else if (action === 'copy') { await this._need13('copy'); r = await this.api.copy(ids, folderId, th); }
       else if (action === 'tab') r = await this.api.setTab(ids, tab, th);
+      else if (action === 'delete' && await this._has('purge')) r = await this._delete(ids, purge, th);
       else r = await this.api.act(action, ids, th);
       const done = new Set(r.partial ? r.partial.ids : []);
       const list = this._touched(r, ids).filter((id) => !done.has(id));
@@ -732,6 +734,30 @@ class MailService extends EventEmitter {
       if (action === 'delete') await this.cache.dropMessages(list);
       return r;
     });
+  }
+
+  /** Delete with Mail 1.20.4: first what goes into the trash, then what was chosen there; the second one refused → `partial`. */
+  async _delete(ids, purge, th) {
+    const gone = new Set(mail.idList(purge, mail.BULK_MAX) || []);
+    const all = mail.idList(ids, mail.BULK_MAX);
+    if (!all || [...gone].some((id) => !all.includes(id))) throw new MailError('invalid ids', { code: 'invalid' });
+    const rest = all.filter((id) => !gone.has(id));
+    const first = rest.length ? await this.api.act('delete', rest, { ...th, purge: false }) : null;
+    if (!gone.size) return first;
+    const last = [...gone];
+    if (first && first.partial) { first.partial.ids.push(...last); return first; }
+    try {
+      const second = await this.api.act('delete', last, { ...th, purge: true });
+      if (!first) return second;
+      // as the parts of one call (the first one's tokens stay as they are)
+      return { ...second, items: first.items && second.items ? [...first.items, ...second.items] : first.items || second.items,
+        count: typeof first.count === 'number' && typeof second.count === 'number' ? first.count + second.count : null,
+        ids: first.ids && second.ids ? [...new Set([...first.ids, ...second.ids])] : null, undo: first.undo };
+    } catch (err) {
+      if (!first) throw err;
+      first.partial = { code: err.code || 'error', ids: last };
+      return first;
+    }
   }
 
   /**

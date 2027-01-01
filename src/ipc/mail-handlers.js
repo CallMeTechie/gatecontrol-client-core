@@ -25,9 +25,10 @@
  *   mail:message           ({ id, markRead? }) → { ok, message, doc, docDark, offline? }
  *   mail:images            ({ id, allow: 'once' | 'sender' }) → { ok, message, doc }
  *   mail:flags             ({ ids, unread?, flagged?, threads? }) → { ok, items, count, ids, undo: null, purged }
- *   mail:act               ({ action: 'archive'|'delete'|'junk'|'move'|'copy'|'tab', ids, folderId?, tab?, threads? })
+ *   mail:act               ({ action: 'archive'|'delete'|'junk'|'move'|'copy'|'tab', ids, folderId?, tab?, threads?, purge? })
  *                          → { ok, items, count, ids, undo: { tokens, kind, count, expiresAt, items } | null, purged, partial? }
- *                          ids: 1 … 2000 (sent in parts of 500); copy and threads only with Mail 1.13's features
+ *                          ids: 1 … 2000 (sent in parts of 500); copy and threads only with Mail 1.13's features;
+ *                          purge (delete): those of `ids` shown in the trash, for good (Mail 1.20.4 `purge`)
  *   mail:undo              ({ tokens }) → { ok, kind, restored, failed, items }     Mail 1.13 `undo`
  *   mail:ids               ({ box?, folder?, tab?, unread?, flagged?, attachments? }) → { ok, ids, total, max, truncated }   Mail 1.13 `bulkAll`
  *   mail:attachment:open   ({ id, attachmentId, name?, mime? }) → { ok, path } | { ok: false, code: 'unsafe' }
@@ -232,7 +233,9 @@ function registerMailHandlers(handle, { mail: s, getMainWindow, log }) {
     if (!isIds(a.ids) || !['archive', 'delete', 'junk', 'move', 'copy', 'tab'].includes(a.action)) return invalid();
     if ((a.action === 'move' || a.action === 'copy') && !isId(a.folderId)) return invalid();
     if (a.action === 'tab' && a.tab !== 'relevant' && a.tab !== 'other') return invalid();
-    return s.act(a.action, a.ids, { folderId: a.folderId || null, tab: a.tab || null, threads: a.threads === true });
+    const purge = a.purge === undefined || a.purge === null ? [] : a.purge;
+    if (!Array.isArray(purge) || (purge.length && !isIds(purge))) return invalid();
+    return s.act(a.action, a.ids, { folderId: a.folderId || null, tab: a.tab || null, threads: a.threads === true, purge });
   }));
   handle('mail:undo', wrap(async (a) => {
     const ok = Array.isArray(a.tokens) && a.tokens.length > 0 && a.tokens.length <= 4 && a.tokens.every((x) => isStr(x, 64));
