@@ -20,6 +20,23 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// Ein Schlüssel, der gerade ausprobiert wird. Steht schon vorher hier: Mit der ersten Benutzung gilt am Server der alte nicht mehr.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub server: String,
+    pub key: Secret,
+    /// Ein Administrator richtet ein: Es darf auch ein anderes Gerät oder ein anderer Server sein
+    pub set_up: bool,
+}
+
+/// Was der Server vorschreibt
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Policy {
+    pub always_on: bool,
+    pub kill_switch: bool,
+}
+
 /// Felder, die diese Fassung nicht kennt, bleiben beim Speichern erhalten: Nach einem gescheiterten Update läuft wieder die vorige.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,6 +49,15 @@ pub struct Kept {
     /// Die Konfiguration, wie sie der Server gab, und nur, wenn sie gültig war (`conf.rs`)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<Secret>,
+    /// Die Prüfsumme des Servers zu `config`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Policy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<Candidate>,
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
 }
