@@ -1568,7 +1568,7 @@ async function notesServer({
         res.writeHead(200, { 'content-type': m.mime, 'content-length': String(m.bytes.length) });
         return res.end(m.bytes);
       }
-      if (req.headers['x-api-token'] !== 'gc_token' && req.headers.authorization !== 'Bearer gc_token') return send(401, { ok: false, error: 'unauthorized' });
+      if (!(state.access || ['gc_token']).includes(req.headers['x-api-token']) && req.headers.authorization !== 'Bearer gc_token') return send(401, { ok: false, error: 'unauthorized' });
       if (url.pathname === '/api/v1/client/plugins') return send(200, { ok: true, plugins: state.plugin ? [{ id: PLUGIN, name: 'Notizen & Aufgaben', version: '1.0.0', tab: null }] : [] });
       if (!state.plugin) return send(404, { ok: false, code: 'not_found' });
       if (req.method === 'PUT' && url.pathname === MEDIA) {

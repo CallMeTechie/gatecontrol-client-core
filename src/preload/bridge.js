@@ -858,6 +858,7 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
         // "ungewöhnliche Änderungen": 'upload' | 'keep' (paused)
         suspect:  (id, decision) => ipcRenderer.invoke('drive:sync:suspect', { id, decision }),
         open:     (id) => ipcRenderer.invoke('drive:sync:open', { id }),
+        continue: (id) => ipcRenderer.invoke('drive:sync:continue', { id }),
         onChange: (cb) => subscribe('drive:sync', cb),
       },
     },

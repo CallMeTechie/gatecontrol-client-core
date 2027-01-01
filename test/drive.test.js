@@ -439,6 +439,56 @@ describe('DriveService', () => {
     assert.throws(() => svc.rememberFolder(0), (e) => e.code === 'invalid');
   });
 
+  for (const [who, change, goes] of [
+    ['the same person with a new access', () => {}, true],
+    ['another person', (srv) => { srv.state.meId = 3; }, false],
+  ]) {
+    it(`files on their way at a change: ${who}`, async () => {
+      const { srv, svc, apiClient } = await setup();
+      srv.state.tokens = ['gc_token', 'gc_new'];
+      const dropped = [];
+      svc.on('dropped', (e) => dropped.push(e));
+      const dir = tmpDir('drive-p-');
+      const files = ['eins.txt', 'zwei.txt', 'drei.txt'].map((n) => { const f = path.join(dir, n); fs.writeFileSync(f, n); return f; });
+      let go;
+      const gate = new Promise((r) => { go = r; });
+      const upload = svc.api.upload.bind(svc.api);
+      let ups = 0;
+      svc.api.upload = async (...a) => { const r = await upload(...a); if (++ups === 1) await gate; return r; };
+      const q = await svc.upload(1, files);
+      await until(() => ups === 1);
+      change(srv);
+      apiClient.configure(srv.url, 'gc_new');
+      const reset = svc.resetForNewServer();
+      await svc._cancelJob(svc._jobs.get(q.queued[2]));
+      go();
+      await reset;
+      const states = () => q.queued.map((id) => svc.transfers().find((t) => t.id === id).state);
+      await until(() => !svc._pumping && !svc._held && !svc._queue.length && !states().includes('running'));
+      assert.deepEqual(states(), goes ? ['done', 'done', 'cancelled'] : ['skipped', 'skipped', 'cancelled']);
+      assert.deepEqual(dropped, goes ? [] : [{ count: 2 }]);
+      const names = [...srv.state.nodes.values()].filter((n) => /^(eins|zwei|drei)/.test(n.name)).map((n) => n.name).sort();
+      assert.deepEqual(names, goes ? ['eins.txt', 'zwei.txt'] : []);
+      assert.ok(files.every((f) => fs.existsSync(f)));
+    });
+  }
+
+  it('files on their way at a change to another server: told at once', async () => {
+    const { svc, apiClient } = await setup();
+    const other = await driveServer();
+    cleanup.push(() => other.close());
+    const dropped = [];
+    svc.on('dropped', (e) => dropped.push(e));
+    const f = path.join(tmpDir('drive-o-'), 'Foto.jpg');
+    fs.writeFileSync(f, 'other');
+    await svc.upload(1, [f]);
+    await until(() => svc.transfers().find((t) => t.state === 'conflict') && svc._person);
+    apiClient.configure(other.url, 'gc_token');
+    const reset = svc.resetForNewServer();
+    assert.deepEqual([dropped, svc.transfers()[0].state], [[{ count: 1 }], 'skipped']);
+    await reset;
+  });
+
   it('a new server drops waiting uploads and asks again', async () => {
     const { svc } = await setup();
     const dir = tmpDir('drive-r-');
@@ -446,6 +496,7 @@ describe('DriveService', () => {
     fs.writeFileSync(f, 'other');
     const q = await svc.upload(1, [f]);
     await until(() => svc.transfers().find((t) => t.state === 'conflict'));
+    svc._person = null; // nobody knows whose they are
     const st = await svc.resetForNewServer();
     assert.equal(st.state, 'available');
     assert.equal(svc.transfers().find((t) => t.id === q.queued[0]).state, 'skipped');

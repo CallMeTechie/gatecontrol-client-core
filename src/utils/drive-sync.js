@@ -202,6 +202,8 @@ const FOLDER_ID_RE = /^[a-f0-9]{8,32}$/;
  * A folder of the list → { id, path, mode, remoteName, target, scope, paused, addedAt, lastSyncAt } or null.
  * target: { nodeId, areaId, label } — the Drive folder (backup: Geräte › <PC> › <name>, made on the first run).
  */
+const HASH_RE = /^[0-9a-f]{16}$/;
+
 function normalizeFolder(raw) {
   const r = obj(raw);
   if (!r || typeof r.id !== 'string' || !FOLDER_ID_RE.test(r.id)) return null;
@@ -221,7 +223,10 @@ function normalizeFolder(raw) {
     mode,
     remoteName: drive.safeName(typeof r.remoteName === 'string' ? r.remoteName : '') || null,
     target,
-    scope: typeof r.scope === 'string' && /^[0-9a-f]{16}$/.test(r.scope) ? r.scope : null,
+    scope: HASH_RE.test(String(r.scope)) ? r.scope : null,
+    // whose folder it is, apart from the device's access: a new one of the same person at the same server goes on with it
+    owner: obj(r.owner) && HASH_RE.test(String(r.owner.server)) && drive.posId(r.owner.user) ? { server: r.owner.server, user: r.owner.user } : null,
+    told: HASH_RE.test(String(r.told)) ? r.told : null, // the access for which the person heard that it stands still
     paused: bool(r.paused, false),
     undo: bool(r.undo, false), // "Rückgängig machen" was decided and is not noted in the state yet
     addedAt: drive.msOf(r.addedAt),

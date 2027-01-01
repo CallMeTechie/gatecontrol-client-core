@@ -1,6 +1,7 @@
 'use strict';
 
 const { AsyncLocalStorage } = require('async_hooks');
+const crypto = require('crypto');
 
 /**
  * Work for the account it was begun for. What takes several requests (upload a file, then send the message) must not go on
@@ -71,4 +72,18 @@ function sharedCheck(svc, scopeNow, run) {
   return mine;
 }
 
-module.exports = { accountJob, accountChanged, sharedCheck, jobOf };
+/**
+ * The server of a scope() ('address\ntoken') without the device's access, as a short hash, or null. With the number of the
+ * person there it says whose something is: a new access of the same person goes on with it. http and https at their
+ * standard ports are the same server.
+ */
+function serverKey(scope) {
+  let u;
+  try { u = new URL(String(scope).split('\n')[0]); } catch { return null; }
+  return crypto.createHash('sha256').update(`${u.hostname}:${u.port || 'std'}${u.pathname.replace(/\/+$/, '')}`).digest('hex').slice(0, 16);
+}
+
+/** Is it the same person at the same server? Both { server, user }; not known is no. */
+const sameOwner = (a, b) => !!a && !!b && !!a.server && a.server === b.server && Number.isSafeInteger(a.user) && a.user === b.user;
+
+module.exports = { accountJob, accountChanged, sharedCheck, serverKey, sameOwner, jobOf };

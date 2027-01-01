@@ -326,6 +326,51 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
     assert.deepEqual([(await svc4.shopping()).pending, srv.state.shopItems.get(list.items[2]).checked], [0, false]);
   });
 
+  for (const [who, running] of [['same', true], ['same', false], ['other person', true], ['other person', false], ['other server', true], ['other server', false], ['unknown', false]]) {
+    it(`what waits at a new access: ${who}, ${running ? 'while the app runs' : 'set up while it was closed'}`, async () => {
+      const { srv, svc, store } = await setup({ features: [...ALL, 'calendarEvents'] });
+      const { list } = seed(srv);
+      await svc.shopping();
+      srv.down = true;
+      await svc.shoppingOps([{ op: 'item_check', id: list.items[0], checked: true }]);
+      await svc.createEvent({ title: 'Zahnarzt', date: '2026-11-09', time: '09:00' });
+      assert.deepEqual([store.get('notesShopQueue').ops.length, store.get('notesEventQueue').ops.length], [1, 1]);
+      if (who === 'unknown') for (const k of ['notesShopQueue', 'notesEventQueue']) store.set(k, { ...store.get(k), owner: null });
+      if (!running) svc.stop();
+      srv.down = false;
+      srv.state.access = ['gc_token', 'gc_new'];
+      if (who === 'other person') srv.state.user = { id: 12, name: 'Jenny Muster' };
+      const there = who === 'other server' ? await notesServer({ features: [...ALL, 'calendarEvents'] }) : srv;
+      if (there !== srv) cleanup.push(() => there.close());
+      const key = there === srv ? 'gc_new' : 'gc_token';
+      const now = running ? svc : new NotesService({
+        apiClient: new ApiClient(there.url, key, log), log, store, protect: null, getLang: () => 'de', pushClient: null, notificationCenter: null, dialogPath: () => null, timing: { retryMinMs: 10, retryMaxMs: 20 },
+      });
+      const dropped = [];
+      now.on('dropped', (e) => dropped.push(e));
+      if (running) {
+        now.api.http.apiClient.configure(there.url, key);
+        await now.resetForNewServer();
+      } else {
+        now.start();
+        cleanup.push(() => now.stop());
+        await now.check();
+      }
+      const sent = () => there.state.requests.filter((r) => r.method === 'POST' && /shopping\/ops|events$/.test(r.path)).length;
+      if (who === 'same') {
+        await now.shopping();
+        for (let i = 0; i < 100 && sent() < 2; i++) await new Promise((r) => { setTimeout(r, 10); });
+        assert.deepEqual([sent(), srv.state.shopItems.get(list.items[0]).checked, dropped], [2, true, []]);
+      } else {
+        await now.shopping();
+        assert.deepEqual([sent(), dropped], [0, [{ count: 2 }]]);
+      }
+      assert.deepEqual(['notesShopQueue', 'notesEventQueue'].map((k) => store.get(k).ops.length), [0, 0]);
+      const left = store.get('notesLeftQueues');
+      assert.deepEqual([left.shop, left.events], [[], []]);
+    });
+  }
+
   it('a list at a task: the suggestion, attaching, „alles abgehakt“ completes the task — and back', async () => {
     const routes = new Map();
     const nc = Object.assign(new EventEmitter(), { addClickRoute: (r, fn) => { routes.set(r, fn); return () => routes.delete(r); } });
