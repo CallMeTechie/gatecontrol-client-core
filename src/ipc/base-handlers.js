@@ -405,7 +405,7 @@ function registerBaseHandlers(electronIpc, ctx) {
     try { await ks.letTry(serverUrl); } catch (err) { log.warn(`Setup: the kill switch does not let the new server through: ${err.message}`); }
     let r = { success: false };
     try { r = await fn(); } finally {
-      if (!r.success) await ks.endTry().catch((err) => log.error(`Setup: the way to the new server is still open: ${err.message}`));
+      await ks.endTry({ taken: r.success === true }).catch((err) => log.error(`Setup: the way to the new server is still open: ${err.message}`));
     }
     return r.success ? r : { ...r, error: `${r.error} ${t('server.killSwitchHint')}` };
   }

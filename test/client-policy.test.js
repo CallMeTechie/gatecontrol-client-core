@@ -141,6 +141,24 @@ describe('ClientPolicyService', () => {
     assert.equal(svc.getPolicy().lockServer, true);
   });
 
+  it('another server while the answer of the one before is under way: it does not count, the new one is asked', async () => {
+    const store = memStore();
+    const answers = [];
+    const svc = new ClientPolicyService({ apiClient: { getClientPolicy: () => new Promise((r) => { answers.push(r); }) }, store, log: silent, interval: 0 });
+    const policy = (killSwitch, c) => ({ data: { ok: true, version: c.repeat(16), policy: { killSwitch } } });
+    const before = svc.refresh();
+    svc.reset();
+    const now = svc.refresh();
+    assert.equal(answers.length, 2);
+    answers[0](policy('user', 'a'));
+    assert.equal(await before, 'unavailable');
+    assert.equal(svc.getVersion(), null);
+    assert.equal(svc.refresh(), now, 'still the one under way');
+    answers[1](policy('required', 'b'));
+    await now;
+    assert.deepEqual([svc.getVersion(), svc.getPolicy().killSwitch], ['b'.repeat(16), 'required']);
+  });
+
   it('noteVersion refreshes only on a different version; reset drops the cache', async () => {
     const store = memStore();
     const a = api([answer({}, 'cccc'), answer({ autostart: 'required' }, 'dddd')]);

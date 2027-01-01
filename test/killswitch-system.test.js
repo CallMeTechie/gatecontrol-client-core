@@ -154,11 +154,29 @@ describe('killSwitch through src/system', () => {
     assert.equal(rule().length, 0);
 
     // it goes with the next connect, with switching off, and when the app starts after it ended in the middle
-    for (const end of [() => app.enable(), () => app.disable(), async () => { await create().recoverStaleState({ keepActive: true }); }, async () => { await create().recoverStaleState(); }]) {
+    await app.letTry('https://198.51.100.9');
+    await app.enable();
+    assert.equal(rule().length, 1, 'a connect meanwhile does not take it');
+    await app.endTry();
+    assert.equal(rule().length, 0);
+    for (const end of [async () => { await app.endTry({ taken: true }); assert.equal(rule().length, 1); await app.enable(); }, () => app.disable(), async () => { await create().recoverStaleState({ keepActive: true }); }, async () => { await create().recoverStaleState(); }]) {
       if (!app.enabled || fw.ksRules().length === 0) { await app.disable().catch(() => {}); await app.enable(); }
       await app.letTry('https://198.51.100.9');
       assert.equal(rule().length, 1);
       await end();
+      assert.equal(rule().length, 0);
+    }
+
+    // ended between making the rule and noting it
+    for (const keepActive of [true, false]) {
+      await create().disable().catch(() => {});
+      const before = create();
+      await before.enable();
+      const noted = fs.readFileSync(path.join(dir, 'pro.json'));
+      await before.letTry('https://198.51.100.9');
+      fs.writeFileSync(path.join(dir, 'pro.json'), noted);
+      assert.equal(rule().length, 1);
+      assert.equal(await create().recoverStaleState({ keepActive }), keepActive ? 'kept' : 'cleaned');
       assert.equal(rule().length, 0);
     }
   });

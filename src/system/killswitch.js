@@ -203,6 +203,7 @@ class KillSwitch {
     this._exePath = options.exePath || null;
     this._networkInterfaces = options.networkInterfaces || (() => os.networkInterfaces());
     this._stateFileOption = options.stateFile;
+    this._trying = null;           // die Regel für einen Server, an dem gerade eingerichtet wird (letTry)
     this._queue = Promise.resolve();
   }
 
@@ -268,29 +269,30 @@ class KillSwitch {
       }
       ips = [...new Set(ips.filter(ServerAddress.possible))].sort().slice(0, 4);
       if (ips.length === 0) throw fail('endpoint', 'Kill-Switch: der neue Server hat keine Adresse');
-      const name = `${this.rulePrefix}_${TRY_RULE}`;
+      const rule = { name: `${this.rulePrefix}_${TRY_RULE}`, dir: 'out', action: 'allow', protocol: 'tcp', remoteip: ips.join(','), remoteport, program };
       await this._dropTry();
-      await this._addRule({ name, dir: 'out', action: 'allow', protocol: 'tcp', remoteip: ips.join(','), remoteport, program });
+      await this._addRule(rule);
+      this._trying = rule; // bleibt auch, wenn inzwischen verbunden wird
       await this._writeState({ blocking: true, complete: true });
       return true;
     });
   }
 
-  endTry() {
+  /** `taken`: Der Server wurde übernommen. Dann bleibt der Weg bis zum nächsten enable(), das die Konfiguration von dort holt. */
+  endTry({ taken = false } = {}) {
     return this._serialize(async () => {
-      if (!this._applied.has(`${this.rulePrefix}_${TRY_RULE}`)) return;
+      this._trying = null;
+      if (taken || this._blocked.size === 0) return;
       await this._dropTry();
       await this._writeState({ blocking: true, complete: true });
     });
   }
 
+  /** Nach dem Namen, nicht nach dem Merkzettel: Die App kann zwischen Anlegen und Merken geendet haben. */
   async _dropTry() {
     const name = `${this.rulePrefix}_${TRY_RULE}`;
-    if (!this._applied.has(name)) return;
-    try { await this._deleteRule(name); } catch (err) {
-      if ((await this._ownRules()).has(name)) throw err;
-      this._applied.delete(name); // schon weg
-    }
+    if ((await this._ownRules()).has(name)) await this._deleteRule(name);
+    this._applied.delete(name);
   }
 
   /**
@@ -489,6 +491,7 @@ class KillSwitch {
     // 10. DHCP (Anfrage raus, Antwort rein)
     allow('DHCP', 'out', { protocol: 'udp', localport: '68', remoteport: '67' });
     allow('DHCP_In', 'in', { protocol: 'udp', localport: '68', remoteport: '67' });
+    if (this._trying) rules.push(this._trying);
     return rules;
   }
 

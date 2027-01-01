@@ -363,8 +363,34 @@ describe('answers after a change of the account', () => {
     scope = 'c';
     gates.forEach((g) => g.go());
     assert.deepEqual([await alone, n, svc._checking], ['c', 2, null]);
+    // it ends with 'server_changed' whatever happens: a few rounds, never without a pause
+    n = 0;
+    const began = Date.now();
+    assert.equal(await sharedCheck(svc, () => scope, async () => { n++; throw Object.assign(new Error('x'), { code: 'server_changed' }); }), 'status');
+    assert.ok(n <= 5 && Date.now() - began >= 200, `${n} rounds in ${Date.now() - began} ms`);
     await assert.rejects(sharedCheck(svc, () => scope, async () => { throw new Error('other'); }), /other/);
     assert.equal(svc._checking, null);
+  });
+
+  it('availability asked for in the middle of a job of the account before is that of the new one', async () => {
+    for (const Service of [PrintService, CamerasService, FamilieService, SchoolService, MailService]) {
+      const { a, b, apiClient, change } = await two();
+      const svc = new Service({ apiClient, log });
+      const g = gate();
+      const job = accountJob(svc.api, async () => {
+        await g.open;
+        await svc.check();
+        return svc.status();
+      });
+      await pause();
+      change();
+      g.go();
+      const { reason } = await job;
+      assert.notEqual(reason, 'server_changed', Service.name);
+      assert.ok(b.state.requests.length >= 1 && b.state.requests.length <= 3, `${Service.name}: ${b.state.requests.length}`);
+      assert.equal(a.state.requests.length, 0);
+      svc.stop();
+    }
   });
 
   it('Drucken, Kameras, Familie, Schule: a question under way is not shared with the new account', async () => {

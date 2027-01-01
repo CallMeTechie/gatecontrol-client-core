@@ -125,14 +125,14 @@ describe('another server: its configuration is not taken over', () => {
       const made = makeCtx();
       Object.assign(made.stored, OLD);
       const order = [];
-      made.ctx.killSwitch = { enabled: true, letTry: async (u) => { order.push(`open ${u}`); return true; }, endTry: async () => { order.push('close'); } };
+      made.ctx.killSwitch = { enabled: true, letTry: async (u) => { order.push(`open ${u}`); return true; }, endTry: async ({ taken }) => { order.push(taken ? 'taken' : 'close'); } };
       made.ctx.getTunnelState = () => ({ connected });
       made.ctx.apiClient.ping = async () => { order.push('ping'); if (!works) throw new Error('timeout'); return { ok: true }; };
       const handlers = {};
       registerBaseHandlers({ handle: (ch, f) => { handlers[ch] = f; }, on() {} }, made.ctx);
       const r = await handlers['server:setup']({}, KEY);
       assert.equal(r.success, works);
-      assert.deepEqual(order, connected ? ['ping'] : [`open ${KEY.url}`, 'ping', ...(works ? [] : ['close'])]);
+      assert.deepEqual(order, connected ? ['ping'] : [`open ${KEY.url}`, 'ping', works ? 'taken' : 'close']);
       if (!works) assert.equal(/Kill-Switch|kill switch/.test(r.error), !connected, r.error);
     }
   });

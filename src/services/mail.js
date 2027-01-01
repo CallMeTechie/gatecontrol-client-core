@@ -322,7 +322,7 @@ class MailService extends EventEmitter {
   check() {
     this._ensureScope();
     if (this._checking) return this._checking;
-    const p = this.cache.run(() => this._check(), { anew: true }).finally(() => { if (this._checking === p) this._checking = null; });
+    const p = accountJob(this.api, () => this.cache.run(() => this._check(), { anew: true }), { anew: true }).finally(() => { if (this._checking === p) this._checking = null; });
     this._checking = p;
     return p;
   }

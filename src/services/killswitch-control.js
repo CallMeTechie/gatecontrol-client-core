@@ -37,7 +37,7 @@ class KillSwitchControl {
     return this._take(await this._area.letTry({ host: u.hostname, port: Number(u.port || 443) })).open;
   }
 
-  async endTry() { this._take(await this._area.endTry()); }
+  async endTry({ taken = false } = {}) { this._take(await this._area.endTry({ taken: taken === true })); }
 
   async isActive() { return this._take(await this._area.state()).active; }
 }

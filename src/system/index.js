@@ -182,7 +182,7 @@ function killSwitch(log, edition, exePath, source, addresses, parts) {
       state: { codes, run: answer(async (ks) => ({ active: await ks.isActive() })) },
       // a server this PC is being set up at; HOST_RE: a name or an IPv4 address, nothing netsh could read as more
       letTry: { takes: { host: 'text', port: 'number' }, codes: [...codes, 'invalid'], run: async (o) => (HOST_RE.test(o.host) ? answer(async (ks) => ({ open: await ks.letTry(o.host, String(o.port)) }))(o) : { ok: false, code: 'invalid' }) },
-      endTry: { codes, run: answer((ks) => ks.endTry()) },
+      endTry: { takes: { taken: 'flag' }, codes, run: answer((ks, { taken }) => ks.endTry({ taken })) },
     },
   });
 }
