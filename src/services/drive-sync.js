@@ -115,6 +115,7 @@ const DriveApi = require('./drive-api');
 const MessengerApi = require('./messenger-api');
 const drive = require('../utils/drive');
 const S = require('../utils/drive-sync');
+const Kind = require('../utils/answer-kind');
 const G = require('../utils/drive-guard');
 const { pdfText, isPdf } = require('../utils/pdf-text');
 const { shot: readShot, isMediaName } = require('../utils/taken-at');
@@ -353,7 +354,7 @@ class DriveSync extends EventEmitter {
     const t = f.target;
     if (!t.nodeId || !t.areaId || !this._person || this._person.scope !== this._scopeKey()) return false;
     let n;
-    try { n = await this.api.node(t.nodeId); } catch (err) { if (err && (err.status === 404 || err.status === 403)) return false; throw err; }
+    try { n = await this.api.node(t.nodeId); } catch (err) { if (err && (err.status === 404 || Kind.isRefusal(err))) return false; throw err; }
     const a = (await this.api.areas()).areas.find((x) => x.id === n.areaId);
     // the own files of another number are another person's
     if (a && a.kind === 'mine') return false;

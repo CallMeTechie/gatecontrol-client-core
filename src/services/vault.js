@@ -77,6 +77,7 @@ const vpdf = require('../utils/vault-pdf');
 const vkeys = require('../utils/vault-keys');
 const { t } = require('../i18n');
 const { accountJob } = require('../utils/account-job');
+const Kind = require('../utils/answer-kind');
 
 const { MessengerError } = MessengerApi;
 
@@ -395,7 +396,7 @@ class VaultService extends EventEmitter {
       if (err && err.status === 404) {
         this._retry = 0;
         this._setAvail('unavailable', 'unsupported', null);
-      } else if (err && (err.status === 401 || err.status === 403)) {
+      } else if (Kind.isRefusal(err)) {
         this._setAvail('unavailable', err.status === 401 ? 'auth' : 'forbidden', null);
       } else if (err && err.code === 'not_configured') {
         this._setAvail('unavailable', 'not_configured', null);
@@ -403,7 +404,7 @@ class VaultService extends EventEmitter {
         // Network / 5xx: keep "available" (the page stays, the offline copy works).
         const keep = this._avail.state === 'available';
         this._setAvail(keep ? 'available' : 'error', (err && err.code) || 'network', this._avail.version);
-        next = Math.min(this.timing.retryMaxMs, this.timing.retryMinMs * (2 ** this._retry));
+        next = Kind.retryMs(this.timing, this._retry, err);
         this._retry = Math.min(this._retry + 1, 10);
       }
     }
