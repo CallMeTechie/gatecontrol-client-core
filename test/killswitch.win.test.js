@@ -13,7 +13,8 @@ const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync, fork, spawn } = require('node:child_process');
+const { execFile, execFileSync, fork, spawn } = require('node:child_process');
+const { promisify } = require('node:util');
 
 const { lift } = require('./fixtures/killswitch-lift');
 
@@ -48,10 +49,10 @@ describe('kill switch on the real Windows firewall', { skip }, () => {
   const startWatch = (seconds) => {
     watch = spawn(process.execPath, [path.join(__dirname, 'fixtures', 'killswitch-lift.js'), String(seconds), JSON.stringify(was.policy)], { detached: true, stdio: 'ignore', windowsHide: true });
   };
-  const create = () => {
+  const create = (more = {}) => {
     const { createSystem } = require('../src/system');
     const KillSwitchControl = require('../src/services/killswitch-control');
-    return new KillSwitchControl(createSystem({ edition: 'pro', source: { config: () => config }, parts: { killSwitch: { stateFile: path.join(dir, 'killswitch-state.json') } } }).killSwitch);
+    return new KillSwitchControl(createSystem({ edition: 'pro', source: { config: () => config }, parts: { killSwitch: { stateFile: path.join(dir, 'killswitch-state.json'), ...more } } }).killSwitch);
   };
   const assertBlocked = async (what) => {
     assert.notEqual(await reach(other), 'open', `${what}: nothing gets out`);
@@ -113,6 +114,41 @@ describe('kill switch on the real Windows firewall', { skip }, () => {
     await assertBlocked('on');
     await ks.disable();
     assert.equal(ks.enabled, false);
+    await assertAsBefore();
+  });
+
+  it('off, but one rule cannot be deleted: open and not on; on again blocks', async () => {
+    let refuse = true;
+    const real = (args) => promisify(execFile)('netsh', args, { windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+    const ks = create({ netsh: async (args) => { if (refuse && args[2] === 'delete' && args[4].endsWith('_Allow_API')) throw new Error('refused'); return real(args); } });
+    await ks.enable();
+    await assert.rejects(ks.disable(), (e) => e.code === 'firewall');
+    assert.equal(ks.enabled, false);
+    assert.equal(await reach(other), 'open');
+    refuse = false;
+    await ks.enable();
+    await assertBlocked('on again');
+    await ks.disable();
+    await assertAsBefore();
+  });
+
+  it('somebody else opens the firewall, turns a rule off or deletes one: on again blocks completely', async () => {
+    const ks = create();
+    await ks.enable();
+    const mine = () => rules().filter((r) => /GateControl_Pro_KS_/.test(r)).map((r) => r.split('|').slice(1).join('|')).sort();
+    const all = mine();
+    for (const p of PROFILES) netsh('set', `${p}profile`, 'firewallpolicy', was.policy[p]);
+    assert.equal(await reach(other), 'open');
+    await ks.enable();
+    await assertBlocked('policy set back');
+
+    netsh('firewall', 'set', 'rule', 'name=GateControl_Pro_KS_Allow_API', 'new', 'enable=no');
+    netsh('firewall', 'delete', 'rule', 'name=GateControl_Pro_KS_Allow_DHCP');
+    assert.notDeepEqual(mine(), all);
+    await ks.enable();
+    assert.deepEqual(mine(), all);
+    await assertBlocked('rules put right');
+    await ks.disable();
     await assertAsBefore();
   });
 

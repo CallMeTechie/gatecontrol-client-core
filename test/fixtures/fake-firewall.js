@@ -17,7 +17,7 @@ const pretty = (v) => v.split(',').map(s => s
 class FakeFirewall {
   constructor(policy) {
     this.policy = { ...policy };
-    this.rules = []; // { name, dir, args }
+    this.rules = []; // { name, dir, args, off? }
     this.calls = [];
     this.failOn = null; // (args) => Error|null
   }
@@ -66,7 +66,7 @@ class FakeFirewall {
         err.stdout = 'No rules match the specified criteria.';
         throw err;
       }
-      return { stdout: shown.map(r => `\nRule Name:                            ${r.name}\n----------------------------------------------------------------------\nEnabled:                              Yes\nDirection:                            ${r.dir === 'in' ? 'In' : 'Out'}\n`).join('') };
+      return { stdout: shown.map(r => `\nRule Name:                            ${r.name}\n----------------------------------------------------------------------\nEnabled:                              ${r.off ? 'No' : 'Yes'}\nDirection:                            ${r.dir === 'in' ? 'In' : 'Out'}\n`).join('') };
     }
     throw new Error(`unexpected netsh call: ${args.join(' ')}`);
   };

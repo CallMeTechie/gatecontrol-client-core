@@ -122,6 +122,89 @@ describe('killSwitch through src/system', () => {
     assert.deepEqual([app.enabled, fw.policy, fw.rules], [false, POLICY, []]);
   });
 
+  const wanted = () => fw.rules.map((r) => r.name).sort();
+
+  it('on was broken off and could not be taken back: on again makes it complete', async () => {
+    const app = new KillSwitchControl(make());
+    await app.enable();
+    const all = wanted();
+    await app.disable();
+    for (let n = 1; n <= 30; n++) {
+      let k = 0;
+      failing((a) => !a.includes('show') && ++k > n);
+      await app.enable().catch(() => {});
+      fw.failOn = null;
+      await app.enable();
+      assert.deepEqual(wanted(), all, `broken off after ${n} changes`);
+      assert.ok(blocks());
+      await app.disable();
+      assert.deepEqual([fw.policy, fw.rules], [POLICY, []]);
+    }
+  });
+
+  it('it blocks and on again fails: the block stays, the server can be reached, and it says so', async () => {
+    const app = new KillSwitchControl(make());
+    await app.enable();
+    const lost = () => { fw.rules = fw.rules.filter((r) => !/DHCP/.test(r.name)); };
+    lost();
+    const seen = [];
+    failing((a) => { seen.push(blocks() && fw.rules.some((r) => r.name.endsWith('_Allow_WG_Endpoint'))); return a[2] === 'add'; });
+    await assert.rejects(app.enable(), (e) => e.code === 'firewall');
+    assert.equal(app.enabled, true);
+    assert.ok(blocks() && seen.every(Boolean), 'never open');
+    fw.failOn = null;
+    fw.calls.length = 0;
+    await app.enable();
+    assert.deepEqual(fw.calls.filter((c) => !c.includes('show')).map((c) => c[2]), ['add', 'add'], 'only what is missing');
+  });
+
+  it('another server, a rule turned off, a network that is gone: put right, the server last', async () => {
+    let config = CONFIG.replace('vpn.example.com', '203.0.113.10');
+    let nets = parts.networkInterfaces();
+    const app = new KillSwitchControl(make({ config: async () => config, more: { networkInterfaces: () => nets } }));
+    await app.enable();
+    fw.calls.length = 0;
+    config = config.replace('203.0.113.10:51820', '203.0.113.99:443');
+    nets = {};
+    fw.rules.find((r) => r.name.endsWith('_Allow_Loopback')).off = true;
+    await app.enable();
+    const server = fw.rules.find((r) => r.name.endsWith('_Allow_WG_Endpoint')).args;
+    assert.ok(server.includes('remoteip=203.0.113.99') && server.includes('remoteport=443'));
+    assert.ok(!fw.rules.some((r) => r.off || /PhysNet/.test(r.name)));
+    const added = fw.calls.filter((c) => c[2] === 'add').map((c) => c[4].replace(/.*_Allow_/, ''));
+    assert.deepEqual(added, ['Loopback', 'WG_Endpoint', 'WG_Endpoint_In', 'API']);
+    assert.ok(!fw.calls.some((c) => c[1] === 'set'), 'the block is not touched');
+  });
+
+  it('the policy the person had changed meanwhile is the one that comes back', async () => {
+    const app = new KillSwitchControl(make());
+    await app.enable();
+    fw.policy = { ...fw.policy, private: 'allowinbound,allowoutbound' };
+    await app.enable();
+    assert.ok(blocks());
+    await app.disable();
+    assert.deepEqual(fw.policy, { ...POLICY, private: 'allowinbound,allowoutbound' });
+    // off failed at a rule only; then the person blocks a profile: it is hers, not ours
+    await app.enable();
+    failing((a) => a[2] === 'delete');
+    await assert.rejects(app.disable());
+    fw.failOn = null;
+    fw.policy = { ...POLICY, public: 'blockinbound,blockoutbound' };
+    await app.enable();
+    await app.disable();
+    assert.deepEqual([fw.policy, fw.rules], [{ ...POLICY, public: 'blockinbound,blockoutbound' }, []]);
+  });
+
+  it('taken over at the start only when everything still holds', async () => {
+    for (const change of [() => { fw.rules.pop(); }, () => { fw.policy.public = OPEN; }, () => { fw.rules[0].off = true; }]) {
+      await new KillSwitchControl(make()).enable();
+      change();
+      const next = new KillSwitchControl(make());
+      assert.equal(await next.recoverStaleState({ keepActive: true }), 'cleaned');
+      assert.deepEqual([next.enabled, fw.policy, fw.rules], [false, POLICY, []]);
+    }
+  });
+
   it('on is asked with a configuration that is no good, and the block is gone: not on', async () => {
     let config = CONFIG;
     const app = new KillSwitchControl(make({ config: async () => config }));
