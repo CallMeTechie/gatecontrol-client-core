@@ -2,6 +2,7 @@
 
 pub mod caller;
 pub mod folder;
+pub mod http;
 pub mod log;
 pub mod pipe;
 

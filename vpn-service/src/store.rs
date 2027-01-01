@@ -20,8 +20,25 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// Ein Schlüssel, der gerade ausprobiert wird. Steht schon vorher hier: Mit der ersten Benutzung gilt am Server der alte nicht mehr.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub server: String,
+    pub key: Secret,
+    /// Ein Administrator richtet ein: Es darf auch ein anderes Gerät oder ein anderer Server sein
+    pub set_up: bool,
+}
+
+/// Was der Server vorschreibt
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Policy {
+    pub always_on: bool,
+    pub kill_switch: bool,
+}
+
 /// Felder, die diese Fassung nicht kennt, bleiben beim Speichern erhalten: Nach einem gescheiterten Update läuft wieder die vorige.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Kept {
     /// Wo der Dienst fragt: `https://name` oder mit Port
@@ -32,8 +49,38 @@ pub struct Kept {
     /// Die Konfiguration, wie sie der Server gab, und nur, wenn sie gültig war (`conf.rs`)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<Secret>,
+    /// Die Prüfsumme des Servers zu `config`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Policy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_etag: Option<String>,
+    /// Der neueste zuletzt
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<Candidate>,
+    /// Der Ordner davor musste beiseite: Was er enthielt, gilt nicht mehr, es muss neu eingerichtet werden
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Was diese Fassung nicht kennt, kann ein Schlüssel sein: davon nur die Anzahl.
+impl fmt::Debug for Kept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Kept")
+            .field("server", &self.server)
+            .field("key", &self.key)
+            .field("config", &self.config)
+            .field("config_hash", &self.config_hash)
+            .field("policy", &self.policy)
+            .field("policy_etag", &self.policy_etag)
+            .field("candidates", &self.candidates)
+            .field("moved", &self.moved)
+            .field("unknown", &self.unknown.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,6 +88,12 @@ pub enum Broken {
     /// Die Datei ist da, aber nicht zu lesen: Sie bleibt, wie sie ist
     Unreadable,
     Content,
+}
+
+/// Ein Name, den niemand vorhersagen und vorher belegen kann
+pub fn any_name() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    format!("{:016x}", RandomState::new().hash_one(std::process::id()))
 }
 
 pub struct Store {
@@ -67,11 +120,20 @@ impl Store {
         serde_json::from_slice(&b).map_err(|_| Broken::Content)
     }
 
+    /// Eine beschädigte Datei beiseite, damit neu eingerichtet werden kann. Gelöscht wird sie nicht.
+    pub fn set_aside(&self) -> std::io::Result<()> {
+        std::fs::rename(self.dir.join(FILE), self.dir.join(format!("state.broken-{}", any_name())))
+    }
+
     /// Erst vollständig daneben, dann an die Stelle der alten: Zu jeder Zeit ist eine ganze Datei da.
     pub fn save(&self, k: &Kept) -> std::io::Result<()> {
+        let all = serde_json::to_vec(k)?;
+        if all.len() as u64 > LARGEST {
+            return Err(ErrorKind::InvalidData.into()); // `load` nähme es nicht mehr
+        }
         let next = self.dir.join(NEXT);
         let mut f = std::fs::File::create(&next)?;
-        f.write_all(&serde_json::to_vec(k)?)?;
+        f.write_all(&all)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(next, self.dir.join(FILE))
@@ -145,6 +207,30 @@ mod tests {
 
     #[test]
     fn a_secret_is_never_printed() {
-        assert!(!format!("{:?}", kept()).contains("geheim"));
+        let mut k = kept();
+        k.unknown.insert("later_geheim".into(), "geheim-3".into());
+        let said = format!("{k:?}");
+        assert!(!said.contains("geheim") && said.contains("unknown: 1"), "{said}");
+    }
+
+    #[test]
+    fn what_could_not_be_read_again_is_not_written() {
+        let d = Dir::new("large");
+        let s = Store::new(&d.0);
+        s.save(&kept()).unwrap();
+        let large = Kept { config: Some(Secret("x".repeat(LARGEST as usize))), ..kept() };
+        assert!(s.save(&large).is_err());
+        assert_eq!((s.load(), d.0.join(NEXT).exists()), (Ok(kept()), false));
+    }
+
+    #[test]
+    fn a_broken_one_can_be_set_aside() {
+        let d = Dir::new("aside");
+        let s = Store::new(&d.0);
+        std::fs::write(d.0.join(FILE), "{").unwrap();
+        s.set_aside().unwrap();
+        assert_eq!(s.load(), Ok(Kept::default()));
+        assert_eq!(std::fs::read_dir(&d.0).unwrap().count(), 1);
+        assert_ne!(any_name(), any_name());
     }
 }

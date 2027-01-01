@@ -24,6 +24,8 @@ const READ_MS: u32 = 2000;
 /// Auf dem Platz nur zum Trennen: Wer trennen will, tut es gleich
 const READ_EXTRA_MS: u32 = 500;
 const WRITE_MS: u32 = 2000;
+/// So lange wartet das Ende auf Verbindungen
+const LAST: Duration = Duration::from_secs(3);
 const AGAIN_MS: u32 = 5000;
 
 fn create(first: bool) -> Result<Owned, Failed> {
@@ -199,8 +201,11 @@ pub fn run<E: Engine + 'static>(hub: Arc<Hub<E>>, stop: Arc<Owned>) {
                         std::thread::Builder::new().spawn(move || work(pipe, &hub, &stop)).ok()
                     })
                     .collect();
-                for w in workers {
-                    let _ = w.join();
+                // Wer gerade auf den Server wartet, hält das Ende nicht auf: Mit dem Programm endet auch er
+                while workers.iter().any(|w| !w.is_finished()) && !stopped(&stop, 200) {}
+                let end = Instant::now() + LAST;
+                while workers.iter().any(|w| !w.is_finished()) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
             }
         }

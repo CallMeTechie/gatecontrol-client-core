@@ -25,12 +25,15 @@ pub struct Rules {
     pub admin_only: bool,
 }
 
-pub fn may(order: Order, caller: &Caller, rules: Rules) -> Result<(), &'static str> {
-    if !order.switches() {
+pub fn may(order: &Order, caller: &Caller, rules: Rules) -> Result<(), &'static str> {
+    if matches!(order, Order::Status | Order::Look) {
         return Ok(());
     }
     if !caller.active {
         return Err("session");
+    }
+    if matches!(order, Order::SetUp { .. }) && !caller.admin {
+        return Err("admin_needed");
     }
     let prescribed = match order {
         Order::Disconnect => rules.always_on,
@@ -52,26 +55,42 @@ mod tests {
     use Order::*;
 
     #[test]
+    fn who_may_change_the_access() {
+        let who = |admin, active| Caller { account: "a".into(), admin, active, program: String::new() };
+        let key = || crate::store::Secret("k".into());
+        let set_up = SetUp { server: "s".into(), key: key() };
+        // auch eine Richtlinie ändert daran nichts
+        for rules in [Rules::default(), Rules { always_on: true, kill_switch: true, admin_only: true }] {
+            assert_eq!(may(&set_up, &who(false, true), rules), Err("admin_needed"));
+            assert_eq!(may(&set_up, &who(true, false), rules), Err("session"));
+            assert_eq!(may(&set_up, &who(true, true), rules), Ok(()));
+            assert_eq!(may(&Renew { key: key() }, &who(false, true), rules), Ok(()));
+            assert_eq!(may(&Renew { key: key() }, &who(false, false), rules), Err("session"));
+            assert_eq!(may(&Look, &who(false, false), rules), Ok(()));
+        }
+    }
+
+    #[test]
     fn who_may_switch() {
         let who = |admin, active| Caller { account: "a".into(), admin, active, program: String::new() };
         let (person, admin) = (who(false, true), who(true, true));
         let none = Rules::default();
         let all = [Status, Connect, Disconnect, KillSwitch(true), KillSwitch(false)];
-        for o in all {
-            assert_eq!(may(o, &person, none), Ok(()));
+        for o in all.clone() {
+            assert_eq!(may(&o, &person, none), Ok(()));
             for a in [false, true] {
-                assert_eq!(may(o, &who(a, false), none), if o == Status { Ok(()) } else { Err("session") });
+                assert_eq!(may(&o, &who(a, false), none), if o == Status { Ok(()) } else { Err("session") });
             }
         }
         // die Richtlinie gilt auch für Administratoren
         for c in [&person, &admin] {
             let on = Rules { always_on: true, ..none };
-            assert_eq!(all.map(|o| may(o, c, on)), [Ok(()), Ok(()), Err("policy"), Ok(()), Ok(())]);
+            assert_eq!(all.clone().map(|o| may(&o, c, on)), [Ok(()), Ok(()), Err("policy"), Ok(()), Ok(())]);
             let block = Rules { kill_switch: true, ..none };
-            assert_eq!(all.map(|o| may(o, c, block)), [Ok(()), Ok(()), Ok(()), Ok(()), Err("policy")]);
+            assert_eq!(all.clone().map(|o| may(&o, c, block)), [Ok(()), Ok(()), Ok(()), Ok(()), Err("policy")]);
         }
         let only = Rules { admin_only: true, ..none };
-        assert_eq!(all.map(|o| may(o, &person, only)), [Ok(()), Ok(()), Err("admin_needed"), Ok(()), Err("admin_needed")]);
-        assert!(all.iter().all(|o| may(*o, &admin, only).is_ok()));
+        assert_eq!(all.clone().map(|o| may(&o, &person, only)), [Ok(()), Ok(()), Err("admin_needed"), Ok(()), Err("admin_needed")]);
+        assert!(all.iter().all(|o| may(o, &admin, only).is_ok()));
     }
 }

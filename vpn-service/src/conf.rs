@@ -2,7 +2,7 @@
 //! Gegenstelle. Ein Fehler nennt das Feld, nie seinen Wert.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const LONGEST: usize = 16 * 1024;
 const MOST: usize = 256;
@@ -84,8 +84,21 @@ fn net(text: &str) -> Option<Net> {
     Some((a, number(size, 0, if a.is_ipv4() { 32 } else { 128 })? as u8))
 }
 
-/// Eine Adresse, die ein einzelner Rechner haben kann
-fn usable(a: &IpAddr) -> bool {
+/// Eine IPv4-Adresse, auch wenn sie in einer IPv6-Adresse steckt (`::ffff:a.b.c.d`, `::a.b.c.d`, `64:ff9b::a.b.c.d`)
+fn plain(a: &IpAddr) -> IpAddr {
+    let IpAddr::V6(v6) = a else { return *a };
+    let s = v6.segments();
+    let inside = matches!(s, [0, 0, 0, 0, 0, 0xffff, ..] | [0x64, 0xff9b, 0, 0, 0, 0, ..]) || (s[..6] == [0; 6] && s[6] != 0);
+    if inside {
+        IpAddr::V4(Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7])))
+    } else {
+        *a
+    }
+}
+
+/// Eine Adresse, die ein einzelner anderer Rechner haben kann. Gilt auch für alles, was ein Name ergibt: nach dem Auflösen prüfen.
+pub fn usable(a: &IpAddr) -> bool {
+    let a = &plain(a);
     let broadcast = matches!(a, IpAddr::V4(v) if v.is_broadcast());
     !a.is_unspecified() && !a.is_multicast() && !a.is_loopback() && !broadcast
 }
@@ -95,10 +108,13 @@ fn list<T>(text: &str, one: impl Fn(&str) -> Option<T>) -> Option<Vec<T>> {
     (all.len() <= MOST).then_some(all)
 }
 
-/// Ein Name im DNS, wie man ihn eintippt: Buchstaben, Ziffern, Bindestrich. Was nur aus Ziffern und Punkten besteht, ist keiner.
+/// Ein Name im DNS, wie man ihn eintippt: Buchstaben, Ziffern, Bindestrich. Endet er mit einer Zahl (auch `0x…`), läse Windows ihn
+/// vielleicht als Adresse; `localhost` ist immer dieser PC.
 pub fn is_name(s: &str) -> bool {
     let label = |l: &str| (1..=63).contains(&l.len()) && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    s.len() <= 253 && s.split('.').all(label) && !s.rsplit('.').next().unwrap_or_default().bytes().all(|b| b.is_ascii_digit())
+    let last = s.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    let number = last.bytes().all(|b| b.is_ascii_digit()) || last.strip_prefix("0x").is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+    s.len() <= 253 && s.split('.').all(label) && !number && last != "localhost"
 }
 
 fn endpoint(text: &str) -> Option<(Host, u16)> {
@@ -152,7 +168,7 @@ pub fn parse(text: &str) -> Result<Conf, &'static str> {
             "PrivateKey" => private_key = Some(key(value).ok_or(name)?),
             "Address" => addresses = Some(list(value, |x| net(x).filter(|(a, _)| usable(a))).ok_or(name)?),
             "DNS" => dns = list(value, |x| ip(x).filter(usable)).ok_or(name)?,
-            "MTU" => mtu = Some(number(value, 1280, 9000).ok_or(name)?),
+            "MTU" => mtu = Some(number(value, 576, 9000).ok_or(name)?),
             // ein fester Port nützt hier nichts; geprüft wird er trotzdem
             "ListenPort" => drop(number(value, 0, u16::MAX).ok_or(name)?),
             "PublicKey" => public_key = Some(key(value).ok_or(name)?),
@@ -162,9 +178,14 @@ pub fn parse(text: &str) -> Result<Conf, &'static str> {
             _ => keepalive = number(value, 0, u16::MAX).ok_or(name)?,
         }
     }
+    let addresses: Vec<Net> = addresses.ok_or("Address")?;
+    // IPv6 braucht mindestens 1280
+    if mtu.is_some_and(|m| m < 1280) && addresses.iter().any(|(a, _)| a.is_ipv6()) {
+        return Err("MTU");
+    }
     Ok(Conf {
         private_key: private_key.ok_or("PrivateKey")?,
-        addresses: addresses.ok_or("Address")?,
+        addresses,
         dns,
         mtu,
         public_key: public_key.ok_or("PublicKey")?,
@@ -210,6 +231,16 @@ mod tests {
             ("vpn.example.com:51820", "999.1.1.1:1", "Endpoint"),
             ("vpn.example.com:51820", "127.0.0.1:1", "Endpoint"),
             ("vpn.example.com:51820", "0.0.0.0:1", "Endpoint"),
+            ("vpn.example.com:51820", "[::ffff:127.0.0.1]:1", "Endpoint"),
+            ("vpn.example.com:51820", "[::127.0.0.1]:1", "Endpoint"),
+            ("vpn.example.com:51820", "[64:ff9b::127.0.0.1]:1", "Endpoint"),
+            ("vpn.example.com:51820", "[::ffff:0:0]:1", "Endpoint"),
+            ("vpn.example.com:51820", "[::1]:1", "Endpoint"),
+            ("vpn.example.com:51820", "localhost:1", "Endpoint"),
+            ("vpn.example.com:51820", "vpn.LOCALHOST:1", "Endpoint"),
+            ("vpn.example.com:51820", "0x7f000001:1", "Endpoint"),
+            ("vpn.example.com:51820", "127.0.0.0X1:1", "Endpoint"),
+            ("vpn.example.com:51820", "2130706433:1", "Endpoint"),
             ("vpn.example.com:51820", "2001:db8::1:1", "Endpoint"),
             ("vpn.example.com:51820", "a b:1", "Endpoint"),
             ("vpn.example.com:51820", "-a.example.com:1", "Endpoint"),
@@ -227,7 +258,8 @@ mod tests {
             ("DNS = 10.8.0.1", "Endpoint = 1.1.1.1:1", "field"),
             ("DNS = 10.8.0.1", "DNS", "line"),
             ("DNS = 10.8.0.1", "Address = 10.8.0.3/32", "twice"),
-            ("MTU = 1420", "MTU = 1279", "MTU"),
+            ("MTU = 1420", "MTU = 575", "MTU"),
+            ("MTU = 1420", "MTU = 9001", "MTU"),
             ("MTU = 1420", "MTU = 01420", "MTU"),
             ("0.0.0.0/0, ::/0", "0.0.0.0/0, ::/129", "AllowedIPs"),
             ("PersistentKeepalive = 25", "PersistentKeepalive = -1", "PersistentKeepalive"),
@@ -249,6 +281,24 @@ mod tests {
         assert_eq!(parse(&format!("{t}#{}", "x".repeat(LONGEST))), Err("size"));
         let many = vec!["10.0.0.0/8"; MOST + 1].join(",");
         assert_eq!(parse(&t.replace("0.0.0.0/0, ::/0", &many)), Err("AllowedIPs"));
+    }
+
+    #[test]
+    fn a_small_mtu_only_without_ipv6() {
+        let t = text().replace("1420", "576");
+        assert_eq!(parse(&t).unwrap().mtu, Some(576));
+        let six = |mtu: &str| parse(&text().replace("1420", mtu).replace("10.8.0.2/32", "10.8.0.2/32, fd00::2/128")).map(|c| c.mtu);
+        assert_eq!((six("1279"), six("1280")), (Err("MTU"), Ok(Some(1280))));
+    }
+
+    #[test]
+    fn other_computers_only() {
+        for a in ["192.0.2.1", "10.0.0.1", "2001:db8::1", "::ffff:192.0.2.1", "fd00::1"] {
+            assert!(usable(&a.parse().unwrap()), "{a}");
+        }
+        for a in ["127.8.8.8", "::1", "::", "0.0.0.0", "255.255.255.255", "224.0.0.1", "ff02::1", "::ffff:127.0.0.1", "::ffff:0.0.0.0", "64:ff9b::7f00:1"] {
+            assert!(!usable(&a.parse().unwrap()), "{a}");
+        }
     }
 
     #[test]
