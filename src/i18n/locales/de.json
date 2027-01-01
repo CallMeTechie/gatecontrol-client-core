@@ -2624,6 +2624,8 @@
       "copy": "Kopieren",
       "open": "Öffnen",
       "failed": "Empfang fehlgeschlagen",
+      "endedOne": "1 Datei war noch nicht fertig geladen und ist verworfen, weil ein neuer Zugang eingerichtet wurde.",
+      "ended": "{{n}} Dateien waren noch nicht fertig geladen und sind verworfen, weil ein neuer Zugang eingerichtet wurde.",
       "failedBody": "{{from}} wollte dir etwas schicken. Öffne GateDrop, um es erneut zu laden."
     },
     "tray": "GateDrop – Dateien senden …",

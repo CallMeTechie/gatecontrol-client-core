@@ -75,7 +75,7 @@ const { isSafeExternalUrl } = require('../utils/external-url');
 const SC = require('../utils/scan');
 const { unsafeToOpen, visibleName, openForeign, openFolder, markInternet, markedStream } = require('../utils/foreign-file');
 const { userPath } = require('../utils/user-folders');
-const { accountJob, sharedCheck } = require('../utils/account-job');
+const { accountJob, accountChanged, personOf, sharedCheck, whose } = require('../utils/account-job');
 
 const { GateDropError } = GateDropApi;
 
@@ -106,6 +106,9 @@ const DEFAULT_TIMING = {
 const MAX_SAVED = 100;
 const MAX_HANDLED = 500;
 const MAX_NONCES = 60;
+const PARTS_KEY = 'gatedropParts';
+const PART_RE = /\.[0-9a-f]{8}\.gdpart$/;
+const MAX_PARTS = 500;
 const MAX_SEEN = 300;
 /** A caller's own job id for the 'progress' events of a send. */
 const JOB_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -207,6 +210,9 @@ class GateDropService extends EventEmitter {
     this._seen = new Set();      // handled direct transfers (replays)
     this._handled = null;        // Set of handled send ids (store `gatedropHandled`), loaded on first use
     this._inflight = new Map();  // send id → Promise of its running download (push and poll share it)
+    this._cleared = false; // what an earlier run left half (_clearParts): once
+    this._direct = new Set(); // direct transfers to this PC on their way (_directRun)
+    this._person = null; // who is signed in, once something was loaded (account-job.js personOf)
     this._failToasted = new Set(); // sends whose failure was already shown (a poll retries quietly)
     this._receiveErrors = new Map(); // send id → why its automatic download failed (the page shows it, inbox())
     this._acked = new Set();     // sends acknowledged (POST opened) in this session
@@ -224,6 +230,8 @@ class GateDropService extends EventEmitter {
   start() {
     if (this._started) return;
     this._started = true;
+    if (!this._cleared) this._job(this._clearParts());
+    this._cleared = true;
     const nc = this.notificationCenter;
     if (nc) {
       if (typeof nc.addPushHandler === 'function') {
@@ -286,6 +294,7 @@ class GateDropService extends EventEmitter {
 
   /** server:setup: caches and state of the old server are dropped. */
   resetForNewServer() {
+    this._endDownloads();
     this._targets = null;
     this._inbox.clear();
     this._retry = 0;
@@ -297,6 +306,66 @@ class GateDropService extends EventEmitter {
     this._setState({ state: 'unknown', reason: null, version: null, checkedAt: null });
     if (this._started) return this.check().catch(() => this.status());
     return Promise.resolve(this.status());
+  }
+
+  /** One direct transfer to this PC: end() stops it, what is there of it goes. */
+  _directRun(p) {
+    const run = {
+      ended: false,
+      count: p.items.length || p.itemCount || 1,
+      open: new Set(),
+      end: () => {
+        run.ended = true;
+        for (const target of run.open) target.stream.destroy(new Error('another server or token is set up'));
+        if (p.mode === 'push' && this.listener) this.listener.cancelIncoming(p.transferId, 'server_changed');
+      },
+      sink: async (meta) => {
+        if (run.ended) throw new GateDropError('another server or token is set up', { code: 'server_changed' });
+        const target = await this._sink(meta);
+        const abort = async () => { run.open.delete(target); await target.abort(); };
+        if (run.ended) { await abort(); throw new GateDropError('another server or token is set up', { code: 'server_changed' }); }
+        run.open.add(target);
+        return {
+          path: target.path,
+          stream: target.stream,
+          commit: async () => {
+            const at = await target.commit();
+            run.open.delete(target);
+            if (!run.ended) return at;
+            await fs.promises.unlink(at).catch(() => {}); // complete just as it ended
+            throw new GateDropError('another server or token is set up', { code: 'server_changed' });
+          },
+          abort,
+        };
+      },
+    };
+    return run;
+  }
+
+  /**
+   * Downloads on their way end, what is there of them goes. The same person gets them again with the next look for what
+   * waits (pollPending); else it is said once how many there were.
+   */
+  _endDownloads() {
+    const was = this._person;
+    this._person = null;
+    let count = typeof this.api.endDownloads === 'function' ? this.api.endDownloads() : 0;
+    for (const run of [...this._direct]) { run.end(); count += run.count; }
+    if (!count) return;
+    const scope = this.api.scope();
+    this._job((async () => {
+      const now = await accountJob(this.api, () => personOf(this.api), { scope, anew: true }).catch(() => null);
+      if (whose(was, now) === 'same') return;
+      this._showToast({ title: t('gatedrop.toast.failed'), body: t(count === 1 ? 'gatedrop.toast.endedOne' : 'gatedrop.toast.ended', { n: count }), buttons: [], context: { tab: 'received', sendId: null } });
+    })());
+  }
+
+  /** Whose downloads these are (_endDownloads): asked beside everything else, nothing waits for it. */
+  async _whoAmI() {
+    if (this._person) return;
+    const scope = this.api.scope();
+    const now = await accountJob(this.api, () => personOf(this.api), { anew: true }).catch(() => null);
+    if (now && scope === this.api.scope()) this._person = now;
   }
 
   /** Wait for background work (direct transfers, downloads) — tests and shutdown. */
@@ -403,6 +472,7 @@ class GateDropService extends EventEmitter {
       }
     }
     await this._applyAvailability();
+    if (this.available()) this._job(this._whoAmI());
     // Became available (app start, server back): fetch what waits for this PC.
     if (!was && this.available()) this.schedulePending();
     if (this._started) {
@@ -1051,6 +1121,9 @@ class GateDropService extends EventEmitter {
     let saved = [];
     let error = null;
     let peer = null; // the sender gave up (push): GET transfers/<id>
+    const run = this._directRun(p);
+    this._direct.add(run);
+    if (accountChanged(this.api)) run.end(); // while it was asked
     try {
       if (p.mode === 'push') {
         if (!this.listener || !this.listener.listening) throw Object.assign(new Error('not listening'), { code: 'not_listening' });
@@ -1058,7 +1131,7 @@ class GateDropService extends EventEmitter {
         this.listener.on('incoming-item', onItem);
         const waiting = this.listener.expectIncoming({
           transferId: p.transferId, ticket: p.ticket, key: p.key, items: p.items, count: p.itemCount || null, expiresAt: p.expiresAt,
-          sink: (meta) => this._sink(meta),
+          sink: run.sink,
         });
         // The sender reports a failed push to the plugin right away: stop waiting then (not 10 minutes).
         const stopWatch = this._watchTransfer(p.transferId, (st) => {
@@ -1075,7 +1148,7 @@ class GateDropService extends EventEmitter {
         if (!p.items.length) throw Object.assign(new Error('no items'), { code: 'no_items' });
         const r = await this.direct.pullFrom({
           candidates: p.candidates, transferId: p.transferId, ticket: p.ticket, key: p.key, items: p.items,
-          sink: (meta) => this._sink(meta), onProgress: progress, resolveCandidate: this.resolveCandidate,
+          sink: run.sink, onProgress: progress, resolveCandidate: this.resolveCandidate,
         });
         saved = r.items;
       }
@@ -1087,6 +1160,14 @@ class GateDropService extends EventEmitter {
       // Files that did arrive before it broke off: the server path brings all again.
       for (const f of err.saved || err.received || []) { try { await fs.promises.unlink(f.path); } catch { /* gone */ } }
       saved = [];
+    } finally {
+      this._direct.delete(run);
+    }
+    if (run.ended || accountChanged(this.api)) {
+      // another access: nothing of it stays, and nothing is shown to whoever is there now
+      for (const f of saved) { try { await fs.promises.unlink(f.path); } catch { /* gone */ } }
+      this.emit('progress', { id: jobId, dir: 'in', phase: 'failed', sent: 0, total });
+      return { ok: false, error: 'server_changed' };
     }
     // ok always with `bytes`: the plaintext size of every file (the plugin compares it with the send's files)
     const bytes = saved.reduce((s, f) => s + f.bytes, 0);
@@ -1100,7 +1181,9 @@ class GateDropService extends EventEmitter {
       this.emit('progress', { id: jobId, dir: 'in', phase: 'failed', sent: 0, total });
       return { ok: false, error };
     }
+    // it is here: also when another access was set up while that was reported
     const rec = this._record({ key: p.transferId, sendId: p.sendId, transferId: p.transferId, from: p.from, files: saved, via: 'direct' });
+    if (accountChanged(this.api)) return { ok: true, record: rec };
     if (p.sendId) this._markHandled(p.sendId);
     this.emit('progress', { id: jobId, dir: 'in', phase: 'done', sent: total, total });
     this._toastReceived(rec, { quiet: p.quiet === true });
@@ -1166,6 +1249,7 @@ class GateDropService extends EventEmitter {
     // GateDrop 1.4: files the host's virus scan blocks are not loaded; one still being checked is looked at again
     const blocked = send.items.filter((it) => SC.isBlocked(it.scan)).map((it) => ({ index: it.index, name: it.name, scan: it.scan }));
     for (const it of send.items) {
+      if (accountChanged(this.api)) break;
       if (!it.mediaId || !it.available) continue; // local on the sender's device / removed / blocked
       if (haveIdx.has(it.index)) continue; // saved by an earlier attempt
       let target = null;
@@ -1181,6 +1265,11 @@ class GateDropService extends EventEmitter {
         if (target) { try { await target.abort(); } catch { /* best effort */ } }
         this.log.warn(`GateDrop item ${it.name} could not be loaded: ${err.code || err.message}`);
       }
+    }
+    if (accountChanged(this.api)) {
+      // ended by another access: what is complete stays and is known, nothing is shown to whoever is there now
+      if (files.length) this._record({ key: send.id, sendId: send.id, from, files: [...have, ...files].sort((a, b) => a.index - b.index), via: 'server', blocked });
+      return { ok: false, error: 'server_changed' };
     }
     // after the files of this run: the next look must not load them a second time
     this._scanRecheck(p, send, blocked);
@@ -1389,6 +1478,8 @@ class GateDropService extends EventEmitter {
     const dir = await this._receiveDir();
     await fs.promises.mkdir(dir, { recursive: true });
     const base = gd.safeFileName(name, 'datei');
+    const tmp = path.join(dir, `${base}.${crypto.randomBytes(4).toString('hex')}.gdpart`);
+    if (path.dirname(tmp) !== dir) throw new GateDropError('bad name', { code: 'invalid' });
     let finalPath = null;
     for (let n = 1; n < 1000 && !finalPath; n++) {
       const candidate = path.join(dir, gd.numberedName(base, n));
@@ -1402,19 +1493,23 @@ class GateDropService extends EventEmitter {
       }
     }
     if (!finalPath) throw new GateDropError('no free name', { code: 'exists' });
-    const tmp = `${finalPath}.${crypto.randomBytes(4).toString('hex')}.gdpart`;
+    const part = { tmp, to: finalPath };
+    this._parts((list) => [...list, part]);
+    const done = () => this._parts((list) => list.filter((x) => x.tmp !== tmp));
     let stream;
     try {
       stream = await markedStream(tmp, 'wx');
     } catch (err) {
       await fs.promises.unlink(tmp).catch(() => {});
       await fs.promises.unlink(finalPath).catch(() => {});
+      done();
       throw err;
     }
     const cleanup = async () => {
       stream.destroy();
       await fs.promises.unlink(tmp).catch(() => {});
       await fs.promises.unlink(finalPath).catch(() => {});
+      done();
     };
     return {
       path: finalPath,
@@ -1422,11 +1517,45 @@ class GateDropService extends EventEmitter {
       commit: async () => {
         if (!stream.closed && !stream.writableFinished) await new Promise((r) => stream.once('close', r));
         await fs.promises.rename(tmp, finalPath);
+        done();
         this._marked.add(finalPath);
         return finalPath;
       },
       abort: cleanup,
     };
+  }
+
+  /** The files being received: [{ tmp, to }], kept for the next start should the app end before they are complete. */
+  _parts(change = null) {
+    if (!this.store) return [];
+    let list = [];
+    try {
+      const raw = this.store.get(PARTS_KEY);
+      list = raw && Array.isArray(raw.items) ? raw.items.filter((x) => x && typeof x.tmp === 'string' && typeof x.to === 'string') : [];
+    } catch { /* none */ }
+    if (!change) return list;
+    try { this.store.set(PARTS_KEY, { v: 1, items: change(list).slice(-MAX_PARTS) }); } catch (err) { this.log.warn(`GateDrop: files on their way could not be noted: ${err.message}`); }
+    return list;
+  }
+
+  /**
+   * After a start: what a run before has left half. Only the noted pairs, never by a pattern (other files lie in that folder),
+   * the file under its real name only while it is empty and its part is still beside it.
+   */
+  async _clearParts() {
+    const list = this._parts();
+    if (!list.length) return;
+    for (const { tmp, to } of list) {
+      if (!PART_RE.test(tmp) || !path.isAbsolute(tmp) || path.dirname(tmp) !== path.dirname(to)) continue;
+      try {
+        if (!(await fs.promises.lstat(tmp)).isFile()) continue;
+        const st = await fs.promises.lstat(to).catch(() => null);
+        if (st && st.isFile() && st.size === 0) await fs.promises.unlink(to);
+        await fs.promises.unlink(tmp);
+      } catch { /* gone */ }
+    }
+    const old = new Set(list.map((x) => x.tmp));
+    this._parts((now) => now.filter((x) => !old.has(x.tmp)));
   }
 
   // ── Saved files ──────────────────────────────────────────

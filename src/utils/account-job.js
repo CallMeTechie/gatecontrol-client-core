@@ -115,6 +115,14 @@ function ownerOf(api, person) {
   return { server, installation: known || null, user: person.id, name: typeof person.name === 'string' ? person.name.slice(0, 200) : '' };
 }
 
+/** Who is signed in with the access of `api` (ownerOf), from GateControl's own profile: no plugin is needed. null: not told. */
+async function personOf(api) {
+  const http = api && api.http ? api.http : api;
+  await knowInstallation(http);
+  const r = await http._call('GET', '/api/v1/client/me/profile');
+  return ownerOf(http, r && r.user);
+}
+
 /** A stored owner, or null. */
 function storedOwner(v) {
   if (!v || typeof v !== 'object' || !/^[0-9a-f]{16}$/.test(String(v.server)) || !Number.isSafeInteger(v.user) || v.user <= 0) return null;
@@ -149,4 +157,4 @@ function whyUnsure(was, now) {
   return was.user === now.user ? 'installation' : 'number';
 }
 
-module.exports = { accountJob, accountChanged, sharedCheck, serverKey, knowInstallation, ownerOf, storedOwner, whose, whyUnsure, INSTALLATION_RE, jobOf };
+module.exports = { accountJob, accountChanged, sharedCheck, serverKey, knowInstallation, ownerOf, personOf, storedOwner, whose, whyUnsure, INSTALLATION_RE, jobOf };

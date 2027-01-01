@@ -24,6 +24,7 @@ const crypto = require('crypto');
 const { Readable } = require('stream');
 const drive = require('../utils/drive');
 const SC = require('../utils/scan');
+const { whose } = require('../utils/account-job');
 const DriveApi = require('./drive-api');
 
 const { DriveError } = DriveApi;
@@ -83,7 +84,8 @@ class DriveStreamService {
     this.log = log || noopLog();
     this.now = now;
     this.timing = { ...DEFAULT_TIMING, ...timing };
-    this._tokens = new Map();  // token → { mediaId, mime, exp, scope }
+    this._tokens = new Map();  // token → { mediaId, mime, exp, scope, owner }
+    this._running = new Set(); // what is being answered: { end() }
   }
 
   _api() { return this.drive.api; }
@@ -97,6 +99,9 @@ class DriveStreamService {
     const run = typeof this.drive._run === 'function' ? (fn) => this.drive._run(fn) : (fn) => fn();
     return run(async () => {
       const api = this._api();
+      // whose address it is, should another access be set up (_entry)
+      if (!this.drive._person && typeof this.drive._meFresh === 'function') await this.drive._meFresh(true).catch(() => {});
+      const [scope, owner] = [this._scope(), this.drive._person || null];
       const node = await api.node(nodeId);
       if (node.isDir || node.encrypted) throw new DriveError('not a picture or video', { code: 'invalid' });
       if (SC.isBlocked(node.scan)) throw new DriveError('blocked by the virus scan', { status: 423, code: SC.refusalOf(node.scan), body: { scan: node.scan } });
@@ -105,9 +110,10 @@ class DriveStreamService {
       const kind = mediaKind(c.mime) || mediaKind(node.mime);
       if (!kind) throw new DriveError('not a picture or video', { code: 'invalid' });
       const mime = mediaKind(c.mime) ? c.mime.split(';')[0].trim().toLowerCase() : node.mime.split(';')[0].trim().toLowerCase();
+      if (this._scope() !== scope) throw new DriveError('another server or token is set up', { code: 'server_changed' });
       this._prune();
       const token = crypto.randomBytes(18).toString('base64url');
-      this._tokens.set(token, { mediaId: c.mediaId, mime, exp: this.now() + this.timing.ttlMs, scope: this._scope() });
+      this._tokens.set(token, { mediaId: c.mediaId, mime, exp: this.now() + this.timing.ttlMs, scope, owner });
       while (this._tokens.size > MAX_TOKENS) this._tokens.delete(this._tokens.keys().next().value);
       return { ok: true, url: `${SCHEME}://${MEDIA_HOST}/${token}`, mime, size: Number.isSafeInteger(c.size) ? c.size : node.size, kind };
     });
@@ -120,25 +126,37 @@ class DriveStreamService {
     return { ok: true };
   }
 
-  clear() { this._tokens.clear(); }
+  clear() { this._tokens.clear(); this._endAll(); }
+
+  /** Another server or token: what runs ends. Its address goes on working for certainly the same person only (_entry). */
+  resetForNewServer() { this._endAll(); }
+
+  _endAll() { for (const r of [...this._running]) r.end(); }
 
   _prune() {
     const now = this.now();
     for (const [t, e] of this._tokens) if (e.exp <= now) this._tokens.delete(t);
   }
 
-  _entry(token) {
+  async _entry(token) {
     const e = token ? this._tokens.get(token) : null;
     if (!e) return null;
+    const scope = this._scope();
+    if (e.exp > this.now() && e.scope !== scope) {
+      let now = null;
+      try { await this.drive._meFresh(true); now = this.drive._person; } catch { /* not known: no */ }
+      if (this._scope() !== scope) return null;
+      if (whose(e.owner, now) === 'same') Object.assign(e, { scope, owner: now });
+    }
     if (e.exp <= this.now() || e.scope !== this._scope()) { this._tokens.delete(token); return null; }
-    return e;
+    return this._tokens.has(token) ? e : null;
   }
 
   /** Electron protocol.handle('gcdrive', (req) => stream.handleProtocol(req)) → a Response. */
   async handleProtocol(request) {
     const method = request && request.method ? String(request.method).toUpperCase() : 'GET';
     if (method !== 'GET' && method !== 'HEAD') return plain(405);
-    const entry = this._entry(parseUrl(request && request.url));
+    const entry = await this._entry(parseUrl(request && request.url));
     if (!entry) return plain(404);
     let client;
     try { client = this._api().http._client(); } catch { return plain(503); }
@@ -146,6 +164,8 @@ class DriveStreamService {
     const range = rangeOf(headerOf(request, 'range'));
     if (range) headers.Range = range;
     const ctrl = new AbortController();
+    const run = { end: () => ctrl.abort() };
+    this._running.add(run);
     const startTimer = setTimeout(() => ctrl.abort(), this.timing.headerMs);
     let res;
     try {
@@ -155,10 +175,18 @@ class DriveStreamService {
       });
     } catch (err) {
       clearTimeout(startTimer);
+      this._running.delete(run);
       this.log.debug(`Drive media failed: ${(err && (err.code || err.message)) || 'error'}`);
       return plain(502);
     }
     clearTimeout(startTimer);
+    if (ctrl.signal.aborted || res.data.destroyed) { // just now
+      this._running.delete(run);
+      res.data.destroy();
+      return plain(502);
+    }
+    run.end = () => res.data.destroy(new Error('another server or token is set up'));
+    res.data.once('close', () => this._running.delete(run));
     const status = res.status;
     if (status !== 200 && status !== 206) {
       try { res.data.destroy(); } catch { /* ignore */ }

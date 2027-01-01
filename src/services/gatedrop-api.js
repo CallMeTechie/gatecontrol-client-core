@@ -87,6 +87,7 @@ class GateDropApi {
     this.mediaPath = mediaPath;
     this.maxFileBytes = maxFileBytes;
     this.label = label;
+    this._running = new Set(); // downloads on their way: { end() }
   }
 
   scope() {
@@ -391,14 +392,36 @@ class GateDropApi {
     return this._stream(url, dest, { onProgress, maxBytes, throttle });
   }
 
-  async _stream(url, dest, { onProgress, maxBytes, throttle = null }) {
+  /** Another server or token: downloads on their way end (code 'server_changed') → how many. */
+  endDownloads() {
+    const all = [...this._running];
+    for (const r of all) r.end();
+    return all.length;
+  }
+
+  async _stream(url, dest, o) {
+    const ctrl = new AbortController();
+    const run = { ended: false, end: () => { run.ended = true; ctrl.abort(); } };
+    this._running.add(run);
+    try {
+      return await this._load(url, dest, o, run, ctrl.signal);
+    } catch (err) {
+      throw run.ended ? Object.assign(new GateDropError('another server or token is set up', { code: 'server_changed' }), { streamed: true }) : err;
+    } finally {
+      this._running.delete(run);
+    }
+  }
+
+  async _load(url, dest, { onProgress, maxBytes, throttle = null }, run, signal) {
     const client = this._client();
     let res;
     try {
       res = await client.request({
         method: 'GET', url, responseType: 'stream', timeout: DOWNLOAD_IDLE_MS, maxRedirects: 3,
-        maxContentLength: maxBytes, headers: { Accept: '*/*' },
+        maxContentLength: maxBytes, headers: { Accept: '*/*' }, signal,
       });
+      const { end } = run;
+      run.end = () => { end(); res.data.destroy(new Error('ended')); };
     } catch (err) {
       throw toMessengerError(await MessengerApi.bufferErrorBody(err));
     }

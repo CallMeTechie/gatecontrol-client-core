@@ -101,6 +101,13 @@ describe('utils/mail', () => {
     assert.deepEqual(me.settings, { threads: false, swipeLeft: 'delete', swipeRight: 'none', confirmDelete: false });
   });
 
+  it('Mail 1.20.1: an attachment whose mail was deleted is named, at the draft, in the outbox and when sending is refused', () => {
+    const d = mail.normalizeDraft({ draft: { id: 4, warnings: [{ kind: 'attachment_gone', attachmentId: 9, name: 'Rechnung\u202efdp.pdf' }, { kind: 'password', name: 'x' }] } });
+    assert.deepEqual(d.warnings.map((w) => [w.kind, w.attachmentId, w.name && !/\u202e/.test(w.name)]), [['attachment_gone', 9, true], ['password', undefined, undefined]]);
+    const [a, b, c] = mail.normalizeOutbox({ items: [{ id: 1, error: { code: 'attachment_gone', attachmentId: 9, name: 'a.pdf' } }, { id: 2, error: { code: 'attachment_gone' } }, { id: 3, error: 'attachment_gone' }] }).items;
+    assert.deepEqual([[a.error, a.errorName], [b.error, b.errorName], c.error], [['attachment_gone', 'a.pdf'], ['attachment_gone', undefined], 'attachment_gone']);
+  });
+
   it('summaries, messages, drafts, AI and filing are cleaned', () => {
     const s = mail.normalizeSummary({ id: '7', accountId: 2, from: { name: 'Tim\u0007', address: 'tim@firma.de' }, to: [{ address: 'a@b.de' }, {}, { address: 'c@d.de' }, { address: 'e@f.de' }, { address: 'g@h.de' }], subject: 'Hi', date: '2026-11-03T08:15:00Z', unread: true, tab: 'spam' });
     assert.equal(s.id, 7);
