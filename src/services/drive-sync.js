@@ -309,7 +309,7 @@ class DriveSync extends EventEmitter {
     await this._state(f).catch(() => null);
     this._states.set(f.id, freshState(scope));
     await this._writeState(f.id);
-    Object.assign(f, { scope, owner: { server: this._serverKey(), user }, told: null });
+    Object.assign(f, { scope, owner: { server: this._serverKey(), user }, told: null, adopted: true });
     Object.assign(this._runtime(f.id), { confirm: null, suspect: null, allowDeletes: false, allowSuspect: false, dirty: true });
     this._save();
     this.log.info('Drive sync: a folder goes on with the new access of its person');
@@ -1069,6 +1069,7 @@ class DriveSync extends EventEmitter {
       await this._expirePending(ctx);
       f.lastSyncAt = this.now();
       st.lastSyncAt = f.lastSyncAt;
+      if (!rt.failed && !ctx.deferred && !ctx.noRoom) f.adopted = false;
       this._save();
       if (ctx.noRoom) {
         // what did not fit comes later; the folder is looked at again then, also without a change in Drive
@@ -2311,6 +2312,11 @@ class DriveSync extends EventEmitter {
     const mtime = Math.floor(s.mtimeMs);
     const sha = await this._hash(ctx, abs, s.size);
     if (sha && a.sha256 && sha === a.sha256 && s.size === a.size) {
+      this._record(ctx, a.key, { path: a.path, dir: false, size: s.size, mtime, sha256: sha, nodeId: a.nodeId, rev: a.rev });
+      return;
+    }
+    if (f.mode === 'backup' && f.adopted && !(a.mtime <= mtime)) {
+      // newer in Drive than here after a new access: it stays; the next change on this PC is backed up as ever
       this._record(ctx, a.key, { path: a.path, dir: false, size: s.size, mtime, sha256: sha, nodeId: a.nodeId, rev: a.rev });
       return;
     }

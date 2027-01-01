@@ -1043,6 +1043,29 @@ describe('DriveSync: control', () => {
       });
     }
 
+    it('changed on both sides while it stood still: what is newer in Drive is not overwritten ("Nur sichern")', async () => {
+      const t = await moved();
+      const node = (name) => [...t.srv.state.nodes.values()].find((n) => n.name === name && !n.deleted);
+      const at = (n, mtime, sha) => Object.assign(n, { mtime, sha256: sha.repeat(64), rev: n.rev + 1 });
+      const now = Date.now();
+      const local = (rel, text, ms) => { write(t.root, rel, text); fs.utimesSync(path.join(t.root, rel), new Date(ms), new Date(ms)); };
+      const iso = typeof node('a.txt').mtime === 'string' ? (ms) => new Date(ms).toISOString() : (ms) => ms;
+      local('a.txt', 'here, older', now - 60000);
+      at(node('a.txt'), iso(now), 'a');
+      local('sub/b.txt', 'here, newer', now);
+      at(node('b.txt'), iso(now - 60000), 'b');
+      await t.change();
+      assert.equal(t.view().state, 'idle');
+      assert.deepEqual([node('a.txt').sha256, node('b.txt').sha256 === 'b'.repeat(64)], ['a'.repeat(64), false]);
+      assert.equal(fs.readFileSync(path.join(t.root, 'a.txt'), 'utf8'), 'here, older');
+      assert.equal(t.sync._folder(t.folder.id).adopted, false);
+      // from then on as ever: a change on this PC is backed up
+      local('a.txt', 'here, now newest', now + 5000);
+      t.sync.sync(t.folder.id, { full: true });
+      await t.sync.idle();
+      assert.notEqual(node('a.txt').sha256, 'a'.repeat(64));
+    });
+
     it('of another person: stands still, says so once with the name from the server, touches nothing', async () => {
       const t = await moved();
       Object.assign(t.srv.state, { meId: 3, meName: 'Anna' });
