@@ -4,7 +4,7 @@
  * Kill-switch awareness of the push channel.
  *
  * Outside the tunnel the kill switch only lets TCP 443 to the WireGuard
- * endpoint IP(s) through (services/killswitch.js, rule "Allow_API"). The push
+ * endpoint IP(s) through (system/killswitch.js, rule "Allow_API"). The push
  * stream goes to the server URL. When that URL resolves to other addresses
  * than the endpoint, or uses another port than 443, push only works through
  * the tunnel while the kill switch is on — the settings page warns about it

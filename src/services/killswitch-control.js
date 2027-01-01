@@ -1,0 +1,37 @@
+'use strict';
+
+/**
+ * GateControl – the kill switch as the app sees it: src/system behind the methods the app has always called
+ *
+ *   const killSwitch = new KillSwitchControl(system.killSwitch);
+ *   await killSwitch.enable();             throws an Error with { code } when it did not work
+ *   await killSwitch.disable();            the same
+ *   killSwitch.enabled                     as the last answer said; no question is asked
+ *   await killSwitch.recoverStaleState({ keepActive })   → 'none' | 'kept' | 'cleaned'   (lifecycle/killswitch-startup.js)
+ *   await killSwitch.isActive()
+ */
+class KillSwitchControl {
+  /** @param {object} area - createSystem().killSwitch */
+  constructor(area) {
+    this._area = area;
+    this._enabled = false;
+  }
+
+  get enabled() { return this._enabled; }
+
+  _take(answer) {
+    if (typeof answer.enabled === 'boolean') this._enabled = answer.enabled;
+    if (!answer.ok) throw Object.assign(new Error(answer.detail || `Kill-Switch: ${answer.code}`), { code: answer.code });
+    return answer;
+  }
+
+  async enable() { this._take(await this._area.enable()); }
+
+  async disable() { this._take(await this._area.disable()); }
+
+  async recoverStaleState({ keepActive = false } = {}) { return this._take(await this._area.recover({ keep: keepActive === true })).result; }
+
+  async isActive() { return this._take(await this._area.state()).active; }
+}
+
+module.exports = KillSwitchControl;
