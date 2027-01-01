@@ -10,10 +10,11 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { personDir } = require('../src/utils/admin-dir');
+const { powershellEnv, systemExe } = require('../src/utils/windows-paths');
 const { removeTree } = require('../src/utils/remove-tree');
 
 const skip = process.platform !== 'win32' ? 'Windows only' : process.env.GC_PERSON_REAL !== '1' ? 'set GC_PERSON_REAL=1 (makes two accounts)' : false;
-const ps = (script, env = {}) => execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; ${script}`], { encoding: 'utf8', env: { ...process.env, ...env } }).trim();
+const ps = (script, env = {}) => execFileSync(systemExe('powershell'), ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; ${script}`], { encoding: 'utf8', env: powershellEnv(env) }).trim();
 
 it('the person reads and opens a copy, and cannot change, add or exchange anything; somebody else gets nothing', { skip }, () => {
   const id = crypto.randomBytes(3).toString('hex');
@@ -33,12 +34,23 @@ it('the person reads and opens a copy, and cannot change, add or exchange anythi
     fs.writeFileSync(script, [
       '@echo off', `set D=${copy}`, `set R=${share}\\%USERNAME%.txt`,
       'type "%D%\\Beleg.txt" > "%R%" 2>nul', 'echo.>> "%R%"',
-      ...[['write', 'echo x> "%D%\\Beleg.txt"'], ['add', 'echo x> "%D%\\new.txt"'], ['delete', 'del /f /q "%D%\\Beleg.txt" & if exist "%D%\\Beleg.txt" (exit /b 1)'], ['folder', 'move "%D%" "%D%2"'], ['root', `move "${dir}" "${dir}2"`], ['top', `mkdir "${path.dirname(dir)}\\x"`]]
-        .map(([what, line]) => `cmd /c "${line}" >nul 2>nul && echo ${what} worked>> "%R%"`),
+      ...[['write', 'echo x> "%D%\\Beleg.txt"'], ['add', 'echo x> "%D%\\new.txt"'], ['delete', 'del /f /q "%D%\\Beleg.txt"'], ['folder', 'move "%D%" "%D%2"'], ['root', `move "${dir}" "${dir}2"`], ['top', `mkdir "${path.dirname(dir)}\\x"`]]
+        .map(([what, line]) => `echo ${what}>> "%R%.log" & cmd /c "${line}" >> "%R%.log" 2>&1`),
       'echo done>> "%R%"', ''].join('\r\n'));
+    // what worked is seen here, not by the answers of cmd: for somebody who may not look a file „is not there“
+    const all = () => fs.readdirSync(path.dirname(dir), { recursive: true }).sort();
+    const before = all();
+    console.log(before.join(' | '));
+    for (const d of [path.dirname(dir), dir, path.join(dir, 'vault'), copy, path.join(copy, 'Beleg.txt')]) console.log(execFileSync(systemExe('icacls'), [d], { encoding: 'utf8' }));
     const answers = people.map((p) => {
-      ps("$c=[pscredential]::new($env:GC_P,(ConvertTo-SecureString $env:GC_W -AsPlainText -Force)); Start-Process cmd.exe -ArgumentList '/c', $env:GC_S -Credential $c -WorkingDirectory C:\\Users\\Public -WindowStyle Hidden -Wait", { GC_P: p, GC_W: password, GC_S: script });
-      return fs.readFileSync(path.join(share, `${p}.txt`), 'utf8').split(/\r?\n/).filter(Boolean);
+      ps("$c=[pscredential]::new($env:GC_P,(ConvertTo-SecureString $env:GC_W -AsPlainText -Force)); Start-Process cmd.exe -ArgumentList '/c', $env:GC_S -Credential $c -WorkingDirectory C:\\Users\\Public -WindowStyle Hidden", { GC_P: p, GC_W: password, GC_S: script });
+      // not -Wait: it fails when the process has ended already
+      const said = () => { try { return fs.readFileSync(path.join(share, `${p}.txt`), 'utf8'); } catch { return ''; } };
+      for (let i = 0; i < 60 && !/^done/m.test(said()); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      console.log(fs.readFileSync(path.join(share, `${p}.txt.log`), 'utf8'));
+      assert.deepEqual(all(), before, p);
+      assert.equal(fs.readFileSync(path.join(copy, 'Beleg.txt'), 'utf8'), 'GEHEIM', p);
+      return said().split(/\r?\n/).filter(Boolean);
     });
     console.log(JSON.stringify(answers));
     assert.deepEqual(answers, [['GEHEIM', 'done'], ['done']]);
