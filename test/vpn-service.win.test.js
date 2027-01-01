@@ -166,11 +166,14 @@ async function otherEnd() {
   const port = await new Promise((resolve, reject) => {
     peer.once('exit', (c) => reject(new Error(`the other end is over: ${c}`)));
     peer.stdout.once('data', (d) => resolve(JSON.parse(String(d)).port));
-    peer.stdin.write(`${JSON.stringify({ privateKey: far.secret.toString('hex'), clientPublicKey: mine.open.toString('hex'), presharedKey: psk.toString('hex'), address: '10.98.7.1', clientAddress: '10.98.7.2' })}\n`);
+    peer.stdin.write(`${JSON.stringify({ privateKey: far.secret.toString('hex'), clientPublicKey: mine.open.toString('hex'), presharedKey: psk.toString('hex'), address: '10.98.7.1', clientAddress: '10.98.7.2', verbose: true })}\n`);
   });
   const wg = ({ allowed = '10.98.7.0/24', endpoint = `${VPN}:${port}` } = {}) => ['[Interface]', `PrivateKey = ${mine.secret.toString('base64')}`, 'Address = 10.98.7.2/32', 'DNS = 10.98.7.1', 'MTU = 1380', '',
     '[Peer]', `PublicKey = ${far.open.toString('base64')}`, `PresharedKey = ${psk.toString('base64')}`, `AllowedIPs = ${allowed}`, `Endpoint = ${endpoint}`, ''].join('\n');
-  return { peer, peerExe, wg };
+  // what it says about each packet, the last of it
+  const heard = [];
+  peer.stdout.on('data', (d) => { heard.push(...String(d).trim().split(/\r?\n/)); heard.splice(0, heard.length - 60); });
+  return { peer, peerExe, wg, heard };
 }
 
 describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () => {
@@ -438,7 +441,8 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
   }));
 
   it('the app or the service, never both: handed over, given back, after a crash, and next to an older app', () => withServer(async ({ srv, good, at }) => {
-    const { peer, peerExe, wg } = await otherEnd();
+    const { peer, peerExe, wg, heard } = await otherEnd();
+    const clock = Date.now() - performance.now();
     Object.assign(srv, { config: () => wg(), policy: { killSwitch: 'user', autoConnect: 'user' } });
     const one = async (...o) => (await adminAsync('ask', order(...o))).at(-1);
     const vpn = async () => (await one('status')).vpn;
@@ -521,7 +525,8 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
         spawnSync('netsh', ['wfp', 'show', 'netevents', `file=${file}`, 'timewindow=40']);
         const all = fs.readFileSync(file, 'latin1').replace(/\0/g, '').split(/<item>(?=\s*<header>)/).filter((e) => e.includes(`Port>${port}<`));
         const of = (e, name) => (new RegExp(`<${name}>([^<]*)<`).exec(e) || [])[1];
-        say(`port ${port}, ${all.length} events`);
+        say(`port ${port}, ${all.length} events; the clock went ${Math.round(Date.now() - performance.now() - clock)} ms beside; ${fs.readFileSync(path.join(process.env.SystemRoot, 'System32', 'drivers', 'etc', 'hosts'), 'utf8').split(/\r?\n/).filter((l) => l.includes(VPN))}`);
+        for (const l of heard) say(`peer: ${l}`);
         for (const e of all.slice(-12)) say(['type', 'localAddrV4', 'localPort', 'remoteAddrV4', 'remotePort', 'asString', 'userId', 'filterId', 'layerId', 'msFwpDirection', 'isLoopback'].map((n) => `${n}=${of(e, n)}`).join(' '));
         say(powershell("(Get-NetUDPEndpoint | Where-Object { $_.OwningProcess -in 4,(Get-Process gc-vpn-service).Id,(Get-Process wg-peer).Id } | ForEach-Object { \"$($_.LocalAddress):$($_.LocalPort) $($_.OwningProcess)\" }) -join ', '"));
         say(`off: ${JSON.stringify(await one('killswitch', { on: false }))}`);

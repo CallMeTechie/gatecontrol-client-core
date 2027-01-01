@@ -24,6 +24,8 @@ import (
 
 type setup struct {
 	PrivateKey, ClientPublicKey, PresharedKey, Address, ClientAddress string
+	// Says on stdout what arrives, and why something is thrown away
+	Verbose bool
 }
 
 // A free UDP port: the device does not report the one it gets for listen_port=0 on every system.
@@ -50,7 +52,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "peer: "))
+	level := device.LogLevelError
+	if s.Verbose {
+		level = device.LogLevelVerbose
+	}
+	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(level, "peer: "))
 	if err := dev.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=%d\npublic_key=%s\npreshared_key=%s\nallowed_ip=%s/32\n",
 		s.PrivateKey, port, s.ClientPublicKey, s.PresharedKey, s.ClientAddress)); err != nil {
 		log.Fatal(err)
