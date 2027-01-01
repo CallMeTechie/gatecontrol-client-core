@@ -451,8 +451,26 @@ class WireGuardNative {
     }
 
     this.log.info('Adapter created, applying configuration...');
+    try {
+      await this._bringUp(parsed, splitTunnelRoutes);
+    } catch (err) {
+      // Ein halber Tunnel gilt als keiner: Adapter zu, angefangene Routen weg.
+      if (this.adapter) await this.disconnect().catch(() => {});
+      throw err;
+    }
 
-    const configBuffer = await this._buildConfigBuffer(parsed);
+    this.log.info('Tunnel connection established');
+  }
+
+  /** Der Adapter ist da: Konfiguration setzen, einschalten, Adresse, DNS und Routen. */
+  async _bringUp(parsed, splitTunnelRoutes) {
+    let configBuffer;
+    try {
+      configBuffer = await this._buildConfigBuffer(parsed);
+      if (parsed.address) validateIp(parsed.address.split(',')[0].trim().split('/')[0]);
+    } catch (err) {
+      throw Object.assign(err, { reason: 'bad_config' });
+    }
     const success = this._setConfiguration(this.adapter, configBuffer, configBuffer.length);
     if (!success) {
       this._closeAdapter(this.adapter);
@@ -468,8 +486,6 @@ class WireGuardNative {
     }
 
     await this._configureNetwork(parsed, splitTunnelRoutes);
-
-    this.log.info('Tunnel connection established');
   }
 
   /**
