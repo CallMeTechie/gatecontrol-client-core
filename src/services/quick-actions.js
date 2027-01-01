@@ -68,13 +68,13 @@ class QuickActionsService {
   }
 
   _client() {
-    const c = this.apiClient && this.apiClient.client;
+    const c = this.apiClient && (this.apiClient.held || this.apiClient).client;
     return c && typeof c.request === 'function' ? c : null;
   }
 
   /** The configured server (origin + token): a copy of another one is never shown. */
   _scope() {
-    const a = this.apiClient || {};
+    const a = (this.apiClient && this.apiClient.held) || this.apiClient || {};
     return a.serverUrl && a.apiKey ? `${String(a.scopeUrl || a.serverUrl).replace(/\/+$/, '')}\n${a.apiKey}` : '';
   }
 

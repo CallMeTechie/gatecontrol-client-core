@@ -46,6 +46,8 @@ describe('same origin', () => {
       return res.end();
     });
     const api = new ApiClient(own.url, 'gc_token', log);
+    const told = [];
+    api.onRedirect = (to) => told.push(to);
     const plugins = new MessengerApi({ apiClient: api, log });
     const redirected = (e) => isRedirected(e) && e.code === 'redirected';
     await assert.rejects(api.ping(), redirected);
@@ -58,7 +60,9 @@ describe('same origin', () => {
     await u.check();
     assert.ok(own.seen.some((x) => /update\/check/.test(x)));
     assert.deepEqual(other.seen, []);
+    assert.deepEqual(told, [other.url], 'the app hears once where to');
     assert.deepEqual((await api.client.get('/stays')).data, { ok: true });
+    assert.deepEqual([told, api.redirectedTo], [[other.url, null], null]);
   });
 
   it('the same host from http to https is the one step that is fine', () => {
@@ -111,6 +115,27 @@ describe('same origin', () => {
       assert.equal(new MessengerApi({ apiClient: new ApiClient('https://gate.test', 'gc_token', log, null, { scopeUrl: told[0].before }) }).scope(), scope);
       api.configure('https://gate.test', 'gc_other');
       assert.equal(api.scopeUrl, null);
+    });
+
+    it('another server meanwhile: the answer of the one before is not taken for its own', async () => {
+      const late = {};
+      const waits = new Promise((r) => { late.go = r; });
+      const { api, told } = await gate({ answer: async (req, res) => { await waits; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ ok: true, peerId: 5, config: 'x', hash: 'h' })); } });
+      const asked = [api.register(), api.fetchConfig.call(Object.assign(api, { peerId: 1 }))].map((p) => assert.rejects(p, /changed meanwhile/));
+      await new Promise((r) => { setTimeout(r, 50); });
+      api.configure('https://other.test', 'gc_other', 77);
+      late.go();
+      await Promise.all(asked);
+      assert.deepEqual([api.serverUrl, api.peerId, api.configHash, api.scopeUrl, told], ['https://other.test', 77, null, null, []]);
+
+      // while another server is only tried, the services keep their account
+      const again = (await gate()).api;
+      await again.ping();
+      const plugins = new MessengerApi({ apiClient: again, log });
+      const scope = plugins.scope();
+      again.hold();
+      again.configure('https://other.test', 'gc_other');
+      assert.equal(plugins.scope(), scope);
     });
 
     it('not without a valid certificate, nor when something else answers there', async () => {

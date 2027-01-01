@@ -154,6 +154,8 @@ const CHAT_EVENTS = {
   typing: 'chat:typing',
   unread: 'chat:unread',
   outbox: 'chat:outbox',
+  // { count }: messages not sent when another server or token was set up
+  dropped: 'chat:dropped',
   feed: 'chat:feed',
   lists: 'chat:lists',
   reminders: 'chat:reminders',

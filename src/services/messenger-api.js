@@ -26,6 +26,7 @@ const {
 } = require('../utils/messenger');
 const scan = require('../utils/scan');
 const { isRedirected } = require('../utils/same-origin');
+const { jobOf } = require('../utils/account-job');
 
 const JSON_TIMEOUT_MS = 15000;
 // POST bridges/:network/login/:process/:step waits at the server for the phone (up to 15 s per call).
@@ -137,15 +138,23 @@ class MessengerApi {
     this.persons = false;
   }
 
+  /** The access every request uses: in a job (utils/account-job.js) its own, compared right before each request. */
   _client() {
-    const c = this.apiClient && this.apiClient.client;
+    const job = jobOf(this.apiClient);
+    if (job && job.scope !== this.scope()) throw this.changed();
+    const c = job ? job.client : this._access().client;
     if (!c) throw new MessengerError('not configured', { code: 'not_configured' });
     return c;
   }
 
+  /** { client, serverUrl, apiKey }: of now, or of before while another server is only being tried (ApiClient.hold). */
+  _access() { return (this.apiClient && this.apiClient.held) || this.apiClient || {}; }
+
+  changed() { return new MessengerError('another server or token is set up', { code: 'server_changed' }); }
+
   /** The configured server (origin + token) — changes reset the caches. */
   scope() {
-    const a = this.apiClient || {};
+    const a = this._access();
     // an address that only became https is the same server (ApiClient._toHttps)
     return a.serverUrl && a.apiKey ? `${String(a.scopeUrl || a.serverUrl).replace(/\/+$/, '')}\n${a.apiKey}` : '';
   }

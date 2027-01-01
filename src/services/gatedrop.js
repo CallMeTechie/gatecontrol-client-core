@@ -75,6 +75,7 @@ const { isSafeExternalUrl } = require('../utils/external-url');
 const SC = require('../utils/scan');
 const { unsafeToOpen, visibleName, openForeign, openFolder, markInternet, markedStream } = require('../utils/foreign-file');
 const { userPath } = require('../utils/user-folders');
+const { accountJob } = require('../utils/account-job');
 
 const { GateDropError } = GateDropApi;
 
@@ -658,7 +659,9 @@ class GateDropService extends EventEmitter {
    *   the server; direct transfers and fallbacks continue in the background ('progress').
    *   The job ends with phase 'done' ({ via: 'direct' | 'server' }) or 'error' ({ code }).
    */
-  async send({ files = [], text = null, link = null, note = null, to, job = null } = {}) {
+  send(o) { return accountJob(this.api, () => this._send(o)); }
+
+  async _send({ files = [], text = null, link = null, note = null, to, job = null } = {}) {
     if (!this.available()) throw new GateDropError('GateDrop is not available', { code: 'unavailable' });
     const list = [];
     for (const id of Array.isArray(files) ? files : []) {
@@ -732,7 +735,7 @@ class GateDropService extends EventEmitter {
 
     const direct = list.length ? result.direct : [];
     if (direct.length) {
-      this._job(Promise.allSettled(direct.map((d) => this._sendDirect(d, list, result.id, upload, jobId, total, { local: localOk })))
+      this._job(Promise.allSettled(direct.map((d) => accountJob(this.api, () => this._sendDirect(d, list, result.id, upload, jobId, total, { local: localOk }))))
         .then((outcomes) => {
           this._inbox.delete('sent');
           this.emit('changed', { kind: 'sent' });
@@ -1031,7 +1034,9 @@ class GateDropService extends EventEmitter {
   }
 
   /** A direct transfer to this PC (push: wait for the sender; pull: fetch it). */
-  async receiveDirect(p) {
+  receiveDirect(p) { return accountJob(this.api, () => this._receiveDirect(p)); }
+
+  async _receiveDirect(p) {
     if (!p.items.length && p.itemCount) {
       // The push left the item list out (too long): GET transfers/<id>.
       try {
@@ -1139,7 +1144,9 @@ class GateDropService extends EventEmitter {
    *   GateDrop 1.4: files the virus scan blocks are not loaded (record.blocked); only blocked files → { ok: true,
    *   skipped: 'blocked', blocked } (still being checked: { ok: false, error: 'scan_pending' }, looked at again later)
    */
-  async receiveSend(p, { failToast = true, resume = false } = {}) {
+  receiveSend(p, o) { return accountJob(this.api, () => this._receiveSend(p, o)); }
+
+  async _receiveSend(p, { failToast = true, resume = false } = {}) {
     let send = p.send && (p.send.items.length || p.send.text || p.send.link) ? p.send : null;
     try {
       if (!send) send = await this.api.send(p.sendId);
@@ -1245,7 +1252,7 @@ class GateDropService extends EventEmitter {
     const running = this._inflight.get(id);
     if (running) return running;
     const failToast = toast && !this._failToasted.has(id);
-    const run = this.receiveSend(p, { failToast, resume: true })
+    const run = accountJob(this.api, () => this.receiveSend(p, { failToast, resume: true })
       .catch((err) => ({ ok: false, error: (err && err.code) || 'failed' }))
       .then(async (r) => {
         this._noteReceive(id, r);
@@ -1258,7 +1265,7 @@ class GateDropService extends EventEmitter {
           while (this._failToasted.size > MAX_HANDLED) this._failToasted.delete(this._failToasted.values().next().value);
         }
         return r;
-      })
+      }))
       .finally(() => this._inflight.delete(id));
     this._inflight.set(id, run);
     return run;

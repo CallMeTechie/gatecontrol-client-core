@@ -27,8 +27,8 @@ function sameServer(from, to) {
 function sameOrigin(url, { https = true } = {}) {
   return {
     beforeRedirect(to) {
-      if (!https && isHttpsOf(url, to.href)) throw Object.assign(new Error('the server takes only https'), { code: 'https' });
-      if (!sameServer(url, to.href)) throw Object.assign(new Error('the server redirects to another address'), { code: 'redirected' });
+      if (!https && isHttpsOf(url, to.href)) throw Object.assign(new Error('the server takes only https'), { code: 'https', to: parse(to.href).origin });
+      if (!sameServer(url, to.href)) throw Object.assign(new Error('the server redirects to another address'), { code: 'redirected', to: (parse(to.href) || {}).origin || null });
     },
   };
 }
@@ -38,7 +38,12 @@ function hasCode(err, code) {
   for (let e = err, i = 0; e && i < 5; e = e.cause, i++) if (e.code === code) return true;
   return false;
 }
+/** Where it was sent: an origin, or null. */
+function redirectTarget(err) {
+  for (let e = err, i = 0; e && i < 5; e = e.cause, i++) if (typeof e.to === 'string' && parse(e.to)) return e.to;
+  return null;
+}
 const isRedirected = (err) => hasCode(err, 'redirected');
 const isHttpsOnly = (err) => hasCode(err, 'https');
 
-module.exports = { sameOrigin, sameServer, isHttpsOf, isRedirected, isHttpsOnly };
+module.exports = { sameOrigin, sameServer, isHttpsOf, isRedirected, isHttpsOnly, redirectTarget };

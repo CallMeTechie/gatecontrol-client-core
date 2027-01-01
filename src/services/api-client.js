@@ -13,7 +13,7 @@ const os = require('os');
 const zlib = require('zlib');
 const { getMachineFingerprint } = require('../utils/machine-id');
 const { isSafeExternalUrl } = require('../utils/external-url');
-const { sameOrigin, isRedirected, isHttpsOnly } = require('../utils/same-origin');
+const { sameOrigin, isRedirected, isHttpsOnly, redirectTarget } = require('../utils/same-origin');
 
 // The one-time portal login link must arrive quickly; otherwise the client
 // opens the plain portal URL instead of keeping the user waiting.
@@ -40,6 +40,10 @@ class ApiClient {
     // the address the services know the server by, when it only became https since (_toHttps)
     this.scopeUrl = options.scopeUrl || null;
     this.onHttps = null;
+    this._asksHttps = new WeakMap();
+    this._secured = null; // { from, to }: clients of the same server
+    this.redirectedTo = null;
+    this.onRedirect = null;
     this.configHash = null;
     // Internal DNS from the last config answer: { domain, server }, null
     // (off on the server), or undefined (not known / older server).
@@ -67,11 +71,19 @@ class ApiClient {
   /**
    * Konfiguration aktualisieren
    */
+  /**
+   * While another server is only being tried (server:setup), the plugin services go on with the access of before (`held`, read by
+   * MessengerApi): hold() before configure(), release() once the new one counts or the one before is back.
+   */
+  hold() { this.held = { client: this.client, serverUrl: this.serverUrl, scopeUrl: this.scopeUrl, apiKey: this.apiKey }; }
+
+  release() { this.held = null; }
+
   configure(url, apiKey, peerId = null) {
     this.serverUrl = url;
     this.apiKey = apiKey;
     this.scopeUrl = null;
-    this._https = null;
+    this.redirectedTo = null;
     if (peerId) this.peerId = peerId;
     this._createClient();
   }
@@ -118,7 +130,7 @@ class ApiClient {
     // Response Interceptor für Logging
     const { client, serverUrl, apiKey } = this;
     this.client.interceptors.response.use(
-      (res) => res,
+      (res) => { this._noteRedirect(client, null); return res; },
       async (err) => {
         if (isHttpsOnly(err) && err.config) {
           const url = await this._toHttps(client, serverUrl, apiKey);
@@ -128,7 +140,11 @@ class ApiClient {
           }
           err = Object.assign(new Error('redirected', { cause: err }), { code: 'redirected', config: err.config });
         }
-        if (isRedirected(err)) err = Object.assign(new Error('the server redirects to another address', { cause: err }), { code: 'redirected', config: err.config });
+        if (isRedirected(err)) {
+          const to = redirectTarget(err);
+          err = Object.assign(new Error('the server redirects to another address', { cause: err }), { code: 'redirected', config: err.config });
+          this._noteRedirect(client, to);
+        } else if (err.response) this._noteRedirect(client, null);
         if (err.response) {
           this.log.warn(`API ${err.response.status}: ${err.config?.url}`);
         } else {
@@ -145,32 +161,40 @@ class ApiClient {
    * server as before (scopeUrl). onHttps({ url, before }): for the app to remember it.
    */
   _toHttps(client, before, apiKey) {
+    if (this._asksHttps.has(client)) return this._asksHttps.get(client);
     const url = before.replace(/^http:/i, 'https:').replace(/\/+$/, '');
-    this._https = this._https && this._https.client === client ? this._https : { client, url: null };
-    const mine = this._https;
-    mine.url = mine.url || (async () => {
+    const run = (async () => {
       try {
         const { data } = await axios.get(`${url}/api/v1/client/ping`, { timeout: 15000, maxRedirects: 0, headers: this._headersOf(apiKey) });
         if (!data || data.ok !== true) throw new Error('no answer of GateControl');
       } catch (err) {
         this.log.warn(`The server redirects to https, but does not answer there: ${err.message}`);
-        mine.url = null;
+        this._asksHttps.delete(client); // asked again with the next request
         return null;
       }
       if (this.client === client) {
         this.scopeUrl = this.scopeUrl || before;
         this.serverUrl = url;
         this._createClient();
+        this._secured = { from: client, to: this.client };
         this.log.info('The server is asked over https from now on');
         try { this.onHttps?.({ url, before: this.scopeUrl }); } catch (err) { this.log.warn(`The new address was not stored: ${err.message}`); }
       }
       return url;
     })();
-    return mine.url;
+    this._asksHttps.set(client, run);
+    return run;
   }
 
-  /** Is this (earlier) client still one of the server of now? */
-  _sameServer(client) { return this.client === client || (!!this._https && this._https.client === client); }
+  /** Is this (earlier) client still one of the server of now? Also when that one only became https meanwhile. */
+  _sameServer(client) { return this.client === client || (!!this._secured && this._secured.from === client && this._secured.to === this.client); }
+
+  /** Where the server of now sends the app although it does not follow (an origin), null: nowhere. onRedirect(origin | null). */
+  _noteRedirect(client, to) {
+    if (!this._sameServer(client) || this.redirectedTo === to) return;
+    this.redirectedTo = to;
+    try { this.onRedirect?.(to); } catch (err) { this.log.warn(`onRedirect: ${err.message}`); }
+  }
 
   /**
    * Server-Erreichbarkeit prüfen
@@ -191,13 +215,15 @@ class ApiClient {
     const hostname = os.hostname();
     const platform = `${os.platform()} ${os.release()}`;
 
-    const { data } = await this.client.post('/api/v1/client/register', {
+    const asked = this.client;
+    const { data } = await asked.post('/api/v1/client/register', {
       hostname,
       platform,
       clientVersion: this.clientVersion,
       peerId: this.peerId || null,
     });
 
+    if (!this._sameServer(asked)) throw new Error('The server was changed meanwhile');
     this.peerId = data.peerId;
     this.configHash = data.hash || null;
     this.log.info(`Registered as peer: ${data.peerId}`);

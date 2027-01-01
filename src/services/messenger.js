@@ -64,6 +64,7 @@
  * userIds }), 'unread' (total), 'outbox' ({ conversationId }),
  * 'read-local' ({ conversationId, upTo }) read on this device,
  * 'read-self' ({ conversationId, lastReadId }) read on another device,
+ * 'dropped' ({ count }: messages not sent when another server or token was set up; they are gone),
  * 'send-failed' ({ conversationId, clientId, error, source }),
  * 'feed' (status feed of 1.4.0), 'lists' (custom chat filters),
  * 'reminders' (own "remind me" list changed),
@@ -88,6 +89,7 @@ const {
 } = require('../utils/messenger');
 const { savedOf: driveSavedOf } = require('../utils/drive');
 const SC = require('../utils/scan');
+const { accountJob } = require('../utils/account-job');
 
 const { MessengerError } = MessengerApi;
 // Messenger 1.22: the levels of „Wer sieht dein Bild?“ in GateControl's profile
@@ -227,6 +229,7 @@ class MessengerService extends EventEmitter {
       this.emit('send-failed', { conversationId: entry.conversationId, clientId: entry.clientId, error, source: entry.body && entry.body.source, ...(entry.finding ? { finding: entry.finding } : {}) });
       this.emit('messages', { conversationId: entry.conversationId, reason: 'outbox' });
     });
+    this.outbox.on('dropped', (e) => this.emit('dropped', e));
     this.outbox.on('change', ({ conversationId }) => {
       this.emit('outbox', { conversationId });
       this.emit('messages', { conversationId, reason: 'outbox' });
@@ -2989,5 +2992,11 @@ MessengerService.DEFAULT_TIMING = DEFAULT_TIMING;
 MessengerService.CACHE_KEY = CACHE_KEY;
 MessengerService.HINT_KEY = HINT_KEY;
 MessengerService.KINDS = KINDS;
+
+// What takes several requests (upload a picture, then use it) stays with the access it began with.
+for (const name of ['createConversation', 'updateConversation', 'createStory', 'archive', 'pickPlaces']) {
+  const call = MessengerService.prototype[name];
+  MessengerService.prototype[name] = function several(...args) { return accountJob(this.api, () => call.apply(this, args)); };
+}
 
 module.exports = MessengerService;

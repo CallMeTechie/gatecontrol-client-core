@@ -209,6 +209,18 @@ describe('MessengerService – messages and live events', () => {
     await waitFor(() => m.listConversations().length === 2, 3000, 'second chat by polling');
   });
 
+  it('polls without the push stream: a chat of the same millisecond as the last answer', async () => {
+    let now = Date.now();
+    const { srv, m } = await setup({ push: false, srvOpts: { now: () => now } });
+    srv.addConv();
+    m.start();
+    m.setViewOpen(true);
+    await waitFor(() => m.listConversations().length === 1);
+    srv.addConv({ kind: 'group', members: [7, 8, 9], title: 'Familie' });
+    now += 5;
+    await waitFor(() => m.listConversations().length === 2, 3000, 'second chat by polling');
+  });
+
   it('edit, delete, react, older pages, search, people, groups, prefs', async () => {
     const { srv, m } = await setup({ push: false });
     const id = srv.addConv();
