@@ -6,6 +6,7 @@
  *   adminDir('GateControl Pro Update')   C:\Program Files\GateControl Pro Update, made with its rights when it is not there
  *   personDir('GateControl Pro Tresor')  a folder in such a folder that only the person signed in may read (and administrators);
  *                                        { make: false }: null when there is none yet
+ *   openedDir('GateControl Pro Dateien', temp)   `temp`, or such a folder when the app runs as another Windows user
  *   hold(file)                           → release(): until then nobody can write to the file, replace or delete it
  *
  * In „Program Files“ only administrators can make a folder. The rights are given with the call that makes it, there is no
@@ -126,6 +127,18 @@ function personDir(name, { make = true, platform = process.platform, sid = null,
   return dir;
 }
 
+/**
+ * Where copies lie that the person opens from the app: the temp folder `temp`, as ever. When the app runs as another Windows
+ * user (the password of another account at the question of Windows), the person could not read them there: then a folder of
+ * their own as personDir(name). When that cannot be had it stays the temp folder, and opening says that it did not work.
+ */
+function openedDir(name, temp, { runAs = () => require('./session-user').runAs(), log = null, ...more } = {}) {
+  let other = false;
+  try { other = runAs().differs === true; } catch { /* not known */ }
+  if (!other) return temp;
+  try { return personDir(name, more) || temp; } catch (err) { log?.warn(`Folder for opened files: ${err.message}`); return temp; }
+}
+
 /** → release(). Throws when the file cannot be held (somebody has it open for writing). */
 function hold(file, { platform = process.platform, api = null } = {}) {
   if (platform !== 'win32') return () => {};
@@ -134,4 +147,4 @@ function hold(file, { platform = process.platform, api = null } = {}) {
   return release;
 }
 
-module.exports = { adminDir, personDir, hold, isOurs, RIGHTS };
+module.exports = { adminDir, personDir, openedDir, hold, isOurs, RIGHTS };

@@ -1,79 +1,93 @@
 'use strict';
 
-// "Im Ordner anzeigen" (utils/reveal.js): on Windows explorer.exe /select,<file> — the elevated app's
-// shell.showItemInFolder() can do nothing —, showItemInFolder only as the fallback; runAs (utils/session-user.js):
-// does the app run as another Windows user than the one signed in?
+// Opening and showing files and links (utils/reveal.js, utils/desktop-open.js): on Windows the desktop of the person does it;
+// runAs (utils/session-user.js): does the app run as another Windows user than the one signed in?
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const EventEmitter = require('node:events');
+const fs = require('node:fs');
+const path = require('node:path');
 const { revealItem, explorerShell } = require('../src/utils/reveal');
+const { openOnDesktop } = require('../src/utils/desktop-open');
 const { runAs } = require('../src/utils/session-user');
 const { systemExe } = require('../src/utils/windows-paths');
 
-function fakeSpawn({ fail = false } = {}) {
-  const calls = [];
-  const spawn = (cmd, args, opts) => {
-    const child = new EventEmitter();
-    child.unref = () => { child.unrefed = true; };
-    calls.push({ cmd, args, opts, child });
-    if (fail) setImmediate(() => child.emit('error', Object.assign(new Error('nope'), { code: 'ENOENT' })));
-    return child;
+const there = { statSync: (f) => { if (f.includes('missing')) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return { isDirectory: () => f.endsWith('Ordner') }; } };
+
+describe('explorerShell: files, folders and links through the desktop of the person', () => {
+  const make = (more = {}) => {
+    const calls = [];
+    const electron = { calls: [], openPath: async (p) => { electron.calls.push(p); return ''; }, openExternal: async (p) => { electron.calls.push(p); }, showItemInFolder: (p) => { electron.calls.push(p); }, beep() { return this === electron; } };
+    const shell = explorerShell(electron, { platform: 'win32', io: there, open: async (...a) => { calls.push(a); }, ...more });
+    return { calls, electron, shell };
   };
-  spawn.calls = calls;
-  return spawn;
-}
 
-describe('revealItem / explorerShell', () => {
-  it('Windows: explorer.exe /select, with the path (spaces kept for Node to quote), detached', () => {
-    const shown = [];
-    const spawn = fakeSpawn();
-    const ok = revealItem({ showItemInFolder: (p) => shown.push(p) }, 'C:\\Users\\Max Muster\\Downloads\\GateControl\\IMG 1.jpg', { platform: 'win32', spawn });
-    assert.equal(ok, true);
-    assert.equal(spawn.calls.length, 1);
-    assert.equal(spawn.calls[0].cmd, systemExe('explorer.exe'));
-    assert.deepEqual(spawn.calls[0].args, ['/select,"C:\\Users\\Max Muster\\Downloads\\GateControl\\IMG 1.jpg"']);
-    assert.equal(spawn.calls[0].opts.windowsVerbatimArguments, true);
-    assert.equal(spawn.calls[0].opts.detached, true);
-    assert.equal(spawn.calls[0].child.unrefed, true);
-    assert.deepEqual(shown, []);
+  it('a file, a folder, one without an ending; what is not there or no path is not handed on', async () => {
+    const { calls, electron, shell } = make();
+    for (const p of ['C:\\Users\\Max Muster\\a, b & %TEMP%.pdf', 'C:\\x\\Ordner', 'C:\\x\\README', '\\\\nas\\share\\a.txt']) assert.equal(await shell.openPath(p), '');
+    assert.deepEqual(calls.map((c) => c[0]), ['C:\\Users\\Max Muster\\a, b & %TEMP%.pdf', 'C:\\x\\Ordner', 'C:\\x\\README.', '\\\\nas\\share\\a.txt']);
+    for (const p of ['C:\\missing.txt', 'a.txt', '', null, 'shell:startup', 'https://example.com', 'C:\\a".txt', '\\\\?\\C:\\a.txt', '\\\\.\\pipe\\x']) assert.notEqual(await shell.openPath(p), '', String(p));
+    assert.equal(calls.length, 4);
+    assert.deepEqual(electron.calls, [], 'never Electron itself');
   });
 
-  it('Windows: a comma in the path would end it for explorer.exe: one argument in quotes', () => {
-    const spawn = fakeSpawn();
-    revealItem({}, 'C:\\Users\\Max Muster\\Downloads\\a,b.txt', { platform: 'win32', spawn });
-    assert.deepEqual(spawn.calls[0].args, ['/select,"C:\\Users\\Max Muster\\Downloads\\a,b.txt"']);
-    assert.equal(spawn.calls[0].opts.windowsVerbatimArguments, true);
+  it('links: http(s), tel, three pages of the settings; nothing else', async () => {
+    const { calls, electron, shell } = make();
+    const good = ['https://example.com/a?b=c&d=%20', 'http://192.0.2.1:8080/', 'tel:+4915100000000', 'ms-settings:signinoptions'];
+    for (const u of good) await shell.openExternal(u);
+    assert.deepEqual(calls.map((c) => c[0]), good);
+    for (const u of ['file:///C:/Windows/System32/calc.exe', 'C:\\Windows\\System32\\calc.exe', 'ms-settings:windowsupdate', 'ms-msdt:/id', 'javascript:1', 'mailto:a@example.com', 'tel:1" /x', 'vlc://x', '', null]) {
+      await assert.rejects(shell.openExternal(u), (e) => e.code === 'refused', String(u));
+    }
+    assert.equal(calls.length, good.length);
+    assert.deepEqual(electron.calls, []);
   });
 
-  it('explorer.exe cannot be started: showItemInFolder; other systems and relative paths: showItemInFolder', async () => {
-    const shown = [];
-    const shell = { showItemInFolder: (p) => shown.push(p) };
-    const spawn = fakeSpawn({ fail: true });
-    revealItem(shell, 'C:\\logs\\main.log', { platform: 'win32', spawn, log: { warn() {} } });
+  it('shown in its folder: explorer.exe of Windows, the path in quotation marks', async () => {
+    const { calls, electron, shell } = make();
+    shell.showItemInFolder('C:\\Users\\Max Muster\\Downloads\\a,b.txt');
     await new Promise((r) => setImmediate(r));
-    assert.deepEqual(shown, ['C:\\logs\\main.log']);
-    const spawn2 = fakeSpawn();
-    revealItem(shell, '/home/x/main.log', { platform: 'linux', spawn: spawn2 });
-    revealItem(shell, 'main.log', { platform: 'win32', spawn: spawn2 });
-    assert.equal(spawn2.calls.length, 0);
-    assert.deepEqual(shown.slice(1), ['/home/x/main.log', 'main.log']);
-    assert.equal(revealItem(shell, '', { platform: 'win32', spawn: spawn2 }), false);
+    assert.deepEqual(calls, [[systemExe('explorer.exe'), { args: '/select,"C:\\Users\\Max Muster\\Downloads\\a,b.txt"' }]]);
+    await assert.rejects(revealItem('main.log', { open: async () => {} }));
+    await assert.rejects(revealItem('C:\\a" /x', { open: async () => {} }));
+    assert.deepEqual(electron.calls, []);
   });
 
-  it('explorerShell: showItemInFolder goes through revealItem, the rest is Electron\'s own', async () => {
-    const shown = [];
-    const opened = [];
-    const electronShell = { showItemInFolder: (p) => shown.push(p), openPath: async function (p) { opened.push([this === electronShell, p]); return ''; }, beepCount: 3 };
-    const spawn = fakeSpawn();
-    const s = explorerShell(electronShell, { platform: 'win32', spawn });
-    s.showItemInFolder('C:\\a\\b.txt');
-    assert.deepEqual(spawn.calls[0].args, ['/select,"C:\\a\\b.txt"']);
-    assert.deepEqual(shown, []);
-    assert.equal(await s.openPath('C:\\a'), '');
-    assert.deepEqual(opened, [[true, 'C:\\a']]);
-    assert.equal(s.beepCount, 3);
+  it('the desktop does not do it: said, and no other way is taken', async () => {
+    const errors = [];
+    const { electron, shell } = make({ open: async () => { throw Object.assign(new Error('no desktop'), { code: 'no_desktop' }); }, onError: (e) => errors.push(e.code) });
+    assert.equal(await shell.openPath('C:\\a.txt'), 'no desktop');
+    await assert.rejects(shell.openExternal('https://example.com'), (e) => e.code === 'no_desktop');
+    shell.showItemInFolder('C:\\a.txt');
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual([errors, electron.calls], [['no_desktop'], []]);
+  });
+
+  it('the rest is Electron\'s own; other systems: all of it', () => {
+    const { electron, shell } = make();
+    assert.equal(shell.beep(), true);
+    assert.equal(explorerShell(electron, { platform: 'linux' }), electron);
     assert.equal(explorerShell(null), null);
+  });
+
+  it('openOnDesktop does not wait for ever, and has one kind of error', async () => {
+    const start = Date.now();
+    await assert.rejects(openOnDesktop('C:\\a', { limitMs: 30, run: () => new Promise(() => {}) }), (e) => e.code === 'timeout');
+    assert.ok(Date.now() - start < 1000);
+    await assert.rejects(openOnDesktop('C:\\a', { run: () => { throw new Error('koffi'); } }), (e) => e.code === 'failed');
+    for (const bad of ['', null, 'a\0b']) await assert.rejects(openOnDesktop(bad, { run: async () => {} }), (e) => e.code === 'failed');
+    const got = [];
+    await openOnDesktop('x', { args: 'y', run: async (...a) => { got.push(a); } });
+    assert.deepEqual(got, [['x', 'y']]);
+  });
+
+  it('nobody in the core uses Electron\'s shell itself', () => {
+    const src = path.join(__dirname, '..', 'src');
+    const found = fs.readdirSync(src, { recursive: true }).map(String).filter((f) => f.endsWith('.js')).filter((f) => {
+      const code = fs.readFileSync(path.join(src, f), 'utf8').replace(/^\s*(?:\*|\/\/|\/\*).*$/gm, '');
+      return /require\(['"]electron['"]\)\.shell|\bshell\b[^;=]*\}\s*=\s*require\(['"]electron['"]\)/.test(code);
+    }).map((f) => f.split(path.sep).join('/'));
+    assert.deepEqual(found, ['system/updater.js'], 'the installer of an update needs the rights of the app');
   });
 });
 
