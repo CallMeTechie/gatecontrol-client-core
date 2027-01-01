@@ -71,8 +71,12 @@ function execute(target, args) {
   const string = (s) => { const b = w.alloc(s); if (!b) throw fault('failed', 'memory'); return b; };
 
   const windows = take('ShellWindows', (out) => w.create(guid(CLSID_ShellWindows), null, CLSCTX_LOCAL_SERVER, guid(IID_IShellWindows), out));
-  let desktop;
-  try { desktop = take('desktop', (out) => w.call(windows, 15, w.P.find, int(0), empty(), SWC_DESKTOP, [0], SWFO_NEEDDISPATCH, out)); } catch (err) { throw fault('no_desktop', err.message); }
+  // an Explorer that has just started (again) is not listed at once
+  let desktop = null;
+  for (let n = 0; !desktop; n++) {
+    if (n > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    try { desktop = take('desktop', (out) => w.call(windows, 15, w.P.find, int(0), empty(), SWC_DESKTOP, [0], SWFO_NEEDDISPATCH, out)); } catch (err) { if (n >= 10) throw fault('no_desktop', err.message); }
+  }
   const browser = take('QueryService', (out) => w.call(as(desktop, IID_IServiceProvider), 3, w.P.service, guid(SID_STopLevelBrowser), guid(IID_IShellBrowser), out));
   const view = take('QueryActiveShellView', (out) => w.call(browser, 15, w.P.get, out));
   const background = take('GetItemObject', (out) => w.call(view, 15, w.P.item, 0, guid(IID_IDispatch), out));
