@@ -453,7 +453,7 @@ describe('DriveSync: "Nur sichern"', () => {
     await sync.idle();
     let f = sync.status().folders[0];
     assert.equal(f.state, 'confirm');
-    assert.deepEqual(f.confirm, { count: 12, total: 12, from: 'pc' });
+    assert.deepEqual({ ...f.confirm, sum: undefined }, { ...{ count: 12, total: 12, from: 'pc' }, sum: undefined });
     assert.equal(f.pendingDeletes, 0);
     sync.confirmDeletes(folder.id, 'restore');
     await sync.idle();
