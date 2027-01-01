@@ -86,11 +86,15 @@ function vaultPlace({ vaultDir = null, tempDir }, name) {
   };
 }
 
-/** What versions before had in the temp folder, when it has another place now. */
-function removeOld({ vaultDir = null, tempDir }, names) {
-  if (!vaultDir) return;
-  const t = tempDir();
-  for (const name of names) removeTree(path.dirname(t), [path.basename(t), name]);
+/** Where opened files lie now and lay before (`oldTempDirs`: the temp folder itself, when they are elsewhere now), each once. */
+function tempDirs({ tempDir, oldTempDirs = null }) {
+  return [...new Set([tempDir(), ...(oldTempDirs ? oldTempDirs() : [])])];
 }
 
-module.exports = { OpenedCopies, vaultPlace, removeOld };
+/** What versions before had in the temp folder, when it has another place now. */
+function removeOld({ vaultDir = null, tempDir, oldTempDirs = null }, names) {
+  if (!vaultDir) return;
+  for (const t of tempDirs({ tempDir, oldTempDirs })) for (const name of names) removeTree(path.dirname(t), [path.basename(t), name]);
+}
+
+module.exports = { OpenedCopies, vaultPlace, tempDirs, removeOld };

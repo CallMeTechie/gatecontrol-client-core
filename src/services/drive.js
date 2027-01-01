@@ -234,6 +234,7 @@ class DriveService extends EventEmitter {
    * @param {object} [opts.dialog] - Electron dialog (pick files, save as)
    * @param {Function} [opts.getMainWindow]
    * @param {() => string} [opts.tempDir] - folder for opened files (%TEMP%\gatecontrol-drive)
+   * @param {() => string[]} [opts.oldTempDirs] - where versions before had them
    * @param {(o: { make: boolean }) => string|null} [opts.vaultDir] - folder for what comes out of vaults, only the app may change
    *   it (utils/admin-dir.js personDir); without one it is the temp folder
    * @param {(key: string, name?: string) => string|undefined} [opts.dialogPath] - where the dialogs start
@@ -257,7 +258,7 @@ class DriveService extends EventEmitter {
    */
   constructor({
     apiClient, log, api = null, store = null, shell = null, dialog = null, getMainWindow = null,
-    tempDir = null, vaultDir = null, getLang = null, pushClient = null, timing = {}, now = Date.now, allowedHosts = null, readPdfText = null,
+    tempDir = null, oldTempDirs = null, vaultDir = null, getLang = null, pushClient = null, timing = {}, now = Date.now, allowedHosts = null, readPdfText = null,
     protect = null, notificationCenter = null, deviceName = null, consent, powerMonitor = null, ocr = null,
     dialogPath = defaultDialogPath,
   } = {}) {
@@ -294,6 +295,7 @@ class DriveService extends EventEmitter {
     this.vault = new DriveVault({ api: this.api, store, protect, scope: () => this._scopeNow(), deviceName, log: this.log, now, isUnlocked: () => this.vaultLock.isUnlocked() });
     // the decrypted copies opened with another program; those of a vault go when it is deleted (Drive 1.35)
     this.vaultDir = typeof vaultDir === 'function' ? vaultDir : null;
+    this.oldTempDirs = typeof oldTempDirs === 'function' ? oldTempDirs : null;
     this.vaultCopies = new OpenedCopies({ place: vaultPlace(this, 'vault'), keepMs: VAULT_OPEN_KEEP_MS });
     this._vaultLocks = 0;           // how often they were locked: what was under way before ends
     // Drive plugin 1.22: the viewer of vault files — ciphertext on the disk, plaintext only in memory (gcvault:)
