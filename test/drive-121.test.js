@@ -8,6 +8,7 @@
 
 const { describe, it, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { PassThrough } = require('node:stream');
 const Module = require('node:module');
 
 const realResolve = Module._resolveFilename;
@@ -148,6 +149,34 @@ describe('Drive 1.21: the viewer streams over gcdrive:', () => {
     for (let i = 0; i < 41; i++) urls.push((await stream.open(v.id)).url);
     assert.equal((await stream.handleProtocol(req(urls[0]))).status, 404, 'the oldest went');
     assert.equal((await stream.handleProtocol(req(urls[40], { Range: 'bytes=0-0' }))).status, 206);
+  });
+
+  it('another access: what runs ends at once; the address goes on for the same person only', async () => {
+    for (const [what, change, status] of [
+      ['the same person', () => {}, 206],
+      ['somebody else', (srv) => { srv.state.meId = 3; }, 404],
+      ['not certain', (srv) => { srv.state.meName = 'Anna'; }, 404],
+      ['not known', (srv) => { srv.state.pingFails = true; }, 404],
+    ]) {
+      const { srv, svc, stream } = await setup();
+      srv.state.tokens = ['gc_token', 'gc_b'];
+      const v = srv.mutate.photo(1, 'Film.mp4', { content: VIDEO, mime: 'video/mp4' });
+      const r = await stream.open(v.id);
+      const api = svc.api.http.apiClient;
+      const { client } = api;
+      const request = client.request.bind(client);
+      let body = null;
+      client.request = async (o) => { const res = await request(o); if (o.responseType === 'stream') { body = new PassThrough(); body.write('begin'); res.data.destroy(); res.data = body; } return res; };
+      const running = await stream.handleProtocol(req(r.url));
+      const reader = running.body.getReader();
+      assert.ok((await reader.read()).value.length);
+      change(srv);
+      api.configure(srv.url, 'gc_b');
+      stream.resetForNewServer();
+      await assert.rejects(async () => { for (;;) if ((await reader.read()).done) return; });
+      assert.equal(body.destroyed, true);
+      assert.equal((await stream.handleProtocol(req(r.url, { Range: 'bytes=0-3' }))).status, status, what);
+    }
   });
 
   it('IPC drive:stream / drive:stream:end; without the service "unsupported"; exported by the core', async () => {

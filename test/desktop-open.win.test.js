@@ -36,6 +36,12 @@ describe('openOnDesktop', { skip: process.platform === 'win32' && process.env.GC
 
   before(async () => {
     first = desktop();
+    // like-a-pc.ps1 has started it; when the Explorer has ended by itself since, nobody starts it again there: once, as at a sign-in
+    if (first === '0' && process.env.GC_ORDINARY === '1') {
+      console.log('the Explorer has ended by itself: started again');
+      execFileSync('pwsh', ['-NoProfile', '-File', path.join(__dirname, 'fixtures', 'as-person.ps1')], { timeout: 60000, env: { ...process.env, GC_FILE: path.join(process.env.SystemRoot, 'explorer.exe'), GC_ARGS: '' } });
+      for (const end = Date.now() + 60000; first === '0' && Date.now() < end;) { await new Promise((r) => { setTimeout(r, 2000); }); first = desktop(); }
+    }
     assert.notEqual(first, '0', 'there is a desktop');
     // the one of like-a-pc.ps1 has started a moment ago: until it answers, 90 s at most
     const start = Date.now();

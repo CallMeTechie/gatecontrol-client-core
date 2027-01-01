@@ -191,7 +191,7 @@ async function gatedropServer({ plugin = true, version = '1.0.0', targets = null
     const url = new URL(req.url, 'http://x');
     const p = url.pathname;
     state.requests.push({ method: req.method, path: p, query: Object.fromEntries(url.searchParams) });
-    if (req.headers['x-api-token'] !== 'gc_token') return json(res, 401, { error: 'unauthorized' });
+    if (!(state.tokens || ['gc_token']).includes(req.headers['x-api-token'])) return json(res, 401, { error: 'unauthorized' });
 
     if (req.method === 'GET' && p === '/api/v1/client/plugins') {
       return json(res, 200, { plugins: state.plugin ? [{ id: PLUGIN, version, tab: null }] : [{ id: 'gatecontrol-messenger', version: '1.8.0' }] });

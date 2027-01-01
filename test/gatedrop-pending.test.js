@@ -10,6 +10,7 @@
 
 const { describe, it, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { PassThrough } = require('node:stream');
 const EventEmitter = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -321,5 +322,48 @@ describe('GateDrop pending – entries', () => {
     assert.match(xml, /Kopieren/);
     assert.deepEqual(files(downloads), []);
     assert.deepEqual(srv.state.opened, [send.id]);
+  });
+
+  it('another access while files are loading: what is half there goes; loaded again for the same person, said once for another', async () => {
+    for (const [who, then] of [[{ id: 2, name: 'Marc' }, 'again'], [{ id: 3, name: 'Kim' }, 'said'], [null, 'said']]) {
+      FakeNotification.shown = [];
+      const srv = await gatedropServer();
+      cleanup.push(() => srv.close());
+      const { svc, downloads } = await setup(srv);
+      const api = svc.api.http.apiClient;
+      let person = { id: 2, name: 'Marc' };
+      const wrap = (half) => {
+        const { client } = api;
+        const request = client.request.bind(client);
+        client.request = async (o) => {
+          if (/client\/me\/profile$/.test(o.url)) { if (!person) throw Object.assign(new Error('x'), { response: { status: 404, data: {} } }); return { status: 200, data: { ok: true, user: person } }; }
+          const res = await request(o);
+          if (half && o.responseType === 'stream') { const d = new PassThrough(); d.write('e'); res.data.destroy(); res.data = d; }
+          return res;
+        };
+      };
+      api.installationAsked = true;
+      wrap(true);
+      const s = threeFiles(srv);
+      const run = svc._receiveOnce({ kind: 'send', sendId: s.id, from: OWN_PIXEL });
+      await until(() => svc.api._running.size === 1);
+      await wait(20); // the first bytes are there
+      person = who;
+      srv.state.tokens = ['gc_token', 'gc_b'];
+      api.configure(srv.url, 'gc_b');
+      api.installationAsked = true;
+      wrap(false);
+      const reset = svc.resetForNewServer();
+      assert.deepEqual([(await run).error, files(downloads)], ['server_changed', []]);
+      await reset;
+      if (then === 'again') {
+        await svc.pollPending();
+        await until(() => files(downloads).length === 3);
+      } else {
+        await until(() => FakeNotification.shown.length === 1);
+      }
+      const texts = FakeNotification.shown.map((n) => n.opts.toastXml).filter((x) => /nicht fertig geladen|had not finished/.test(x));
+      assert.deepEqual([then, texts.length], [then, then === 'said' ? 1 : 0]);
+    }
   });
 });

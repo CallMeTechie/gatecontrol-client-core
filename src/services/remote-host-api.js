@@ -25,7 +25,7 @@
 
 const crypto = require('crypto');
 const MessengerApi = require('./messenger-api');
-const { knowInstallation, ownerOf } = require('../utils/account-job');
+const { personOf } = require('../utils/account-job');
 
 const { MessengerError: RemoteHostError } = MessengerApi;
 
@@ -57,11 +57,7 @@ class RemoteHostApi {
   }
 
   /** Who is signed in with it (account-job.js ownerOf), or null: GateControl's own profile, no plugin needed. */
-  async person() {
-    await knowInstallation(this.http);
-    const r = await this.http._call('GET', '/api/v1/client/me/profile');
-    return ownerOf(this.http, r && r.user);
-  }
+  person() { return personOf(this.http); }
 
   register(body) { return this._api('POST', 'host/register', body); }
   state(body) { return this._api('POST', 'host/state', body); }

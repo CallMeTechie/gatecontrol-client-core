@@ -88,6 +88,7 @@ class CamerasService extends EventEmitter {
 
     this._state = { state: 'unknown', reason: null, version: null, checkedAt: null, count: 0, minGatecontrol: null };
     this._list = null;         // { at, data } of GET cameras/home
+    this._running = new Set(); // what is being answered: { end() }
     this._clips = new Map();   // `${id}|${day}` → { at, data }
     this._inflight = new Map();
     this._toastFiles = [];
@@ -134,6 +135,7 @@ class CamerasService extends EventEmitter {
 
   /** server:setup: the old server's answers and state are dropped, the new one is asked. */
   resetForNewServer() {
+    for (const r of [...this._running]) r.end(); // pictures and videos of the access before
     this._list = null;
     this._clips.clear();
     this._inflight = new Map();
@@ -396,6 +398,8 @@ class CamerasService extends EventEmitter {
     const range = target.file === 'clip.mp4' ? cam.rangeOf(headerOf(request, 'range')) : null;
     if (range) headers.Range = range;
     const ctrl = new AbortController();
+    const run = { end: () => ctrl.abort() };
+    this._running.add(run);
     const startTimer = setTimeout(() => ctrl.abort(), this.timing.mediaHeaderMs);
     let res;
     try {
@@ -405,10 +409,13 @@ class CamerasService extends EventEmitter {
       });
     } catch (err) {
       clearTimeout(startTimer);
+      this._running.delete(run);
       this.log.debug(`Camera media failed: ${(err && (err.code || err.message)) || 'error'}`);
       return plain(502);
     }
     clearTimeout(startTimer);
+    run.end = () => res.data.destroy(new Error('another server or token is set up'));
+    res.data.once('close', () => this._running.delete(run));
     const status = res.status;
     if (status !== 200 && status !== 206) {
       try { res.data.destroy(); } catch { /* ignore */ }

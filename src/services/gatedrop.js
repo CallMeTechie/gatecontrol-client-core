@@ -75,7 +75,7 @@ const { isSafeExternalUrl } = require('../utils/external-url');
 const SC = require('../utils/scan');
 const { unsafeToOpen, visibleName, openForeign, openFolder, markInternet, markedStream } = require('../utils/foreign-file');
 const { userPath } = require('../utils/user-folders');
-const { accountJob, sharedCheck } = require('../utils/account-job');
+const { accountJob, accountChanged, personOf, sharedCheck, whose } = require('../utils/account-job');
 
 const { GateDropError } = GateDropApi;
 
@@ -207,6 +207,7 @@ class GateDropService extends EventEmitter {
     this._seen = new Set();      // handled direct transfers (replays)
     this._handled = null;        // Set of handled send ids (store `gatedropHandled`), loaded on first use
     this._inflight = new Map();  // send id → Promise of its running download (push and poll share it)
+    this._person = null; // who is signed in, once something was loaded (account-job.js personOf)
     this._failToasted = new Set(); // sends whose failure was already shown (a poll retries quietly)
     this._receiveErrors = new Map(); // send id → why its automatic download failed (the page shows it, inbox())
     this._acked = new Set();     // sends acknowledged (POST opened) in this session
@@ -286,6 +287,7 @@ class GateDropService extends EventEmitter {
 
   /** server:setup: caches and state of the old server are dropped. */
   resetForNewServer() {
+    this._endDownloads();
     this._targets = null;
     this._inbox.clear();
     this._retry = 0;
@@ -297,6 +299,30 @@ class GateDropService extends EventEmitter {
     this._setState({ state: 'unknown', reason: null, version: null, checkedAt: null });
     if (this._started) return this.check().catch(() => this.status());
     return Promise.resolve(this.status());
+  }
+
+  /**
+   * Downloads on their way end, what is there of them goes. The same person gets them again with the next look for what
+   * waits (pollPending); else it is said once how many there were.
+   */
+  _endDownloads() {
+    const was = this._person;
+    this._person = null;
+    const count = typeof this.api.endDownloads === 'function' ? this.api.endDownloads() : 0;
+    if (!count) return;
+    const scope = this.api.scope();
+    this._job((async () => {
+      const now = await accountJob(this.api, () => personOf(this.api), { scope, anew: true }).catch(() => null);
+      if (whose(was, now) === 'same') return;
+      this._showToast({ title: t('gatedrop.toast.failed'), body: t(count === 1 ? 'gatedrop.toast.endedOne' : 'gatedrop.toast.ended', { n: count }), buttons: [], context: { tab: 'received', sendId: null } });
+    })());
+  }
+
+  /** Whose downloads these are (_endDownloads). */
+  async _whoAmI() {
+    if (this._person) return;
+    const now = await personOf(this.api).catch(() => null);
+    if (now) this._person = now;
   }
 
   /** Wait for background work (direct transfers, downloads) — tests and shutdown. */
@@ -1155,6 +1181,7 @@ class GateDropService extends EventEmitter {
       if (failToast) this._toastFailed(p.from, { quiet: p.quiet === true });
       return { ok: false, error: err.code || 'failed' };
     }
+    await this._whoAmI();
     const from = send.from || p.from;
     const prior = resume ? this._savedList().find((r) => r.sendId === send.id) || null : null;
     const have = prior ? prior.files.filter((f) => Number.isSafeInteger(f.index) && this._exists(f.path)) : [];
@@ -1166,6 +1193,7 @@ class GateDropService extends EventEmitter {
     // GateDrop 1.4: files the host's virus scan blocks are not loaded; one still being checked is looked at again
     const blocked = send.items.filter((it) => SC.isBlocked(it.scan)).map((it) => ({ index: it.index, name: it.name, scan: it.scan }));
     for (const it of send.items) {
+      if (accountChanged(this.api)) break;
       if (!it.mediaId || !it.available) continue; // local on the sender's device / removed / blocked
       if (haveIdx.has(it.index)) continue; // saved by an earlier attempt
       let target = null;
@@ -1181,6 +1209,11 @@ class GateDropService extends EventEmitter {
         if (target) { try { await target.abort(); } catch { /* best effort */ } }
         this.log.warn(`GateDrop item ${it.name} could not be loaded: ${err.code || err.message}`);
       }
+    }
+    if (accountChanged(this.api)) {
+      // ended by another access: what is complete stays and is known, nothing is shown to whoever is there now
+      if (files.length) this._record({ key: send.id, sendId: send.id, from, files: [...have, ...files].sort((a, b) => a.index - b.index), via: 'server', blocked });
+      return { ok: false, error: 'server_changed' };
     }
     // after the files of this run: the next look must not load them a second time
     this._scanRecheck(p, send, blocked);

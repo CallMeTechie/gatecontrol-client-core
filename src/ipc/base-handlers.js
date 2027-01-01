@@ -359,7 +359,7 @@ function registerBaseHandlers(electronIpc, ctx) {
       Promise.resolve().then(() => driveSvc.resetForNewServer()).catch((err) => log.warn(`Drive reset failed: ${err.message}`));
     }
     // the viewer's addresses belong to the old server too
-    if (driveStream) driveStream.clear();
+    if (driveStream) driveStream.resetForNewServer();
     // "Ordner sichern": the runs of the old server stop; its folders wait ("anderer Server").
     if (driveSync) {
       Promise.resolve().then(() => driveSync.resetForNewServer()).catch((err) => log.warn(`Drive sync reset failed: ${err.message}`));
