@@ -272,8 +272,7 @@ describe('deleting for good only what was chosen in the trash (Mail 1.20.4 `purg
     svc.api.http = http;
     const r = await svc.act('delete', [204, 205], { purge: [205] });
     assert.deepEqual([r.ids, r.partial], [[204], { code: 'busy', ids: [205] }]);
-    const only = await svc.act('delete', [205], { purge: [205] });
-    assert.deepEqual([only.ok, only.code], [false, 'busy']);
+    await assert.rejects(svc.act('delete', [205], { purge: [205] }), { code: 'busy' });
   });
 
   it('a plugin without the feature gets no `purge`', async () => {
