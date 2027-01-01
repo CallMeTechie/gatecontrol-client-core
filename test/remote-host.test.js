@@ -13,11 +13,16 @@ const WindowsRdpInfo = require('../src/system/windows-rdp-info');
 const KEY = 'fw_abcdefghijklmnop';
 const RQ = 'rq_abcdefghijklmnop';
 
+const ME = { server: '0123456789abcdef', installation: null, user: 3, name: 'Marc' };
+const memStore = (init = {}) => { const d = new Map(Object.entries(init)); return { d, get: (k) => d.get(k), set: (k, v) => d.set(k, v) }; };
+
 function fakeApi(over = {}) {
   const calls = [];
   let n = 0;
   const api = {
     calls,
+    access: () => 'a',
+    person: async () => ME,
     register: async (b) => { calls.push(['register', b]); return { host: { deviceId: 100001, shareMode: 'code', allowOpen: true, state: 'ready' }, codeRequired: true }; },
     state: async (b) => { calls.push(['state', b]); return { shareMode: 'code', allowOpen: true, pending: [] }; },
     share: async (m) => { calls.push(['share', m]); return { shareMode: m }; },
@@ -170,7 +175,7 @@ test('another server or token: the shared screen, the rules and the question of 
     start: async () => { screen.starts++; screen.busy = true; },
     stop: (why) => { screen.busy = false; screen.stops.push(why); screen.emit('session', { state: 'ended', started: null, reason: why }); },
   });
-  const host = new RemoteHost({ api, firewall: fw, info: info(), name: 'PC-MARC', screenShare: screen, setTimer: (fn, ms) => ({ fn, ms }), clearTimer: () => {} });
+  const host = new RemoteHost({ api, firewall: fw, info: info(), name: 'PC-MARC', screenShare: screen, store: memStore(), setTimer: (fn, ms) => ({ fn, ms }), clearTimer: () => {} });
   api.register = async (b) => { api.calls.push(['register', b]); return { host: { deviceId: 100001, shareMode: 'code', allowOpen: true, state: 'ready', screen: { view: true } } }; };
   api.screenEnd = async (...a) => { api.calls.push(['screenEnd', ...a]); };
   await host.start(true, true);
@@ -182,6 +187,7 @@ test('another server or token: the shared screen, the rules and the question of 
   assert.deepEqual([screen.busy, fw.rules.size, !!host.status().request], [true, 1, true]);
 
   api.calls.length = 0;
+  api.access = () => 'b'; // the same person
   const s = await host.resetForNewServer();
   assert.deepEqual([screen.busy, screen.stops, fw.rules.size, s.request, s.sessions, s.status, s.enabled], [false, ['switched_off'], 0, null, 0, 'ready', true]);
   assert.deepEqual(api.calls.map((c) => c[0]), ['register', 'firewallList', 'code']);
@@ -199,7 +205,7 @@ test('another server or token while an answer is on its way: no screen is shown,
   const api = fakeApi();
   const fw = fakeFirewall();
   const screen = Object.assign(new EventEmitter(), { busy: false, starts: 0, status: () => null, start: async () => { screen.starts++; }, stop: () => {} });
-  const host = new RemoteHost({ api, firewall: fw, info: info(), name: 'PC-MARC', screenShare: screen, setTimer: (fn, ms) => ({ fn, ms }), clearTimer: () => {} });
+  const host = new RemoteHost({ api, firewall: fw, info: info(), name: 'PC-MARC', screenShare: screen, store: memStore(), setTimer: (fn, ms) => ({ fn, ms }), clearTimer: () => {} });
   await host.start(true, true);
   let go;
   let gate = new Promise((r) => { go = r; });
@@ -220,4 +226,130 @@ test('another server or token while an answer is on its way: no screen is shown,
   go();
   await opening;
   assert.deepEqual([fw.rules.size, host.status().sessions, api.calls], [0, 0, []]);
+});
+
+const settled = () => new Promise((r) => { setImmediate(r); });
+function changed({ rdp = true, screen = true, kept = true, person } = {}) {
+  const { EventEmitter } = require('node:events');
+  const api = fakeApi();
+  const store = memStore();
+  const share = Object.assign(new EventEmitter(), { busy: false, status: () => null, start: async () => {}, stop: () => {} });
+  const pauses = [];
+  const make2 = () => {
+    const h = new RemoteHost({ api, firewall: fakeFirewall(), info: info(), name: 'PC-MARC', screenShare: share, store, pause: async (ms) => { pauses.push(ms); }, setTimer: (fn, ms) => ({ fn, ms }), clearTimer: () => {} });
+    h.off_ = [];
+    h.on('switchedOff', (w) => h.off_.push(w));
+    return h;
+  };
+  return { api, store, pauses, make: make2, async run() {
+    const host = make2();
+    await host.start(rdp, screen);
+    await settled();
+    if (!kept) store.set(RemoteHost.OWNER_KEY, null);
+    api.calls.length = 0;
+    api.access = () => 'b';
+    api.person = person;
+    return { host, s: await host.resetForNewServer() };
+  } };
+}
+
+test('another access: the switches stay on only for certainly the same person', async () => {
+  const I = 'c'.repeat(32);
+  const net = () => Object.assign(new Error('x'), { code: 'network' });
+  let n = 0;
+  for (const [what, o, stays] of [
+    ['the same', { person: async () => ({ ...ME }) }, true],
+    ['the same, after two tries without an answer', { person: async () => { if (n++ < 2) throw net(); return { ...ME }; } }, true],
+    ['another number', { person: async () => ({ ...ME, user: 4 }) }, false],
+    ['another name', { person: async () => ({ ...ME, name: 'Anna' }) }, false],
+    ['another server', { person: async () => ({ ...ME, server: 'f'.repeat(16) }) }, false],
+    ['the installation is new to us, the rest the same', { person: async () => ({ ...ME, installation: I }) }, true],
+    ['nobody is told', { person: async () => null }, false],
+    ['no such page', { person: async () => { throw Object.assign(new Error('x'), { code: 'not_found' }); } }, false],
+    ['never an answer', { person: async () => { throw net(); } }, false],
+    ['not kept for whom', { kept: false, person: async () => ({ ...ME }) }, false],
+  ]) {
+    const c = changed(o);
+    const { host, s } = await c.run();
+    assert.deepEqual([what, s.enabled, s.screen.enabled, s.status], [what, stays, stays, stays ? 'ready' : 'off']);
+    assert.equal(c.api.calls.some((x) => x[0] === 'register'), stays, what);
+    assert.deepEqual(host.off_, stays ? [] : [{ rdp: true, screen: true }], what);
+    // the person switches it on again: it is theirs then
+    if (!stays) {
+      c.api.person = async () => ({ ...ME, user: 9 });
+      assert.equal((await host.enable()).status, 'ready');
+      await settled();
+      assert.deepEqual(c.store.get(RemoteHost.OWNER_KEY), { access: 'b', owner: { ...ME, user: 9 } });
+    }
+  }
+});
+
+test('another access: while it is not known who it is nothing is registered and no request is shown; switched on meanwhile waits', async () => {
+  const c = changed();
+  const host = c.make();
+  await host.start(true, false);
+  await settled();
+  let go;
+  c.api.calls.length = 0;
+  c.api.access = () => 'b';
+  c.api.person = () => new Promise((r) => { go = r; });
+  const reset = host.resetForNewServer();
+  await settled();
+  assert.equal(host._push({ kind: 'data', topic: RemoteHost.SIGNAL_TOPIC, data: { type: 'remote.request', requestId: RQ } }), 'consumed');
+  const on = host.enable();
+  await settled();
+  assert.deepEqual([c.api.calls, host.status().request, host.status().status], [[], null, 'starting']);
+  go({ ...ME, user: 4 });
+  await reset;
+  const s = await on;
+  assert.deepEqual([host.off_, s.enabled, s.status], [[{ rdp: true, screen: false }], true, 'ready']);
+});
+
+test('a server without the plugin: kept as well for whom it is on', async () => {
+  const c = changed();
+  c.api.register = async () => { throw Object.assign(new Error('x'), { code: 'not_found' }); };
+  const host = c.make();
+  assert.equal((await host.start(true, false)).status, 'unavailable');
+  await settled();
+  c.api.access = () => 'b';
+  const s = await host.resetForNewServer();
+  assert.deepEqual([s.enabled, s.status, host.off_], [true, 'unavailable', []]);
+});
+
+test('the app ended before it was decided: the next start decides', async () => {
+  for (const user of [3, 4]) {
+    const c = changed();
+    const first = c.make();
+    await first.start(true, true);
+    await settled();
+    c.api.access = () => 'b';
+    c.api.person = async () => ({ ...ME, user });
+    c.api.calls.length = 0;
+    const next = c.make();
+    const s = await next.start(true, true);
+    assert.deepEqual([s.enabled, c.api.calls.some((x) => x[0] === 'register'), next.off_.length], user === 3 ? [true, true, 0] : [false, false, 1]);
+  }
+  // with the same access nothing is asked, and a start before this was kept goes on
+  const c = changed();
+  c.api.person = async () => { throw Object.assign(new Error('x'), { code: 'network' }); };
+  assert.equal((await c.make().start(true, false)).status, 'ready');
+  await settled();
+  assert.equal((await c.make().start(true, false)).status, 'ready');
+  assert.deepEqual(c.pauses, []);
+});
+
+test('api: the access is another one with another token, and the person comes from the profile', async () => {
+  const asked = [];
+  const http = { a: 'https://gc.test\ngc_a', scope: () => http.a, apiClient: { installation: 'c'.repeat(32) }, _call: async (m, p) => { asked.push([m, p]); return { ok: true, user: { id: 3, name: 'Marc' } }; } };
+  const api = new RemoteHostApi({ http });
+  const first = api.access();
+  assert.match(first, /^[0-9a-f]{32}$/);
+  http.a = 'https://gc.test\ngc_b';
+  assert.notEqual(api.access(), first);
+  http.a = '';
+  assert.equal(api.access(), '');
+  http.a = 'https://gc.test\ngc_b';
+  const { server, ...who } = await api.person();
+  assert.match(server, /^[0-9a-f]{16}$/);
+  assert.deepEqual([who, asked], [{ installation: 'c'.repeat(32), user: 3, name: 'Marc' }, [['GET', '/api/v1/client/me/profile']]]);
 });

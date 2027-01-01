@@ -23,7 +23,9 @@
  * `not_found` — also a server without the plugin or with 1.0 —, `network`, `timeout`, `http_<status>`).
  */
 
+const crypto = require('crypto');
 const MessengerApi = require('./messenger-api');
+const { ownerOf } = require('../utils/account-job');
 
 const { MessengerError: RemoteHostError } = MessengerApi;
 
@@ -46,6 +48,18 @@ class RemoteHostApi {
 
   _api(method, p, body) {
     return this.http._call(method, API_BASE + p, body === undefined ? {} : { body });
+  }
+
+  /** The access of now, without the token itself: another server or token is another one. '' while none is set up. */
+  access() {
+    const scope = typeof this.http.scope === 'function' ? this.http.scope() : '';
+    return scope ? crypto.createHash('sha256').update(scope).digest('hex').slice(0, 32) : '';
+  }
+
+  /** Who is signed in with it (account-job.js ownerOf), or null: GateControl's own profile, no plugin needed. */
+  async person() {
+    const r = await this.http._call('GET', '/api/v1/client/me/profile');
+    return ownerOf(this.http, r && r.user);
   }
 
   register(body) { return this._api('POST', 'host/register', body); }

@@ -30,15 +30,20 @@
  *
  * status: 'off' | 'starting' | 'ready' | 'rdp_off' | 'home' | 'no_right' | 'unavailable' | 'offline' | 'error'
  * screen: { enabled, status: 'off' | 'ready' | 'unavailable', session: ScreenShare.status() | null }
- * Events: 'state' (status()), 'request' ({ requestId, from: { userId, name }, mode, via, kind, expiresAt } | null)
+ * Events: 'state' (status()), 'request' ({ requestId, from: { userId, name }, mode, via, kind, expiresAt } | null),
+ *   'switchedOff' ({ rdp, screen }: these were on for somebody else, or that is not certain, see resetForNewServer())
  */
 
 const { EventEmitter } = require('events');
 const { IPV4_RE } = require('../utils/validation');
 const RemoteHostApi = require('./remote-host-api');
+const { storedOwner, whose } = require('../utils/account-job');
 const { SESSION_KEY_RE } = require('../utils/rdp-session');
 
 const SIGNAL_TOPIC = 'plugin:gatecontrol-remote:remote_signal';
+const OWNER_KEY = 'remote.owner';
+const WHO_TRIES = 6;
+const WHO_PAUSE_MS = 5000;
 const HEARTBEAT_MS = 60000;
 const REQUEST_MS = 30000;
 const MAX_RULE_MS = 8 * 3600000;
@@ -57,10 +62,13 @@ class RemoteHost extends EventEmitter {
    * @param {object} [o.log]
    * @param {string} [o.name] - the PC's name (os.hostname())
    * @param {string} [o.appVersion]
+   * @param {object} [o.store] - { get, set }: for whom the switches are on (OWNER_KEY)
+   * @param {(ms: number) => Promise<void>} [o.pause] - tests
    * @param {() => number} [o.now]
    * @param {Function} [o.setTimer] / [o.clearTimer] - tests
    */
-  constructor({ api, firewall, info, notificationCenter = null, screenShare = null, log, name = null, appVersion = null, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  constructor({ api, firewall, info, notificationCenter = null, screenShare = null, log, name = null, appVersion = null, store = null,
+    pause = (ms) => new Promise((r) => { const timer = setTimeout(r, ms); if (timer.unref) timer.unref(); }), now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
     super();
     this.api = api;
     this.screenShare = screenShare;
@@ -69,6 +77,8 @@ class RemoteHost extends EventEmitter {
     this.log = log || noopLog();
     this.name = name || require('os').hostname();
     this.appVersion = appVersion;
+    this.store = store;
+    this.pause = pause;
     this.now = now;
     this._set = setTimer;
     this._clear = clearTimer;
@@ -77,6 +87,7 @@ class RemoteHost extends EventEmitter {
     this._state = { enabled: false, status: 'off', deviceId: null, shareMode: 'code', allowOpen: true, code: null, codeExpiresAt: null, request: null, sessions: 0, builtInOpen: null, edition: null, error: null,
       rdpAvailable: null, screenEnabled: false, screenStatus: 'off' };
     this._seq = 0;
+    this._deciding = null; // a promise while it is asked whether the person of now is the one the switches are on for
     this._access = 0; // another server or token: what was asked for before counts no more
     this._screenRequest = null; // the request whose picture runs (or ran): { requestId }
     if (screenShare) screenShare.on('session', (st) => this._onScreen(st));
@@ -114,13 +125,18 @@ class RemoteHost extends EventEmitter {
   async start(enabled, screen = false) {
     await this.firewall.closeAll();
     this._state.screenEnabled = screen === true && !!this.screenShare;
-    if (enabled) return this.enable();
-    if (this._state.screenEnabled) return this._register();
+    this._state.enabled = enabled === true;
+    if (this._wanted()) {
+      // set up anew, and the app ended before it was decided
+      const kept = this._kept();
+      return kept && kept.access !== this.api.access() ? this._decide() : this._register();
+    }
     return this.status();
   }
 
   /** The switch "Remote Desktop erlauben" is on → registers the PC; returns status(). */
   async enable() {
+    while (this._deciding) await this._deciding;
     this._state.enabled = true;
     return this._register();
   }
@@ -128,6 +144,7 @@ class RemoteHost extends EventEmitter {
   /** Stage 7: "Bildschirm teilen" on / off. Off ends a running session; with both switches off the PC signs off. */
   async setScreen(on) {
     if (on && !this.screenShare) throw Object.assign(new Error('screen sharing not available'), { code: 'unsupported' });
+    while (on && this._deciding) await this._deciding;
     this._update({ screenEnabled: on === true });
     if (!on) {
       if (this.screenShare && this.screenShare.busy) this.screenShare.stop('switched_off');
@@ -140,6 +157,7 @@ class RemoteHost extends EventEmitter {
 
   /** Register (or update) the PC with what its switches offer now. */
   async _register() {
+    if (this._deciding) return this.status(); // it follows, or not
     const seq = ++this._seq;
     this._update({ status: 'starting', error: null });
     const det = await this.info.detect();
@@ -158,6 +176,8 @@ class RemoteHost extends EventEmitter {
       this._update({ status: det.rdpAvailable === false && this._state.enabled ? 'home' : 'off' });
       return this.status();
     }
+    // also at a server without the plugin, where the old way goes on
+    this._keep().catch((err) => this.log.debug('Remote host: person not known', err && err.code));
     let r;
     try {
       r = await this.api.register({ name: this.name, edition: det.edition || 'pro',
@@ -225,7 +245,8 @@ class RemoteHost extends EventEmitter {
 
   /**
    * Another server or token: what runs for the one before ends here (a shared screen, the rules of its sessions, a question
-   * that is open). The new one is told none of it, and the PC is registered there when a switch is on.
+   * that is open). The new one is told none of it. The switches stay on, and the PC is registered there, only when it is
+   * certainly the same person; else they are off: 'switchedOff' { rdp, screen }.
    */
   async resetForNewServer() {
     this._access++;
@@ -237,7 +258,57 @@ class RemoteHost extends EventEmitter {
     if (this.screenShare && this.screenShare.busy) this.screenShare.stop('switched_off');
     for (const key of [...this._rules.keys()]) await this._closeRule(key, false);
     await this.firewall.closeAll();
-    return this._wanted() ? this._register() : this.status();
+    return this._wanted() ? this._decide() : this.status();
+  }
+
+  /** For whom the switches are on: { access, owner }, or null (never registered, or before this was kept). */
+  _kept() {
+    const v = this.store ? this.store.get(OWNER_KEY) : null;
+    return v && typeof v.access === 'string' && v.access ? { access: v.access, owner: storedOwner(v.owner) } : null;
+  }
+
+  /** A switch is on: kept is who is signed in. */
+  async _keep() {
+    if (!this.store) return;
+    const same = this._sameAccess();
+    const access = this.api.access();
+    const kept = this._kept();
+    if (kept && kept.access === access && kept.owner) return;
+    this.store.set(OWNER_KEY, { access, owner: null }); // also without an answer: another access is noticed
+    const owner = await this.api.person();
+    if (same() && owner) this.store.set(OWNER_KEY, { access, owner });
+  }
+
+  _decide() {
+    const mine = this._askWho().finally(() => { if (this._deciding === mine) this._deciding = null; });
+    this._deciding = mine;
+    return mine.then((go) => (go && this._wanted() ? this._register() : this.status()));
+  }
+
+  /** → may the PC be registered with the access of now? */
+  async _askWho() {
+    const same = this._sameAccess();
+    const kept = this._kept();
+    let now = null;
+    // right after a change the tunnel is made anew: no answer for a moment says nothing
+    for (let n = 0; kept && kept.owner && n < WHO_TRIES; n++) {
+      if (n) await this.pause(WHO_PAUSE_MS);
+      if (!same() || !this._wanted()) return false;
+      try { now = await this.api.person(); break; } catch (err) {
+        if (!(err && (err.transient || err.code === 'network' || err.code === 'timeout'))) break;
+      }
+    }
+    if (!same() || !this._wanted()) return false;
+    if (kept && whose(kept.owner, now) === 'same') {
+      this.store.set(OWNER_KEY, { access: this.api.access(), owner: now });
+      return true;
+    }
+    const was = { rdp: this._state.enabled, screen: this._state.screenEnabled };
+    if (this.store) this.store.set(OWNER_KEY, null);
+    this.log.info('Remote host: off, it is not certain that it is the same person');
+    this._update({ enabled: false, screenEnabled: false, screenStatus: 'off', status: 'off' });
+    this.emit('switchedOff', was);
+    return false;
   }
 
   /** → () => is it still the access of now? (for what goes on after an answer) */
@@ -400,7 +471,7 @@ class RemoteHost extends EventEmitter {
   _push(n) {
     if (!n || n.kind !== 'data' || n.topic !== SIGNAL_TOPIC) return false;
     const d = n.data && typeof n.data === 'object' ? n.data : {};
-    if (!this._wanted()) return 'consumed';
+    if (!this._wanted() || this._deciding) return 'consumed';
     Promise.resolve().then(() => this._signal(d)).catch((err) => this.log.warn('Remote host: signal failed:', err && err.message));
     return 'consumed';
   }
@@ -481,5 +552,6 @@ class RemoteHost extends EventEmitter {
 
 RemoteHost.SIGNAL_TOPIC = SIGNAL_TOPIC;
 RemoteHost.HEARTBEAT_MS = HEARTBEAT_MS;
+RemoteHost.OWNER_KEY = OWNER_KEY;
 
 module.exports = RemoteHost;
