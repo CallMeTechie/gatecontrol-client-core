@@ -25,6 +25,9 @@
  * 1, 2, 4, 8, 15 s, each time with a new token and the same ref; then 'offline'. `shell_refused` is final like the
  * other final codes of the contract (design question 9). Nothing of a ref, a token, a fingerprint or the terminal's
  * content is ever logged.
+ *
+ * A session belongs to the server and the sign-in it was opened with. When the app is set up with others, it ends with
+ * `server_changed`: no reconnect, no files beside it, and lists read before count for nothing.
  */
 
 const crypto = require('crypto');
@@ -62,7 +65,7 @@ const ENDED_FOR_GOOD = new Set(['ended_by_plugin', 'access_revoked', 'device_blo
 /** Final: no automatic reconnect (contract §3 plus shell_refused, design question 9). */
 const FINAL = new Set(['host_key_rejected', 'host_key_unpinned', 'auth_failed', 'key_unreadable', 'credential_required',
   'credential_unreadable', 'credential_missing', 'recording_unavailable', 'recording_required', 'plugin_unavailable', 'shell_refused',
-  'no_right', 'forbidden', 'unlicensed', 'disabled', 'maintenance', 'invalid', 'no_user', 'mint_failed', 'invalid_answer', 'http_503']);
+  'no_right', 'forbidden', 'unlicensed', 'disabled', 'maintenance', 'invalid', 'no_user', 'mint_failed', 'invalid_answer', 'http_503', 'server_changed']);
 
 /** What happens after an error code: retry | final | locked | expired | limit. */
 function verdict(code) {
@@ -239,6 +242,7 @@ class RemoteTerm extends EventEmitter {
     setTimer = setTimeout, clearTimer = clearTimeout, setRepeat = setInterval, clearRepeat = clearInterval } = {}) {
     super();
     this.log = log || noopLog();
+    this.apiClient = apiClient || null;
     this.http = http || new MessengerApi({ apiClient, log: this.log });
     this.serverUrl = serverUrl;
     this.WebSocketImpl = WebSocketImpl;
@@ -252,12 +256,36 @@ class RemoteTerm extends EventEmitter {
     this._tmuxSeen = new Map();
     /** Devices of the last list that offer files: only for them a terminal asks for files beside it. */
     this._withFiles = new Set();
+    this._listsOf = this._who();
+  }
+
+  /** Whose server and sign-in, as RemoteFiles has it. */
+  _who() {
+    const a = this.apiClient;
+    return a ? `${a.serverUrl || ''}\n${a.apiKey || ''}` : `${(this.serverUrl && this.serverUrl()) || ''}\n`;
+  }
+
+  /** Lists of another server name other devices by the same numbers. */
+  _freshLists() {
+    const who = this._who();
+    if (who === this._listsOf) return;
+    this._listsOf = who;
+    this._tmuxSeen.clear();
+    this._withFiles.clear();
+  }
+
+  /** An answer counts only when the server and the sign-in are still those that were asked. */
+  async _same(who, asked) {
+    const r = await asked;
+    if (this._who() !== who) throw new RemoteTermError('server changed', { code: 'server_changed' });
+    return r;
   }
 
   _api(method, p, body, params) {
+    this._freshLists();
     const o = body === undefined ? {} : { body };
     if (params) o.params = params;
-    return this.http._call(method, API_BASE + p, o);
+    return this._same(this._who(), this.http._call(method, API_BASE + p, o));
   }
 
   // ─── The plugin ───
@@ -285,6 +313,7 @@ class RemoteTerm extends EventEmitter {
 
   /** A session (or one window of it) of the last list; gone from it → tmux_gone (the renderer reloads quietly). */
   _tmuxKnown(deviceId, sessionId) {
+    this._freshLists();
     const s = this._tmuxSeen.get(deviceId) && this._tmuxSeen.get(deviceId).get(sessionId);
     if (!s) throw new RemoteTermError('unknown tmux session', { code: 'tmux_gone' });
     return s;
@@ -338,7 +367,7 @@ class RemoteTerm extends EventEmitter {
   /** What RemoteFiles.attach() needs for the files beside this terminal, or null. Main process only: it holds the ref. */
   filesTicket(id) {
     const s = this.sessions.get(id);
-    return s && s.files ? { ref: s.ref, deviceId: s.deviceId, deviceName: s.deviceName, files: { ...s.files } } : null;
+    return s && s.files && s.server === this._who() ? { ref: s.ref, deviceId: s.deviceId, deviceName: s.deviceName, files: { ...s.files }, server: s.server } : null;
   }
 
   list() { return [...this.sessions.keys()].map((id) => this.status(id)); }
@@ -350,13 +379,15 @@ class RemoteTerm extends EventEmitter {
     if (!posId(deviceId)) throw new RemoteTermError('invalid device', { code: 'invalid' });
     if (typeof this.WebSocketImpl !== 'function') throw new RemoteTermError('no WebSocket', { code: 'unsupported' });
     if (this.sessions.size >= MAX_SESSIONS) throw new RemoteTermError('too many', { code: 'limit' });
+    this._freshLists();
+    const server = this._who();
     const r = await this._api('POST', `devices/${deviceId}/connect`, connectBody({ tmux, recording, record, files: this._withFiles.has(deviceId) }));
     const t = r && r.session;
     if (!t || t.engine !== 'term' || !REF_RE.test(String(t.ref))) throw new RemoteTermError('not a terminal ticket', { code: 'invalid_answer' });
     const tm = t.tmux && typeof t.tmux === 'object' ? (t.tmux.attach || t.tmux.create) : null;
     const id = 'term_' + crypto.randomBytes(9).toString('base64url');
     const s = {
-      id, ref: t.ref, deviceId, deviceName: clean(t.device && t.device.name) || clean(deviceName) || '',
+      id, server, ref: t.ref, deviceId, deviceName: clean(t.device && t.device.name) || clean(deviceName) || '',
       tmux: typeof tm === 'string' && TMUX_RE.test(tm) ? tm : null, state: 'connecting', attempt: 0, at: null,
       cols: clamp(cols, 10, 500, 80), rows: clamp(rows, 5, 200, 24), recording: t.recording === true, tmuxMissing: false, view: false,
       files: filesOf(t.files), ws: null, open: false, stopped: false, timers: new Set(), ping: null, lastPong: 0, hostKey: null, hostKeyUntil: null,
@@ -378,8 +409,15 @@ class RemoteTerm extends EventEmitter {
     s.timers.clear();
   }
 
+  /** Is the app still set up as when the session was opened? If not, it is at its end. */
+  _still(s) {
+    if (s.server === this._who()) return true;
+    this._fail(s, 'server_changed');
+    return false;
+  }
+
   async _connect(s) {
-    if (s.stopped) return;
+    if (s.stopped || !this._still(s)) return;
     s.state = 'connecting';
     s.at = null;
     this._emit(s);
@@ -387,13 +425,13 @@ class RemoteTerm extends EventEmitter {
     try {
       tk = await this.http._call('POST', TOKEN_PATH, { body: { ref: s.ref } });
     } catch (err) {
-      if (s.stopped) return;
+      if (s.stopped || !this._still(s)) return;
       const code = (err && err.code) || 'network';
       if (verdict(code) === 'retry') this._lost(s);
       else this._fail(s, code);
       return;
     }
-    if (s.stopped) return;
+    if (s.stopped || !this._still(s)) return;
     if (!tk || typeof tk.token !== 'string' || !REF_RE.test(tk.token) || tk.wsPath !== WS_PATH) { this._fail(s, 'invalid_answer'); return; }
     const base = String((this.serverUrl && this.serverUrl()) || '').replace(/\/+$/, '');
     if (!/^https?:\/\//i.test(base)) { this._fail(s, 'invalid_answer'); return; }
@@ -414,6 +452,7 @@ class RemoteTerm extends EventEmitter {
       s.lastPong = this.now();
       if (s.ping) this._clearRepeat(s.ping);
       s.ping = this._setRepeat(() => {
+        if (!this._still(s)) return;
         // two missed answers: the line is dead although the socket did not notice
         if (this.now() - s.lastPong > PING_MS * 2.5) { try { ws.close(4000); } catch { /* gone */ } this._gone(s, ws); return; }
         this._send(s, { t: 'ping' });
@@ -520,7 +559,7 @@ class RemoteTerm extends EventEmitter {
   /** Typed or pasted bytes (only while ready and allowed; view mode: the server drops them anyway). */
   input(id, data) {
     const s = this.sessions.get(id);
-    if (!s || !s.open || s.state !== 'ready' || s.view) return false;
+    if (!s || !s.open || s.state !== 'ready' || s.view || !this._still(s)) return false;
     const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : data instanceof Uint8Array ? data : null;
     if (!buf || !buf.length || buf.length > 1024 * 1024) return false;
     try { s.ws.send(buf); return true; } catch { return false; }
@@ -553,7 +592,7 @@ class RemoteTerm extends EventEmitter {
     const again = s.state === 'reconnecting' || s.state === 'offline'
       || (s.state === 'exited' && !ENDED_FOR_GOOD.has(s.reason))
       || (s.state === 'failed' && (s.code === 'host_key_rejected' || s.verdict === 'limit'));
-    if (!again) return this.status(id);
+    if (!again || !this._still(s)) return this.status(id);
     this._clearTimers(s);
     this._dropSocket(s, false);
     s.stopped = false;

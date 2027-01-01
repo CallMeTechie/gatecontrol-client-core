@@ -350,6 +350,16 @@ describe('RemoteFiles against the test server', () => {
     assert.deepEqual([f.queries.length, g.queries.length], [0, 0]);
   });
 
+  it('another server or sign-in: a ticket on its way or of before opens nothing', async () => {
+    const { rf, apiClient, srv } = await setup();
+    const coming = rf.ticket(2);
+    apiClient.configure(srv.url, 'gc_other');
+    await assert.rejects(coming, code('ended'));
+    const files = { mode: 'control', sudo: true };
+    assert.throws(() => rf.attach({ ref: 'a'.repeat(43), deviceId: 2, files, server: `${srv.url}\ngc_token` }), code('ended'));
+    assert.ok(rf.attach({ ref: 'a'.repeat(43), deviceId: 2, files, server: `${srv.url}\ngc_other` }));
+  });
+
   it('closed: a goodbye, then nothing', async () => {
     const { f, rf, id, chosen } = await setup();
     await rf.act(id, { op: 'start' });

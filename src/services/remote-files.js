@@ -122,22 +122,26 @@ class RemoteFiles {
   async ticket(deviceId, { confirm = false } = {}) {
     if (!Number.isSafeInteger(deviceId) || deviceId <= 0) throw fault('invalid');
     if (this.areas.size >= AREAS_MAX) throw fault('limit');
+    const server = this._server();
     let r;
     try { r = await this.http._call('POST', `${PLUGIN}devices/${deviceId}/files`, { body: confirm === true ? { confirm: true } : {} }); } catch (e) {
       const code = e && typeof e.code === 'string' && CODE_RE.test(e.code) ? e.code : 'failed';
       throw fault(code === 'network' ? 'offline' : code);
     }
+    if (this._server() !== server) throw fault('ended');
     const t = r && r.session;
     if (!t || t.engine !== 'files' || !filesOf(t.files)) throw fault('invalid_answer');
-    return this.attach({ ref: t.ref, deviceId, deviceName: t.device && t.device.name, files: t.files });
+    return this.attach({ ref: t.ref, deviceId, deviceName: t.device && t.device.name, files: t.files, server });
   }
 
   /** The area behind a ticket → its local id. The ref stays in here. */
-  attach({ ref, deviceId = null, deviceName = '', files }) {
+  /** server: whose ticket it is (RemoteTerm.filesTicket names it); the app is set up with another one: „ended“. */
+  attach({ ref, deviceId = null, deviceName = '', files, server = this._server() }) {
+    if (server !== this._server()) throw fault('ended');
     const f = filesOf(files);
     if (!f || typeof ref !== 'string' || !REF_RE.test(ref)) throw fault('invalid_answer');
     const id = 'files_' + crypto.randomBytes(9).toString('base64url');
-    this.areas.set(id, { ref, deviceId, deviceName: cleanName(deviceName), files: f, halt: new AbortController(), over: null, server: this._server() });
+    this.areas.set(id, { ref, deviceId, deviceName: cleanName(deviceName), files: f, halt: new AbortController(), over: null, server });
     return id;
   }
 

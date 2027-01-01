@@ -244,4 +244,68 @@ describe('RemoteTerm against the test server', () => {
     term.reconnect(st.id);
     await until('ready again', () => term.status(st.id).state === 'ready');
   });
+
+  describe('another server or sign-in', () => {
+    async function two() {
+      const a = await setup();
+      const b = await termServer();
+      b.withFiles();
+      a.srv.withFiles({ mode: 'control', sudo: true });
+      cleanups.push(() => b.close());
+      const { apiClient } = a.term;
+      a.term.serverUrl = () => apiClient.serverUrl;
+      await a.term.devices();
+      return { ...a, b, change: (url = b.url, key = 'gc_other') => apiClient.configure(url, key), untouched: () => assert.deepEqual([b.received.length, b.tokens, b.connects.length, b.files.queries.length], [0, 0, 0, 0]) };
+    }
+    const changes = { server: (x) => x.change(), 'sign-in': (x) => x.change(x.srv.url) };
+
+    for (const [what, change] of Object.entries(changes)) {
+      it(`${what}: an open session ends, no files beside it, no reconnect`, async () => {
+        const x = await two();
+        const { id } = await x.term.open({ deviceId: 2 });
+        await until('ready', () => x.term.status(id).state === 'ready');
+        assert.ok(x.term.filesTicket(id).server);
+        change(x);
+        assert.equal(x.term.filesTicket(id), null);
+        assert.equal(x.term.input(id, 'a'), false);
+        const s = x.term.status(id);
+        assert.deepEqual([s.state, s.code, s.verdict], ['failed', 'server_changed', 'final']);
+        assert.equal(x.term.reconnect(id).state, 'failed');
+        x.untouched();
+      });
+    }
+
+    it('while the ticket is on its way: no session', async () => {
+      const x = await two();
+      const opening = x.term.open({ deviceId: 2 });
+      x.change();
+      await assert.rejects(opening, (e) => e.code === 'server_changed');
+      assert.equal(x.term.list().length, 0);
+      x.untouched();
+    });
+
+    it('while it waits to come back: no further try', async () => {
+      const x = await two();
+      const { id } = await x.term.open({ deviceId: 2 });
+      await until('ready', () => x.term.status(id).state === 'ready');
+      const calls = [];
+      const real = x.term.http._call.bind(x.term.http);
+      x.term.http._call = (...a) => { calls.push(a[1]); return real(...a); };
+      x.term._dropSocket(x.term.sessions.get(id), false);
+      x.term._lost(x.term.sessions.get(id));
+      x.change();
+      await until('the end', () => x.term.status(id).state === 'failed');
+      assert.deepEqual([x.term.status(id).code, calls], ['server_changed', []]);
+    });
+
+    it('lists read before count for nothing', async () => {
+      const x = await two();
+      x.srv.tmuxKill = true;
+      await x.term.tmux(2);
+      x.change();
+      await assert.rejects(x.term.tmuxKill(2, { session: '$2' }), (e) => e.code === 'tmux_gone');
+      assert.equal(x.term._withFiles.size, 0);
+      x.untouched();
+    });
+  });
 });
