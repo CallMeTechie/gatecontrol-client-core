@@ -75,7 +75,7 @@ class QuickActionsService {
   /** The configured server (origin + token): a copy of another one is never shown. */
   _scope() {
     const a = (this.apiClient && this.apiClient.held) || this.apiClient || {};
-    return a.serverUrl && a.apiKey ? `${String(a.serverUrl).replace(/\/+$/, '')}\n${a.apiKey}` : '';
+    return a.serverUrl && a.apiKey ? `${String(a.scopeUrl || a.serverUrl).replace(/\/+$/, '')}\n${a.apiKey}` : '';
   }
 
   /** server:setup: the old server's actions go. */

@@ -162,6 +162,7 @@
     "qrSuccess": "QR code scanned successfully",
     "qrTimeout": "QR code scan timed out",
     "cameraError": "Camera error: {{ error }}",
+    "redirected": "The server redirects to another address, and the app does not follow it. Check the server address, for example whether it starts with https.",
     "httpsRequired": "The server URL must use https (e.g. https://gate.example.com).",
     "enrollHttps": "A setup code needs an https server URL.",
     "enrollInvalid": "The setup code is invalid, expired or already used. Create a new code in GateControl.",

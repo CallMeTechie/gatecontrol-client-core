@@ -61,6 +61,7 @@ const { adminDir, hold } = require('../utils/admin-dir');
 const { systemDir } = require('../utils/windows-paths');
 const HC = require('../utils/home-cache');
 const { fetchLan } = require('../services/home-cache');
+const { sameOrigin: stayAt, sameServer } = require('../utils/same-origin');
 
 const CHECK_DELAY = 10000;       // 10s nach App-Start
 const CHECK_INTERVAL = 21600000; // 6 Stunden
@@ -373,6 +374,7 @@ class Updater {
           ...HC.localHeaders(this.getInterfaces),
         },
         timeout: 15000,
+        ...stayAt(this.serverUrl),
       });
 
       const data = res.data || {};
@@ -621,7 +623,7 @@ class Updater {
     // GitHub oder andere Hosts. Mit Token keine Weiterleitungen folgen, damit
     // der Header nicht an ein fremdes Ziel wandert.
     const serverOrigin = originOf(this.serverUrl);
-    const sameOrigin = !!serverOrigin && originOf(rel.downloadUrl) === serverOrigin;
+    const sameOrigin = !!serverOrigin && sameServer(this.serverUrl, rel.downloadUrl);
     const headers = sameOrigin && this.apiKey ? { 'X-API-Token': this.apiKey } : {};
 
     this.log.info(`Lade Update herunter: ${rel.downloadUrl}`);

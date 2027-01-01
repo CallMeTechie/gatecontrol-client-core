@@ -25,6 +25,7 @@ const {
   BRIDGE_FLOWS, isBridgeNet, isBridgeId,
 } = require('../utils/messenger');
 const scan = require('../utils/scan');
+const { isRedirected } = require('../utils/same-origin');
 const { jobOf } = require('../utils/account-job');
 
 const JSON_TIMEOUT_MS = 15000;
@@ -83,6 +84,7 @@ function toMessengerError(err) {
     return new MessengerError(message, { status: res.status, code, body: data && typeof data === 'object' ? data : null, retryAfter });
   }
   const c = err && err.code;
+  if (isRedirected(err)) return new MessengerError('the server redirects to another address', { code: 'redirected' });
   // a file on this PC, not the connection
   if (c === 'ENOSPC' || c === 'EDQUOT') return new MessengerError('no space left on this PC', { code: 'disk_full' });
   if (typeof c === 'string' && (FILE_CALLS.has(err.syscall) || FILE_CODES.has(c))) return new MessengerError(`a file on this PC could not be read or written (${c})`, { code: 'file_access' });
@@ -153,7 +155,8 @@ class MessengerApi {
   /** The configured server (origin + token) — changes reset the caches. */
   scope() {
     const a = this._access();
-    return a.serverUrl && a.apiKey ? `${String(a.serverUrl).replace(/\/+$/, '')}\n${a.apiKey}` : '';
+    // an address that only became https is the same server (ApiClient._toHttps)
+    return a.serverUrl && a.apiKey ? `${String(a.scopeUrl || a.serverUrl).replace(/\/+$/, '')}\n${a.apiKey}` : '';
   }
 
   async _call(method, path, { body, params, timeout = JSON_TIMEOUT_MS, headers = null } = {}) {

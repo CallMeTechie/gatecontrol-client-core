@@ -13,6 +13,7 @@ const os = require('os');
 const zlib = require('zlib');
 const { getMachineFingerprint } = require('../utils/machine-id');
 const { isSafeExternalUrl } = require('../utils/external-url');
+const { sameOrigin, isRedirected, isHttpsOnly, redirectTarget } = require('../utils/same-origin');
 
 // The one-time portal login link must arrive quickly; otherwise the client
 // opens the plain portal URL instead of keeping the user waiting.
@@ -29,12 +30,20 @@ class ApiClient {
    * @param {string} [options.clientPlatform] - Client platform (defaults to 'windows')
    * @param {'pro'|'community'} [options.clientType] - Edition; sent as
    *   X-Client-Type so the server knows the product of the reported version
+   * @param {string} [options.scopeUrl] - `before` of onHttps({ url, before }), kept by the app with the address
    */
   constructor(serverUrl, apiKey, log, peerId = null, options = {}) {
     this.log = log;
     this.serverUrl = serverUrl;
     this.apiKey = apiKey;
     this.peerId = peerId;
+    // the address the services know the server by, when it only became https since (_toHttps)
+    this.scopeUrl = options.scopeUrl || null;
+    this.onHttps = null;
+    this._asksHttps = new WeakMap();
+    this._secured = null; // { from, to }: clients of the same server
+    this.redirectedTo = null;
+    this.onRedirect = null;
     this.configHash = null;
     // Internal DNS from the last config answer: { domain, server }, null
     // (off on the server), or undefined (not known / older server).
@@ -66,13 +75,15 @@ class ApiClient {
    * While another server is only being tried (server:setup), the plugin services go on with the access of before (`held`, read by
    * MessengerApi): hold() before configure(), release() once the new one counts or the one before is back.
    */
-  hold() { this.held = { client: this.client, serverUrl: this.serverUrl, apiKey: this.apiKey }; }
+  hold() { this.held = { client: this.client, serverUrl: this.serverUrl, scopeUrl: this.scopeUrl, apiKey: this.apiKey }; }
 
   release() { this.held = null; }
 
   configure(url, apiKey, peerId = null) {
     this.serverUrl = url;
     this.apiKey = apiKey;
+    this.scopeUrl = null;
+    this.redirectedTo = null;
     if (peerId) this.peerId = peerId;
     this._createClient();
   }
@@ -90,9 +101,11 @@ class ApiClient {
    * (services/push-client.js), which talks to the server without axios.
    * @returns {Object<string, string>}
    */
-  buildHeaders() {
+  buildHeaders() { return this._headersOf(this.apiKey); }
+
+  _headersOf(apiKey) {
     return {
-      'X-API-Token': this.apiKey,
+      'X-API-Token': apiKey,
       'X-Client-Version': this.clientVersion,
       'X-Client-Platform': this.clientPlatform,
       ...(this.clientType ? { 'X-Client-Type': this.clientType } : {}),
@@ -107,6 +120,7 @@ class ApiClient {
     this.client = axios.create({
       baseURL: this.serverUrl.replace(/\/+$/, ''),
       timeout: 15000,
+      ...sameOrigin(this.serverUrl, { https: false }),
       headers: {
         'Content-Type': 'application/json',
         ...this.buildHeaders(),
@@ -114,9 +128,23 @@ class ApiClient {
     });
 
     // Response Interceptor für Logging
+    const { client, serverUrl, apiKey } = this;
     this.client.interceptors.response.use(
-      (res) => res,
-      (err) => {
+      (res) => { this._noteRedirect(client, null); return res; },
+      async (err) => {
+        if (isHttpsOnly(err) && err.config) {
+          const url = await this._toHttps(client, serverUrl, apiKey);
+          // a body that is read only once cannot be sent again
+          if (url && !(err.config.data && typeof err.config.data.pipe === 'function')) {
+            return client.request({ ...err.config, baseURL: url, ...sameOrigin(url) });
+          }
+          err = Object.assign(new Error('redirected', { cause: err }), { code: 'redirected', config: err.config });
+        }
+        if (isRedirected(err)) {
+          const to = redirectTarget(err);
+          err = Object.assign(new Error('the server redirects to another address', { cause: err }), { code: 'redirected', config: err.config });
+          this._noteRedirect(client, to);
+        } else if (err.response) this._noteRedirect(client, null);
         if (err.response) {
           this.log.warn(`API ${err.response.status}: ${err.config?.url}`);
         } else {
@@ -125,6 +153,47 @@ class ApiClient {
         throw err;
       }
     );
+  }
+
+  /**
+   * The server of an old http entry sends the app to https at the same host name: from now on that is its address, once it has
+   * answered there with a valid certificate and for this access. → the https address, or null. For the services it is the same
+   * server as before (scopeUrl). onHttps({ url, before }): for the app to remember it.
+   */
+  _toHttps(client, before, apiKey) {
+    if (this._asksHttps.has(client)) return this._asksHttps.get(client);
+    const url = before.replace(/^http:/i, 'https:').replace(/\/+$/, '');
+    const run = (async () => {
+      try {
+        const { data } = await axios.get(`${url}/api/v1/client/ping`, { timeout: 15000, maxRedirects: 0, headers: this._headersOf(apiKey) });
+        if (!data || data.ok !== true) throw new Error('no answer of GateControl');
+      } catch (err) {
+        this.log.warn(`The server redirects to https, but does not answer there: ${err.message}`);
+        this._asksHttps.delete(client); // asked again with the next request
+        return null;
+      }
+      if (this.client === client) {
+        this.scopeUrl = this.scopeUrl || before;
+        this.serverUrl = url;
+        this._createClient();
+        this._secured = { from: client, to: this.client };
+        this.log.info('The server is asked over https from now on');
+        try { this.onHttps?.({ url, before: this.scopeUrl }); } catch (err) { this.log.warn(`The new address was not stored: ${err.message}`); }
+      }
+      return url;
+    })();
+    this._asksHttps.set(client, run);
+    return run;
+  }
+
+  /** Is this (earlier) client still one of the server of now? Also when that one only became https meanwhile. */
+  _sameServer(client) { return this.client === client || (!!this._secured && this._secured.from === client && this._secured.to === this.client); }
+
+  /** Where the server of now sends the app although it does not follow (an origin), null: nowhere. onRedirect(origin | null). */
+  _noteRedirect(client, to) {
+    if (!this._sameServer(client) || this.redirectedTo === to) return;
+    this.redirectedTo = to;
+    try { this.onRedirect?.(to); } catch (err) { this.log.warn(`onRedirect: ${err.message}`); }
   }
 
   /**
@@ -146,13 +215,15 @@ class ApiClient {
     const hostname = os.hostname();
     const platform = `${os.platform()} ${os.release()}`;
 
-    const { data } = await this.client.post('/api/v1/client/register', {
+    const asked = this.client;
+    const { data } = await asked.post('/api/v1/client/register', {
       hostname,
       platform,
       clientVersion: this.clientVersion,
       peerId: this.peerId || null,
     });
 
+    if (!this._sameServer(asked)) throw new Error('The server was changed meanwhile');
     this.peerId = data.peerId;
     this.configHash = data.hash || null;
     this.log.info(`Registered as peer: ${data.peerId}`);
@@ -174,7 +245,7 @@ class ApiClient {
     });
 
     // set up at another server meanwhile: this is the answer of the one before
-    if (this.client !== asked) throw new Error('The server was changed meanwhile');
+    if (!this._sameServer(asked)) throw new Error('The server was changed meanwhile');
 
     if (data.config) {
       this.configHash = data.hash || null;
@@ -198,7 +269,7 @@ class ApiClient {
       if (this.configHash) params.hash = this.configHash;
       const asked = this.client;
       const { data } = await asked.get('/api/v1/client/config/check', { params });
-      if (this.client !== asked) return null; // the answer of a server this PC has left
+      if (!this._sameServer(asked)) return null; // the answer of a server this PC has left
 
       // Also with `updated: false` (GateControl >= 1.271): the zones can change while the config hash stays.
       if (data && Object.prototype.hasOwnProperty.call(data, 'internalDns')) this.internalDns = data.internalDns;
@@ -265,6 +336,7 @@ class ApiClient {
       },
       {
         timeout: options.timeout || 15000,
+        ...sameOrigin(serverUrl),
         headers: {
           'Content-Type': 'application/json',
           'X-Client-Platform': options.clientPlatform || 'windows',
