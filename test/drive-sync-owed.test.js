@@ -237,6 +237,7 @@ describe('"Rückgängig machen" that ends halfway', () => {
       env.sync._onGuard({ locked: false, decided: 'undo' });
       await env.sync.idle();
       assert.deepEqual([good(env), bad(env), env.view()[0], read(env.root, 'g2.txt')], [11, 0, 'error', 'schlecht g2.txt']);
+      assert.deepEqual(env.sync.status().folders[0].failure, { name: 'g2.txt', code: 'file_access' });
     } finally { fs.promises.rename = real; }
     assert.deepEqual(await env.run({}), ['idle', null]);
     assert.deepEqual([good(env), bad(env)], [12, 0]);
@@ -450,5 +451,28 @@ describe('little free space', () => {
     env.sync.timing.statfsMs = 20;
     env.sync.statfs = () => { asked++; return new Promise(() => {}); };
     assert.deepEqual([await env.run(), asked, exists(env.root, 'n3.txt')], [['idle', null], 1, true]);
+  });
+});
+
+describe('left out for the name', () => {
+  it('files from Drive that Windows does not take are counted and named', async () => {
+    const env = await setup();
+    for (const n of ['a:b.txt', 'nul.txt', 'Punkt.']) env.srv.mutate.file(10, n, 'x');
+    const dir = env.srv.mutate.dir(10, 'Was?');
+    env.srv.mutate.file(dir.id, 'drin.txt', 'x');
+    assert.deepEqual(await env.run({}), ['idle', null]);
+    const f = env.sync.status().folders[0];
+    assert.deepEqual([f.skipped, f.skippedNames.count, f.skippedNames.names.sort()], [4, 4, ['Punkt.', 'Was?', 'a:b.txt', 'nul.txt']]);
+    assert.deepEqual(fs.readdirSync(env.root).filter((n) => !/^(g\d+|bleibt)\.txt$|^Brief/.test(n)), []);
+    env.srv.mutate.place(env.node('a:b.txt').id, { name: 'a-b.txt' });
+    await env.run({});
+    assert.deepEqual([read(env.root, 'a-b.txt'), env.sync.status().folders[0].skipped], ['x', 3]);
+  });
+
+  it('only saved: what is in Drive only does not count', async () => {
+    const env = await setup({ mode: 'backup' });
+    env.srv.mutate.file(env.node('bleibt.txt').parentId, 'a:b.txt', 'x');
+    await env.run({});
+    assert.deepEqual([env.sync.status().folders[0].skipped, env.sync.status().folders[0].skippedNames], [0, { count: 0, names: [] }]);
   });
 });

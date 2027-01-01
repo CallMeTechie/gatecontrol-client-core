@@ -145,6 +145,8 @@ const isNetwork = (err) => !!err && (err.code === 'network' || err.code === 'tim
   || err.status === 502 || err.status === 503 || err.status === 504 || err.status === 429);
 // no space left on this PC: nothing more is loaded in this run
 const isFull = (err) => !!err && (err.code === 'disk_full' || err.code === 'ENOSPC' || err.code === 'EDQUOT');
+/** The code of an error for the page; a file of this PC that could not be read or written: 'file_access'. */
+const codeOf = (err) => (isFull(err) ? 'disk_full' : err && typeof err.code === 'string' && /^E[A-Z]+$/.test(err.code) ? 'file_access' : drive.errorCode(err));
 const isLoad = (a) => a.op === 'download' || a.op === 'merge';
 // Drive 1.6 'guard': Drive stopped this device – the run ends at once
 const isLocked = (err) => !!err && err.status === 423 && err.code === 'device_locked';
@@ -271,7 +273,7 @@ class DriveSync extends EventEmitter {
       const fresh = !!f && !f.lastSyncAt;
       this._rt.set(id, {
         state: fresh ? 'syncing' : 'idle', reason: fresh ? 'queued' : null, dirty: true, total: 0, done: 0, current: null, failed: 0, failure: null, blocked: 0, blockedName: null,
-        confirm: null, allowDeletes: false, restore: false, files: null, bytes: null, skipped: 0, pendingDeletes: 0, pendingUntil: null,
+        confirm: null, allowDeletes: false, restore: false, files: null, bytes: null, skipped: 0, named: [], pendingDeletes: 0, pendingUntil: null,
         conflicts: 0, watching: false, suspect: null, allowSuspect: false, undo: false, held: 0, timeTravel: 0,
       });
     }
@@ -402,7 +404,9 @@ class DriveSync extends EventEmitter {
       suspect: rt.suspect ? { ...rt.suspect, sample: rt.suspect.sample.slice() } : null,
       files: rt.files,
       bytes: rt.bytes,
+      // what is left out; of these the ones whose name does not go on the other side (the first few)
       skipped: rt.skipped,
+      skippedNames: { count: rt.named.length, names: rt.named.slice(0, 5) },
       pendingDeletes: rt.pendingDeletes,
       // the first time one of them goes into Drive's trash (ms) or null
       pendingUntil: rt.pendingUntil,
@@ -990,7 +994,7 @@ class DriveSync extends EventEmitter {
         this._retryLater();
       } else {
         rt.state = 'error';
-        rt.reason = drive.errorCode(err);
+        rt.reason = codeOf(err);
         this.log.warn(`Drive sync of a folder failed: ${rt.reason}`);
         if (err && (err.status === 401 || err.status === 403 || err.status === 404) && this.driveSvc && typeof this.driveSvc.check === 'function') this.driveSvc.check().catch(() => {});
       }
@@ -1228,6 +1232,7 @@ class DriveSync extends EventEmitter {
     const left = new Set(); // here, but left out
     const unsure = [];      // here, but not looked at: they (and what is below) stay as they are on both sides
     const failed = [];      // … those of them that could not be read (no links)
+    const named = new Map(); // left out for the name: key → path
     let skipped = 0;
     let bytes = 0;
     let files = 0;
@@ -1244,14 +1249,15 @@ class DriveSync extends EventEmitter {
         const r = S.joinRel(rel, e.name.normalize('NFC'));
         if (e.isSymbolicLink()) { unsure.push(S.keyOf(r)); continue; }
         if (e.isDirectory()) {
-          if (S.excluded(r, { dir: true }, settings)) { skipped++; continue; }
+          const why = S.excluded(r, { dir: true }, settings);
+          if (why) { skipped++; if (why === 'name') named.set(S.keyOf(r), r); continue; }
           out.set(S.keyOf(r), { path: r, dir: true, size: 0, mtime: 0 });
           await walk(path.join(abs, e.name), r);
         } else if (e.isFile()) {
           let s;
           try { s = await fs.promises.stat(path.join(abs, e.name)); } catch { unsure.push(S.keyOf(r)); failed.push(S.keyOf(r)); rt.dirty = true; continue; }
           const why = S.excluded(r, { dir: false, size: s.size }, settings) || (s.size === 0 && !ctx.emptyOk ? 'empty' : null);
-          if (why) { left.add(S.keyOf(r)); if (why !== 'temp') skipped++; continue; }
+          if (why) { left.add(S.keyOf(r)); if (why !== 'temp') skipped++; if (why === 'name') named.set(S.keyOf(r), r); continue; }
           files++;
           bytes += s.size;
           out.set(S.keyOf(r), { path: r, dir: false, size: s.size, mtime: Math.floor(s.mtimeMs) });
@@ -1263,7 +1269,7 @@ class DriveSync extends EventEmitter {
     rt.skipped = skipped;
     rt.files = files;
     rt.bytes = bytes;
-    return { local: out, unread: { dirs: unreadable, unsure, failed, left } };
+    return { local: out, unread: { dirs: unreadable, unsure, failed, left, skipped, named } };
   }
 
   /**
@@ -1330,14 +1336,21 @@ class DriveSync extends EventEmitter {
     for (const [k, o] of Object.entries(st.owed)) if (o.undo) { back.add(k); back.add(S.keyOf(o.pc)); }
     const out = (k) => unread.left.has(k) || back.has(k) || unread.unsure.some((u) => S.under(k, u));
     const big = new Set(); // in Drive, but left out now
+    const named = new Map(unread.named);
+    let more = 0;
     const remote = new Map();
     for (const [k, r] of all) {
-      if (S.excluded(r.path, { dir: r.dir, size: r.size }, settings) || (!r.dir && !r.size && !ctx.emptyOk)) {
+      const why = S.excluded(r.path, { dir: r.dir, size: r.size }, settings);
+      if (why || (!r.dir && !r.size && !ctx.emptyOk)) {
         if (f.mode === 'sync' && st.base[k]) big.add(k);
+        // what is in such a folder goes with it
+        if (f.mode === 'sync' && why === 'name' && !named.has(k) && S.excluded(S.parentOf(r.path) || 'x', { dir: true }, settings) !== 'name') { named.set(k, r.path); more++; }
         continue;
       }
       if (!out(k)) remote.set(k, r);
     }
+    ctx.rt.skipped = unread.skipped + more;
+    ctx.rt.named = [...named.values()].map((p) => S.baseName(p));
     const base = {};
     const keep = [...back];
     for (const [k, e] of Object.entries(st.base)) {
@@ -1494,7 +1507,7 @@ class DriveSync extends EventEmitter {
           continue;
         }
         rt.failed++;
-        rt.failure = { name: S.baseName(a.path || a.key), code: drive.errorCode(err) };
+        rt.failure = { name: S.baseName(a.path || a.key), code: codeOf(err) };
         this.log.info(`Drive sync: ${a.op} of a file failed (${rt.failure.code})`);
       }
       if (a.op === 'upload' || a.op === 'download' || a.op === 'merge') { rt.done++; rt.current = null; this._emit(); }
@@ -1680,7 +1693,7 @@ class DriveSync extends EventEmitter {
         if (isFull(err)) { await this._noRoom(ctx, seen.room); this._waits(ctx); continue; }
         if (SC.isRefusal(err.code)) { rt.blocked++; rt.blockedName = S.baseName(o.path); continue; }
         rt.failed++;
-        rt.failure = { name: S.baseName(o.path), code: drive.errorCode(err) };
+        rt.failure = { name: S.baseName(o.path), code: codeOf(err) };
         this.log.info(`Drive sync: a file did not come back from Drive (${rt.failure.code})`);
       }
     }
