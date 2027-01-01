@@ -199,6 +199,7 @@ class VaultService extends EventEmitter {
     this._dataRev = 0;
     this._recovering = false;
     this._pendingSetup = null;    // createAccount() result until confirmSetup()
+    this._told = new Set();       // refused saves the person was told about (id|blob)
     this._emergency = new Map();  // emergency id → opened view (decrypted, while unlocked)
     this._importDraft = null;
     this._keysDraft = null;       // signing keys being checked: { files: [read file], secrets: Map rowId → typed passwords }
@@ -1091,6 +1092,7 @@ class VaultService extends EventEmitter {
     const keys = this._needKeys();
     const { account: a, gone } = this._state;
     const p = this._state.vaults.find((v) => v.kind === 'personal');
+    if (!gone && a) throw fail('account_back');
     if (gone !== 'none' || !a || !p) throw fail('exists');
     if (typeof password !== 'string' || !password) throw fail('invalid');
     await this._ready;
@@ -1134,7 +1136,8 @@ class VaultService extends EventEmitter {
   /** "Kopie entfernen" while the server does not know this account: everything of it on this device goes. */
   async dropCopy({ confirm } = {}) {
     await this._ensureLoaded();
-    if (confirm !== true || !this._state.gone) throw fail('invalid');
+    if (confirm !== true) throw fail('invalid');
+    if (!this._state.gone) throw fail('account_back');
     await this._wipeCopy();
     await this.refreshAccount().catch(() => {});
     this._emit();
@@ -1771,7 +1774,11 @@ class VaultService extends EventEmitter {
       // an entry or a vault the server does not know (any more): perhaps its data came back from a backup — the pull tells
       const gone = results.filter((x) => !x.ok && x.code === 'not_found' && !this._misses.has(x.id) && batch.some((b) => b.id === x.id && this._vault(b.vaultId)));
       for (const x of gone) { this._misses.set(x.id, true); held.add(x.id); }
+      const before = new Map(this._state.outbox.map((o) => [o.id, o]));
       if (this._applyResults(batch, results.filter((x) => !gone.includes(x)))) break;
+      // refused and still waiting: not again in this run
+      const no = new Set(results.filter((x) => !x.ok).map((x) => x.id));
+      for (const o of this._state.outbox) if (no.has(o.id) && before.get(o.id) === o) held.add(o.id);
     }
   }
 
@@ -1820,9 +1827,9 @@ class VaultService extends EventEmitter {
         });
         if (changedAgain) {
           // its blob is bound to the old revision (AD): encrypt again on top of the new one; locked meanwhile
-          // (no keys): it stays as it is — never dropped (at worst a conflict copy once unlocked)
+          // (no keys), or not to be encrypted anew: it stays as it is — never dropped (at worst a conflict copy once unlocked)
           const again = this._reencrypt(queued, rev);
-          if (again || this._keys) outbox = outbox.filter((o) => o.id !== sent.id).concat(again ? [again] : []);
+          if (again) outbox = outbox.filter((o) => o.id !== sent.id).concat([again]);
         } else if (queued) {
           outbox = outbox.filter((o) => o.id !== sent.id);
         }
@@ -1840,19 +1847,22 @@ class VaultService extends EventEmitter {
         // (a key change's save conflicting: just the newer version; a queued change of it meets it on its own)
         // locked meanwhile (no keys for the copy): ours stays queued and meets the conflict again once unlocked
         if (!rekey && this._keys) {
-          outbox = outbox.filter((o) => o.id !== sent.id);
           const copy = taken ? null : this._conflictCopy(queued || sent);
-          if (copy) {
-            outbox = [...outbox, copy];
-            this._notice('conflict');
-          }
+          // (no copy possible: ours stays queued)
+          if (copy || taken) outbox = outbox.filter((o) => o.id !== sent.id).concat(copy ? [copy] : []);
+          if (copy) this._notice('conflict');
         }
       } else if (res.code === 'stale_key') {
         // the vault got a new key: the pull brings it, the next flush encrypts again
         stale = true;
       } else if (!rekey && queued) {
-        outbox = outbox.filter((o) => o.id !== sent.id);
-        this._notice(res.code === 'limit' ? 'limit' : 'refused');
+        const taken = this._state.lost.some((l) => l.take && Object.values(l.take.sent).includes(sent.id)); // (its source is still there)
+        const copy = taken ? null : this._refusedCopy(queued, res.code);
+        if (copy || taken) outbox = outbox.filter((o) => o.id !== sent.id).concat(copy ? [copy] : []);
+        // else it stays queued and is tried again with every sync; told once
+        const mark = `${queued.id}|${queued.blob}`;
+        if (copy || taken || !this._told.has(mark)) this._notice(res.code === 'limit' ? 'limit' : 'refused');
+        if (!copy && !taken) this._told.add(mark);
       }
       s = { ...s, items, outbox };
     }
@@ -1989,8 +1999,19 @@ class VaultService extends EventEmitter {
     this._rebuild();
   }
 
-  _conflictCopy(save) {
+  /**
+   * A save the server refuses for good → what this person wrote, as an entry of its own: the entry was deleted for good
+   * elsewhere (into the same vault), or this person may not write there any more (into the personal vault). null: keep it queued.
+   */
+  _refusedCopy(save, code) {
     const v = this._vault(save.vaultId);
+    if (code === 'not_found' && save.baseRev > 0) return this._conflictCopy(save);
+    if (code !== 'forbidden' || !v || v.kind === 'personal') return null;
+    return this._conflictCopy(save, this._state.vaults.find((x) => x.kind === 'personal'));
+  }
+
+  _conflictCopy(save, into = null) {
+    const v = into || this._vault(save.vaultId);
     const data = this._plainOf(save);
     if (!v || !data) return null;
     try {

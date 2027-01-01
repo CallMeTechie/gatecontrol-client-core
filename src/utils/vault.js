@@ -286,7 +286,7 @@ const vaultMark = (v) => `${v.id}|${v.created}`;
  * Applies one page of GET sync. The vault list is always complete: a vault
  * missing now goes to `lost` with its entries and unsent saves (only the unsent
  * ones when the server says that this very vault ended, see vaultMark). A tombstone drops
- * the entry and an unsent change of it. An older copy of an entry (lower seq
+ * the entry; an unsent change of it stays queued (the service keeps it as a copy). An older copy of an entry (lower seq
  * or revision) never replaces a newer one.
  */
 function mergePage(state, page, nowMs) {
@@ -303,7 +303,6 @@ function mergePage(state, page, nowMs) {
   const fresh = [...new Set([...(state.fresh || []), ...added])].filter((id) => vaultIds.has(id));
   const items = new Map();
   for (const [id, it] of state.items) if (vaultIds.has(it.vaultId)) items.set(id, it);
-  const purged = new Set();
   const back = (state.back || []).filter((id) => vaultIds.has(id));
   let outbox = state.outbox.filter((o) => vaultIds.has(o.vaultId));
   // a vault the server does not list any more: what is here stays (`lost`), unless the server says that it ended — then
@@ -335,7 +334,6 @@ function mergePage(state, page, nowMs) {
     if (cur && (i.seq < cur.seq || (i.state !== 'purged' && i.rev < cur.rev))) continue;
     if (i.state === 'purged') {
       items.delete(i.id);
-      purged.add(i.id);
     } else {
       items.set(i.id, i);
     }
@@ -346,7 +344,7 @@ function mergePage(state, page, nowMs) {
     known: true,
     vaults: page.vaults,
     items,
-    outbox: outbox.filter((o) => !purged.has(o.id)),
+    outbox,
     lost,
     lastSyncMs: nowMs,
     fresh,

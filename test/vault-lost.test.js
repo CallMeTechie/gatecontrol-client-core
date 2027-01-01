@@ -410,7 +410,8 @@ describe('Vault: the server does not know the account any more', () => {
     const other = await open(device(srv, 3, 'handy'));
     assert.deepEqual(await passwords(other, pid), ['Danach=Eigen-2', 'Eigenes=Eigen-1', 'Wartet=Eigen-3']);
     assert.ok((await view(marc, fam)).lost);
-    await assert.rejects(marc.restoreAccount(PW), code('exists'));
+    await assert.rejects(marc.restoreAccount(PW), code('account_back'));
+    await assert.rejects(marc.dropCopy({ confirm: true }), code('account_back'));
   });
 
   it('it is there again: everything goes on', async () => {

@@ -238,7 +238,7 @@ describe('VaultService: entries and sync', () => {
     assert.equal(b.status().unreadable, 0);
   });
 
-  it('a purge elsewhere drops the entry and its unsent change; trash, restore, history', async () => {
+  it('a purge elsewhere drops the entry, its unsent change stays as a copy; trash, restore, history', async () => {
     const srv = vaultServer();
     const a = device(srv, 2, 'pc');
     await setUp(a);
@@ -270,10 +270,32 @@ describe('VaultService: entries and sync', () => {
     await a.purge(id);
     assert.equal(srv.items.get(id).state, 'purged');
     await b.sync();
-    assert.equal(b._state.outbox.length, 0, 'the tombstone dropped the unsent change');
+    assert.equal(b._state.outbox.length, 1, 'never sent: kept');
     assert.equal(b._state.items.has(id), false);
     await b.unlock({ password: PW });
-    assert.deepEqual(await titles(b), []);
+    for (let i = 0; i < 3; i++) await b.sync();
+    assert.deepEqual(await titles(b), ['V4 von b (Konflikt)']);
+    assert.equal(b._state.outbox.length, 0);
+    assert.deepEqual(b.status().notices.map((x) => x.code), ['refused']);
+  });
+
+  it('the vault is full: the change waits, is told once and goes out when there is room', async () => {
+    const srv = vaultServer();
+    const a = device(srv, 2);
+    await setUp(a);
+    const call = a.api._call;
+    let full = true;
+    a.api._call = async (method, p, o) => {
+      const r = await call.call(a.api, method, p, o);
+      if (!full || method !== 'POST' || !/\/items$/.test(p)) return r;
+      return { ...r, results: r.results.map((x, i) => { srv.items.delete(o.body.items[i].id); return { id: x.id, ok: false, code: 'limit' }; }) };
+    };
+    await a.save({ vaultId: personal(a), data: login('Neu') });
+    for (let i = 0; i < 3; i++) await a.sync();
+    assert.deepEqual([a._state.outbox.length, a.status().notices.map((x) => x.code), await titles(a)], [1, ['limit'], ['Neu']]);
+    full = false;
+    await a.sync();
+    assert.deepEqual([a._state.outbox.length, srv.items.size, await titles(a)], [0, 1, ['Neu']]);
   });
 });
 
@@ -297,6 +319,22 @@ describe('VaultService: shared vaults and key changes', () => {
     assert.deepEqual(srv.pushes.map((p) => [p.to, p.topic]), [[3, 'share'], [4, 'share']]);
     return { srv, anna, marc, lena, fam };
   }
+
+  it('writing not allowed any more: the unsent changes stay, in the personal vault', async () => {
+    const { srv, anna, marc, fam } = await family();
+    const { id } = await anna.save({ vaultId: fam.id, data: login('Router') });
+    await anna.sync();
+    await marc.sync();
+    srv.offline = true;
+    await marc.save({ id, vaultId: fam.id, data: login('Router von Marc') });
+    await marc.save({ vaultId: fam.id, data: login('Neu von Marc') });
+    await marc.sync();
+    srv.offline = false;
+    srv.vaults.get(fam.id).members.get(3).role = 'read';
+    for (let i = 0; i < 3; i++) await marc.sync();
+    assert.deepEqual([await titles(marc, { vaultId: personal(marc) }), marc.status().pending], [['Neu von Marc (Konflikt)', 'Router von Marc (Konflikt)'], 0]);
+    assert.deepEqual(await titles(marc, { vaultId: fam.id }), ['Router']);
+  });
 
   it('sharing: members read and write; read-only members cannot save', async () => {
     const { anna, marc, lena, fam } = await family();

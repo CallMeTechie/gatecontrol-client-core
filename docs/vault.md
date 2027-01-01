@@ -29,6 +29,12 @@ No new runtime dependency (libsodium-wrappers-sumo is already there for `vaultCr
 - **Offline copy**: the server's encrypted records (account, vaults, entries)
   and the outbox of unsent saves in `<dir>/vault-<owner>.json` (owner: a hash of
   server URL + device token), written atomically. Never plaintext, never a key.
+  A save leaves the outbox only when the server has it or a copy "(Konflikt)"
+  took its place: the entry deleted for good elsewhere → a copy in the same
+  vault; writing not allowed any more → one in the personal vault. Everything
+  else refused (the vault is full) stays queued, is told once (`notices`) and
+  tried again with every sync. `restoreAccount()` / `dropCopy()` while the
+  account is there again: `account_back`.
 - **Remember unlock**: only when the person turns it on — the user key
   protected by DPAPI (Electron `safeStorage`) in `<dir>/remember-<owner>.bin`.
 - **Windows Hello unlock**: only when the person turns it on — the user key
@@ -583,7 +589,8 @@ stays readable with its own master password, also after a restart. Is the accoun
 more). Those go from the copy; changes never sent stay until the person has seen them (only these, nothing else of the
 vault). It counts only for the very vault known here: the same `created`, seen with a key known here (`sure` in
 the copy). Another vault under a known id is left out. Limit: a copy that never saw the
-time a vault was made (`created`) cannot tell the two apart by it. A vault missing **without** that (a backup from before it was made) stays: `lost` in the copy,
+time a vault was made (`created`) cannot tell the two apart by it. Waiting changes then go
+to the vault listed now. A vault missing **without** that (a backup from before it was made) stays: `lost` in the copy,
 `vaults()[].lost` = `{ ended, unsent, taking }`, its entries readable, not writable. Is it listed again, it goes back to
 its place and is compared (`back`).
 
