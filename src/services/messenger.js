@@ -420,6 +420,9 @@ class MessengerService extends EventEmitter {
    *   stale, version, label, me: { user, prefs, features, limits, license } | null,
    *   unread, live, outbox, updateHint: { features, key } | null }
    */
+  /** Messages that wait in the outbox. */
+  unsent() { return this.outbox.size(); }
+
   /** How many messages were not sent after a change of the server, once: whoever shows it takes it. */
   takeDropped() {
     const n = this._dropped;

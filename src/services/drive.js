@@ -2579,6 +2579,9 @@ class DriveService extends EventEmitter {
     }
   }
 
+  /** Files on their way up. */
+  unsent() { return this._jobs.size; }
+
   /** The files that waited at a change go on for the same person at the same server, else they are told as not sent ('dropped'). */
   async _settleHeld() {
     if (!this._held) return;

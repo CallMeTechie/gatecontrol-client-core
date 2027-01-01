@@ -385,6 +385,12 @@ function registerBaseHandlers(electronIpc, ctx) {
     }
   }
 
+  /** What the chats, Notizen and Drive have not sent yet, for the question before another server is set up. */
+  function unsentLine() {
+    const n = [messenger, notesSvc, driveSvc].reduce((sum, s) => sum + (s && typeof s.unsent === 'function' ? s.unsent() : 0), 0);
+    return n ? [t(n === 1 ? 'enroll.unsentOne' : 'enroll.unsent', { n })] : [];
+  }
+
   // One setup at a time: two at once would leave what one of them has stored with the access of the other.
   let settingUp = Promise.resolve();
   function oneSetup(fn) {
@@ -736,7 +742,7 @@ function registerBaseHandlers(electronIpc, ctx) {
           defaultId: 0,
           cancelId: 1,
           message: t('enroll.confirmTitle'),
-          detail: t('enroll.confirmBody', { host: new URL(link.serverUrl).host }),
+          detail: [t('enroll.confirmBody', { host: new URL(link.serverUrl).host }), ...unsentLine()].join('\n\n'),
         });
         // enrollment:true tells the renderer's scan loop to stop — otherwise
         // the next camera frame would detect the same QR and ask again.

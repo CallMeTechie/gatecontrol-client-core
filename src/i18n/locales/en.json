@@ -225,6 +225,8 @@
   },
   "enroll": {
     "confirmTitle": "Connect to server?",
+    "unsentOne": "1 message, change or file has not been sent yet. With another sign-in it may be lost.",
+    "unsent": "{{ n }} messages, changes or files have not been sent yet. With another sign-in they may be lost.",
     "confirmBody": "This client will be connected to {{ host }} and get VPN plus every feature granted there. Only confirm if you trust this server.",
     "connect": "Connect",
     "cancel": "Cancel"

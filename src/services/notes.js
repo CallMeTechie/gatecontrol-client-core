@@ -678,6 +678,9 @@ class NotesService extends EventEmitter {
     return this._shopQueue;
   }
 
+  /** Changes that wait for the server. */
+  unsent() { return this._queue().length + this._eventQueue().length; }
+
   _saveQueue() {
     if (!this.store) return;
     try { this.store.set(SHOP_QUEUE_KEY, { scope: this._scopeNow(), owner: this._owner(), ops: this._queue().slice(0, Shop.QUEUE_MAX) }); } catch (err) { this.log.warn(`Notizen: shopping queue not stored: ${err.message}`); }

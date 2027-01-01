@@ -891,7 +891,7 @@ class NotificationCenter extends EventEmitter {
   fallback({ title, body = '', route = null, id = null, context = null } = {}) {
     if (!title) return;
     this.emit('fallback', {
-      title: str(title, 120), body: str(body, 300),
+      title: str(title, 120), body: str(body, 600),
       ...(route ? { route } : {}), ...(Number.isSafeInteger(id) && id > 0 ? { id } : {}), ...(context ? { context } : {}),
     });
   }
