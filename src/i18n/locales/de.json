@@ -2128,8 +2128,6 @@
       "for_morning": "bis morgen 7 Uhr",
       "for_today": "bis 7 Uhr",
       "how_long": "Wie lange?",
-      "confirm_title": "Diese Adresse erlauben?",
-      "confirm_ask": "Nach dieser Seite fragen?",
       "below": "und alles, was darunter liegt",
       "only_device": "Gilt nur für dieses Gerät und endet von selbst. Alles andere bleibt gesperrt.",
       "not_blocked": "Diese Adresse ist gerade nicht gesperrt. Oft hängt es an einer Nebenadresse: Lade die Seite neu und sieh in die Liste.",
@@ -2174,6 +2172,7 @@
       "row_own": "mit allem darunter · bis {{time}} Uhr",
       "always_blocked": "Diese Seite hat ein Admin für immer gesperrt. Nur ein Admin kann sie erlauben.",
       "wait": "Die Liste der gefährlichen Seiten lädt noch. Versuch es gleich noch einmal.",
+      "allowed_done": "Erlaubt. Die Antwort ist unterwegs.",
       "denied_done": "Abgelehnt.",
       "ended": "Die Seite ist wieder gesperrt.",
       "lists": {

@@ -2128,8 +2128,6 @@
       "for_morning": "until 7 a.m. tomorrow",
       "for_today": "until 7 a.m.",
       "how_long": "For how long?",
-      "confirm_title": "Allow this address?",
-      "confirm_ask": "Ask for this page?",
       "below": "and everything below it",
       "only_device": "Only for this device, and it ends by itself. Everything else stays blocked.",
       "not_blocked": "This address is not blocked right now. Often another address behind the page is the reason: reload the page and look at the list.",
@@ -2174,6 +2172,7 @@
       "row_own": "with everything below it · until {{time}}",
       "always_blocked": "An administrator has blocked this page for good. Only an administrator can allow it.",
       "wait": "The list of dangerous pages is still loading. Try again in a moment.",
+      "allowed_done": "Allowed. The answer is on its way.",
       "denied_done": "Refused.",
       "ended": "The page is blocked again.",
       "lists": {
