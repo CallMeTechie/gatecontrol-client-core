@@ -129,9 +129,7 @@ class WireGuardNative {
     }
 
     // ── Funktionen binden ──────────────────────────────────
-    // Adapter handle ist ein opaker Pointer
-    const AdapterHandle = koffi.pointer('WIREGUARD_ADAPTER_HANDLE', koffi.opaque());
-
+    // Der Adapter ist ein opaker Pointer (void*), ohne eigenen Typ: Einen benannten nimmt koffi je Prozess nur einmal an.
     this._createAdapter = this.lib.func(
       'void* __stdcall WireGuardCreateAdapter(const char16_t*, const char16_t*, void*)'
     );
