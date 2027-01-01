@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod reach;
 pub mod route;
 pub mod rules;
+pub mod setup;
 pub mod store;
 pub mod tunnel;
 #[cfg(windows)]

@@ -167,6 +167,20 @@ einem Neustart des PCs, bis das VPN wieder einmal steht.
 **Ohne den Dienst keine Sperre:** Die Filter gehören für Windows zu `GateControlVpn`. Ist der Dienst entfernt oder startet er nicht von selbst,
 setzt Windows sie beim nächsten Hochfahren nicht wieder ein. Wer ihn entfernt, ruft trotzdem vorher den Notausgang auf: Bis zum Neustart gelten sie.
 
+## Einrichten, erneuern, entfernen
+
+`gc-vpn-setup.exe` (`src/setup.rs`, `src/win/setup.rs`), aufgerufen von App und Installer: `install`, `update`, `remove`, `state`. Es nimmt die
+Dateien neben sich und läuft nur aus „Programme“. Beide Apps bringen es mit; eingerichtet ist der Dienst einmal für den PC.
+
+- **Ablage:** `C:\Program Files\GateControl VPN\<Nummer>`, je Fassung ein Ordner. Größer heißt neuer, eine ältere ändert nichts. Die Nummer
+  steht im Programm und kommt vom Bauen (`GC_VPN_NUMBER`).
+- **Erneuern:** ablegen, Prüfsummen vergleichen, den Dienst umstellen, starten. Antwortet er nicht innerhalb von 30 Sekunden, geht es eine
+  Fassung zurück, wenn deren Dateien noch die sind, mit denen er sich zuletzt gemeldet hat (`versions.json` im geschützten Ordner). Die Sperre
+  bleibt dabei stehen.
+- **Geht auch das nicht,** hebt das Programm die Sperre auf und lässt die App führen: Niemand soll wegen eines Updates ohne Internet sein.
+- **Der Dienst** startet mit Windows, läuft als `LocalSystem` mit `sidtype unrestricted`, und Windows startet ihn nach einem Absturz neu.
+- **Entfernen:** zuerst die Sperre, dann der Dienst, der Notausgang im Startmenü, die Dateien und der geschützte Ordner.
+
 ## Abrufen
 
 Nur `GET` mit dem Schlüssel des Dienstes (`gcs_…`), nur über https. Das Zertifikat prüft Windows ohne Ausnahme, Weiterleitungen werden nicht

@@ -20,6 +20,11 @@ path = "src/main.rs"
 name = "gc-vpn-unblock"
 path = "src/bin/gc-vpn-unblock.rs"
 
+# Richtet den Dienst ein, erneuert und entfernt ihn
+[[bin]]
+name = "gc-vpn-setup"
+path = "src/bin/gc-vpn-setup.rs"
+
 # Die Gegenseite in den Tests (test/vpn-service.win.test.js). Nie in einer Veröffentlichung.
 [[bin]]
 name = "gc-vpn-probe"
