@@ -365,6 +365,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       // the process ends without a word, and the route stays; the next one clears it away
       spawnSync('taskkill', ['/f', '/im', 'gc-vpn-service.exe']);
       await until('STOPPED');
+      for (let i = 0; i < 30 && adapter(); i++) await sleep(200); // Windows takes it away by itself, a moment later
       assert.deepEqual([adapter(), beside()], ['', router]);
       await start();
       await wait('connecting');
