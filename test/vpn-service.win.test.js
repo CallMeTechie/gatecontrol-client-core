@@ -162,18 +162,15 @@ async function otherEnd() {
   const peerExe = path.join(BIN, 'wg-peer.exe');
   const built = spawnSync('go', ['build', '-o', peerExe, '.'], { cwd: path.join(__dirname, 'fixtures', 'wg-peer'), encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr);
-  const peer = spawn(peerExe, { stdio: ['pipe', 'pipe', 'pipe'] });
+  const peer = spawn(peerExe, { stdio: ['pipe', 'pipe', 'inherit'] });
   const port = await new Promise((resolve, reject) => {
     peer.once('exit', (c) => reject(new Error(`the other end is over: ${c}`)));
     peer.stdout.once('data', (d) => resolve(JSON.parse(String(d)).port));
-    peer.stdin.write(`${JSON.stringify({ privateKey: far.secret.toString('hex'), clientPublicKey: mine.open.toString('hex'), presharedKey: psk.toString('hex'), address: '10.98.7.1', clientAddress: '10.98.7.2', verbose: true })}\n`);
+    peer.stdin.write(`${JSON.stringify({ privateKey: far.secret.toString('hex'), clientPublicKey: mine.open.toString('hex'), presharedKey: psk.toString('hex'), address: '10.98.7.1', clientAddress: '10.98.7.2' })}\n`);
   });
   const wg = ({ allowed = '10.98.7.0/24', endpoint = `${VPN}:${port}` } = {}) => ['[Interface]', `PrivateKey = ${mine.secret.toString('base64')}`, 'Address = 10.98.7.2/32', 'DNS = 10.98.7.1', 'MTU = 1380', '',
     '[Peer]', `PublicKey = ${far.open.toString('base64')}`, `PresharedKey = ${psk.toString('base64')}`, `AllowedIPs = ${allowed}`, `Endpoint = ${endpoint}`, ''].join('\n');
-  // what it says about each packet, the last of it
-  const heard = [];
-  peer.stderr.on('data', (d) => { heard.push(...String(d).trim().split(/\r?\n/)); heard.splice(0, heard.length - 60); });
-  return { peer, peerExe, wg, heard };
+  return { peer, peerExe, wg };
 }
 
 describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () => {
@@ -441,8 +438,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
   }));
 
   it('the app or the service, never both: handed over, given back, after a crash, and next to an older app', () => withServer(async ({ srv, good, at }) => {
-    const { peer, peerExe, wg, heard } = await otherEnd();
-    const clock = Date.now() - performance.now();
+    const { peer, peerExe, wg } = await otherEnd();
     Object.assign(srv, { config: () => wg(), policy: { killSwitch: 'user', autoConnect: 'user' } });
     const one = async (...o) => (await adminAsync('ask', order(...o))).at(-1);
     const vpn = async () => (await one('status')).vpn;
@@ -510,28 +506,10 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.deepEqual(await one('connect'), refused('app'));
       for (let i = 0; i < 100 && app.value() !== 'app'; i++) await sleep(200);
       assert.deepEqual([app.value(), adapters()], ['app', 1]);
-      const since = Date.now();
-      const say = (what) => console.log(`after the older app, ${Date.now() - since} ms: ${what}`);
       old.stdin.end();
       await none();
-      say('its adapter is gone');
       assert.equal(await app.handOver(async () => {}), 'app');
       const last = await one('connect');
-      say(JSON.stringify(last));
-      if (!last.ok) {
-        // what Windows has thrown away since, to or from the other end
-        const port = /:(\d+)\s*$/m.exec(/Endpoint = .*/.exec(wg())[0])[1];
-        const file = path.join(BIN, 'events.xml');
-        spawnSync('netsh', ['wfp', 'show', 'netevents', `file=${file}`, 'timewindow=40']);
-        const all = fs.readFileSync(file, 'latin1').replace(/\0/g, '').split(/<item>(?=\s*<header>)/).filter((e) => e.includes(`Port>${port}<`));
-        const of = (e, name) => (new RegExp(`<${name}>([^<]*)<`).exec(e) || [])[1];
-        say(`port ${port}, ${all.length} events; the clock went ${Math.round(Date.now() - performance.now() - clock)} ms beside; ${fs.readFileSync(path.join(process.env.SystemRoot, 'System32', 'drivers', 'etc', 'hosts'), 'utf8').split(/\r?\n/).filter((l) => l.includes(VPN))}`);
-        for (const l of heard) say(`peer: ${l}`);
-        for (const e of all.slice(-12)) say(['type', 'localAddrV4', 'localPort', 'remoteAddrV4', 'remotePort', 'asString', 'userId', 'filterId', 'layerId', 'msFwpDirection', 'isLoopback'].map((n) => `${n}=${of(e, n)}`).join(' '));
-        say(powershell("(Get-NetUDPEndpoint | Where-Object { $_.OwningProcess -in 4,(Get-Process gc-vpn-service).Id,(Get-Process wg-peer).Id } | ForEach-Object { \"$($_.LocalAddress):$($_.LocalPort) $($_.OwningProcess)\" }) -join ', '"));
-        say(`off: ${JSON.stringify(await one('killswitch', { on: false }))}`);
-        for (let i = 0; i < 12; i++) { say(JSON.stringify(await vpn())); await sleep(1500); }
-      }
       assert.equal(last.ok, true, JSON.stringify(last));
     } finally {
       old?.kill();
