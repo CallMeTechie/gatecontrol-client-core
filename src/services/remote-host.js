@@ -77,6 +77,7 @@ class RemoteHost extends EventEmitter {
     this._state = { enabled: false, status: 'off', deviceId: null, shareMode: 'code', allowOpen: true, code: null, codeExpiresAt: null, request: null, sessions: 0, builtInOpen: null, edition: null, error: null,
       rdpAvailable: null, screenEnabled: false, screenStatus: 'off' };
     this._seq = 0;
+    this._access = 0; // another server or token: what was asked for before counts no more
     this._screenRequest = null; // the request whose picture runs (or ran): { requestId }
     if (screenShare) screenShare.on('session', (st) => this._onScreen(st));
     if (notificationCenter && typeof notificationCenter.addPushHandler === 'function') {
@@ -222,17 +223,44 @@ class RemoteHost extends EventEmitter {
     return this.status();
   }
 
+  /**
+   * Another server or token: what runs for the one before ends here (a shared screen, the rules of its sessions, a question
+   * that is open). The new one is told none of it, and the PC is registered there when a switch is on.
+   */
+  async resetForNewServer() {
+    this._access++;
+    this._seq++;
+    for (const k of [...this._timers.keys()]) this._timer(k, null);
+    this._screenRequest = null;
+    this._update({ deviceId: null, status: this._wanted() ? 'starting' : 'off', screenStatus: 'off', shareMode: 'code', allowOpen: true, code: null, codeExpiresAt: null, request: null, error: null });
+    this.emit('request', null);
+    if (this.screenShare && this.screenShare.busy) this.screenShare.stop('switched_off');
+    for (const key of [...this._rules.keys()]) await this._closeRule(key, false);
+    await this.firewall.closeAll();
+    return this._wanted() ? this._register() : this.status();
+  }
+
+  /** → () => is it still the access of now? (for what goes on after an answer) */
+  _sameAccess() {
+    const was = this._access;
+    return () => was === this._access;
+  }
+
   /** Every 60 s and after changes: the state to the server, waiting requests back. */
   async heartbeat() {
     if (!this._wanted() || !this._state.deviceId) return this.status();
+    const same = this._sameAccess();
     const det = await this.info.detect();
+    if (!same()) return this.status();
     try {
       const r = await this.api.state({ rdp: { enabled: det.rdpEnabled !== false }, osUser: det.osUser, online: true });
+      if (!same()) return this.status();
       this._update({ shareMode: r.shareMode === 'open' ? 'open' : 'code', allowOpen: r.allowOpen !== false,
         status: this._state.enabled && det.rdpAvailable !== false && det.rdpEnabled === false ? 'rdp_off' : 'ready' });
       const p = Array.isArray(r.pending) ? r.pending[0] : null;
       if (p && !this._state.request) this._ask(p);
     } catch (err) {
+      if (!same()) return this.status();
       // the plugin forgot the PC (deleted by an administrator): register again
       if (err && err.code === 'not_found') { this._timer('beat', null); return this._register(); }
       this.log.debug('Remote host: heartbeat failed', err && err.code);
@@ -244,12 +272,15 @@ class RemoteHost extends EventEmitter {
   /** A new code (after every session, when one runs out, on request). */
   async newCode() {
     if (!this._wanted() || !this._state.deviceId) return this.status();
+    const same = this._sameAccess();
     try {
       const c = await this.api.code();
+      if (!same()) return this.status();
       this._update({ code: c.code, codeExpiresAt: c.expiresAt });
       const left = Date.parse(c.expiresAt) - this.now();
       this._timer('code', Number.isFinite(left) ? left + 500 : HEARTBEAT_MS, () => this.newCode());
     } catch (err) {
+      if (!same()) return this.status();
       this.log.debug('Remote host: no code', err && err.code);
       this._update({ code: null, codeExpiresAt: null });
       this._timer('code', HEARTBEAT_MS, () => this.newCode());
@@ -260,7 +291,9 @@ class RemoteHost extends EventEmitter {
   /** "Ohne Code für Berechtigte" on / off. */
   async setShareMode(mode) {
     const m = mode === 'open' ? 'open' : 'code';
+    const same = this._sameAccess();
     const r = await this.api.share(m);
+    if (!same()) return this.status();
     this._update({ shareMode: r.shareMode === 'open' ? 'open' : 'code' });
     return this.status();
   }
@@ -298,12 +331,13 @@ class RemoteHost extends EventEmitter {
     const cur = this._state.request;
     if (!cur || cur.requestId !== requestId) throw Object.assign(new Error('no such request'), { code: 'request_expired' });
     const allow = decision === 'allow';
+    const same = this._sameAccess();
     if (cur.kind === 'screen') return this._decideScreen(cur, allow, mode);
     try {
       await this.api.decide(requestId, allow ? 'allow' : 'deny', allow && mode === 'view' ? 'view' : undefined);
     } finally {
       // denied or failed: the code is used — show a new one; allowed: a new one after the session
-      this._endRequest(!allow);
+      if (same()) this._endRequest(!allow);
     }
     return this.status();
   }
@@ -314,13 +348,15 @@ class RemoteHost extends EventEmitter {
    */
   async _decideScreen(cur, allow, mode) {
     const granted = allow && cur.mode === 'control' && mode === 'control' ? 'control' : 'view';
+    const same = this._sameAccess();
     let r;
     try {
       r = await this.api.decide(cur.requestId, allow ? 'allow' : 'deny', allow ? granted : undefined);
     } catch (err) {
-      this._endRequest(true);
+      if (same()) this._endRequest(true);
       throw err;
     }
+    if (!same()) return this.status(); // nothing is shown to the one of before
     this._endRequest(!allow);
     if (!allow) return this.status();
     const scr = r && r.screen;
@@ -393,9 +429,12 @@ class RemoteHost extends EventEmitter {
       await this.api.firewallReport(key, 'failed', 'invalid').catch(() => {});
       return;
     }
+    const same = this._sameAccess();
     try {
       await this.firewall.open(key, d.allow, 3389);
+      if (!same()) { await this.firewall.close(key).catch(() => {}); return; }
     } catch (err) {
+      if (!same()) return;
       this.log.warn('Remote host: rule not opened:', err && err.message);
       await this.api.firewallReport(key, 'failed', 'netsh').catch(() => {});
       return;
@@ -425,8 +464,10 @@ class RemoteHost extends EventEmitter {
 
   /** After a start of the app: the rules the plugin still wants (the app removed all of them first). */
   async _restoreRules() {
+    const same = this._sameAccess();
     let list = [];
     try { list = ((await this.api.firewallList()) || {}).open || []; } catch { list = []; }
+    if (!same()) return;
     for (const x of list) await this._openRule(x);
   }
 

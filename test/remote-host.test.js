@@ -159,3 +159,65 @@ test('Windows: edition and Remote Desktop from the registry', async () => {
   await new WindowsRdpInfo({ reg: async (a) => { added.push(a); return { stdout: '' }; }, platform: 'win32' }).enable();
   assert.deepEqual(added[0].slice(-6), ['fDenyTSConnections', '/t', 'REG_DWORD', '/d', '0', '/f']);
 });
+
+test('another server or token: the shared screen, the rules and the question of before end, the new one hears nothing of them', async () => {
+  const { EventEmitter } = require('node:events');
+  const api = fakeApi();
+  const fw = fakeFirewall();
+  const screen = Object.assign(new EventEmitter(), {
+    busy: false, stops: [], starts: 0,
+    status: () => null,
+    start: async () => { screen.starts++; screen.busy = true; },
+    stop: (why) => { screen.busy = false; screen.stops.push(why); screen.emit('session', { state: 'ended', started: null, reason: why }); },
+  });
+  const host = new RemoteHost({ api, firewall: fw, info: info(), name: 'PC-MARC', screenShare: screen, setTimer: (fn, ms) => ({ fn, ms }), clearTimer: () => {} });
+  api.register = async (b) => { api.calls.push(['register', b]); return { host: { deviceId: 100001, shareMode: 'code', allowOpen: true, state: 'ready', screen: { view: true } } }; };
+  api.screenEnd = async (...a) => { api.calls.push(['screenEnd', ...a]); };
+  await host.start(true, true);
+  await host._signal({ type: 'remote.firewall.open', sessionKey: KEY, allow: '10.8.0.5', port: 3389, until: new Date(Date.now() + 60000).toISOString() });
+  api.decide = async () => ({ request: { mode: 'view' }, screen: { ref: 'r', wsPath: '/x' } });
+  host._ask({ requestId: RQ, from: { name: 'Sabine' }, mode: 'view', kind: 'screen' });
+  await host.decide(RQ, 'allow', 'view');
+  host._ask({ requestId: `${RQ}2`, from: { name: 'Sabine' }, mode: 'view', kind: 'rdp' });
+  assert.deepEqual([screen.busy, fw.rules.size, !!host.status().request], [true, 1, true]);
+
+  api.calls.length = 0;
+  const s = await host.resetForNewServer();
+  assert.deepEqual([screen.busy, screen.stops, fw.rules.size, s.request, s.sessions, s.status, s.enabled], [false, ['switched_off'], 0, null, 0, 'ready', true]);
+  assert.deepEqual(api.calls.map((c) => c[0]), ['register', 'firewallList', 'code']);
+
+  // with both switches off nothing is registered
+  await host.setScreen(false);
+  await host.disable();
+  api.calls.length = 0;
+  assert.equal((await host.resetForNewServer()).status, 'off');
+  assert.deepEqual(api.calls, []);
+});
+
+test('another server or token while an answer is on its way: no screen is shown, no rule stays', async () => {
+  const { EventEmitter } = require('node:events');
+  const api = fakeApi();
+  const fw = fakeFirewall();
+  const screen = Object.assign(new EventEmitter(), { busy: false, starts: 0, status: () => null, start: async () => { screen.starts++; }, stop: () => {} });
+  const host = new RemoteHost({ api, firewall: fw, info: info(), name: 'PC-MARC', screenShare: screen, setTimer: (fn, ms) => ({ fn, ms }), clearTimer: () => {} });
+  await host.start(true, true);
+  let go;
+  let gate = new Promise((r) => { go = r; });
+  api.decide = async () => { await gate; return { request: { mode: 'view' }, screen: { ref: 'r', wsPath: '/x' } }; };
+  host._ask({ requestId: RQ, from: { name: 'Sabine' }, mode: 'view', kind: 'screen' });
+  const answer = host.decide(RQ, 'allow', 'view');
+  await host.resetForNewServer();
+  go();
+  await answer;
+  assert.equal(screen.starts, 0);
+
+  gate = new Promise((r) => { go = r; });
+  const open = fw.open;
+  fw.open = async (...a) => { await gate; return open(...a); };
+  const opening = host._signal({ type: 'remote.firewall.open', sessionKey: KEY, allow: '10.8.0.5', port: 3389, until: new Date(Date.now() + 60000).toISOString() });
+  await host.resetForNewServer();
+  api.calls.length = 0;
+  go();
+  await opening;
+  assert.deepEqual([fw.rules.size, host.status().sessions, api.calls], [0, 0, []]);
+});
