@@ -715,15 +715,17 @@ class MailService extends EventEmitter {
   /**
    * archive | delete | junk | move (folderId) | copy (folderId, Mail 1.13 `copy`) | tab (tab) of mails (≤ 2000;
    * `threads`: their conversations) → { ok, items, count, ids, undo, purged, partial? }; they leave the cached lists
-   * (a copy leaves them where they are).
+   * (a copy leaves them where they are). `purge` (delete): those of `ids` the person was shown in the trash and agreed
+   * to delete for good — with Mail 1.20.4 (`purge`) only they go for good, the others into the trash in any case.
    */
-  async act(action, ids, { folderId = null, tab = null, threads = false } = {}) {
+  async act(action, ids, { folderId = null, tab = null, threads = false, purge = [] } = {}) {
     return this._run(async () => {
       const th = { threads: await this._threads(threads) };
       let r;
       if (action === 'move') r = await this.api.move(ids, folderId, th);
       else if (action === 'copy') { await this._need13('copy'); r = await this.api.copy(ids, folderId, th); }
       else if (action === 'tab') r = await this.api.setTab(ids, tab, th);
+      else if (action === 'delete' && await this._has('purge')) r = await this._delete(ids, purge, th);
       else r = await this.api.act(action, ids, th);
       const done = new Set(r.partial ? r.partial.ids : []);
       const list = this._touched(r, ids).filter((id) => !done.has(id));
@@ -732,6 +734,31 @@ class MailService extends EventEmitter {
       if (action === 'delete') await this.cache.dropMessages(list);
       return r;
     });
+  }
+
+  /**
+   * Delete with Mail 1.20.4: first what was chosen in the trash, then what goes there. This order matters with `threads`: a
+   * conversation chosen in the trash takes what lies there of it — not the mails of it this call is about to put there. The
+   * first call refused: nothing is done, the error; the second one: `partial`.
+   */
+  async _delete(ids, purge, th) {
+    const all = mail.idList(ids, mail.BULK_MAX);
+    const gone = new Set(mail.idList(purge, mail.BULK_MAX) || []);
+    if (!all || [...gone].some((id) => !all.includes(id))) throw new MailError('invalid ids', { code: 'invalid' });
+    const rest = all.filter((id) => !gone.has(id));
+    if (!gone.size) return this.api.act('delete', rest, { ...th, purge: false });
+    const first = await this.api.act('delete', [...gone], { ...th, purge: true });
+    if (!rest.length) return first;
+    // not all of the trash went: the rest waits for the next try too
+    if (first.partial) { first.partial.ids.push(...rest); return first; }
+    let second;
+    try { second = await this.api.act('delete', rest, { ...th, purge: false }); } catch (err) {
+      first.partial = { code: err.code || 'error', ids: rest };
+      return first;
+    }
+    return { ...second, items: first.items && second.items ? [...first.items, ...second.items] : first.items || second.items,
+      count: typeof first.count === 'number' && typeof second.count === 'number' ? first.count + second.count : null,
+      ids: first.ids && second.ids ? [...new Set([...first.ids, ...second.ids])] : null, purged: [...new Set([...first.purged, ...second.purged])] };
   }
 
   /**

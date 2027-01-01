@@ -81,8 +81,12 @@ const FEATURES = Object.freeze(['mail', 'ai', 'microsoft', 'drive', 'familyCalen
   'freeBusy', 'calendarSharing', 'resources', 'bookingRequests',
   // Mail 1.13: POST messages/copy, settings.swipe + confirmDelete, undo tokens, all: true + GET messages/ids, threads: true
   'copy', 'swipeV2', 'undo', 'bulkAll', 'threadScope',
+  // Mail 1.20.4: messages/delete { purge } — for good only what the person chose in the trash
+  'purge',
   // Mail 1.19.0: the AI's to-dos are suggestions — POST ai/<id>/todo/<n> { action: 'task' | 'untask' }, `taken` per to-do
-  'todoTasks']);
+  'todoTasks',
+  // Mail 1.21.0: GET search?stage=quick|text|far — the search while typing
+  'searchLive']);
 const INVITES = Object.freeze(['request', 'cancel', 'reply', 'counter']);
 const PIM_STATES = Object.freeze(['ok', 'syncing', 'auth_failed', 'unreachable', 'consent_required', 'none', 'off']);
 const SCOPE_RE = /^[A-Za-z0-9_.:/-]{1,100}$/;
@@ -406,10 +410,18 @@ function normalizeSummary(v) {
     ai: ai && line(ai.summary, 500) ? { summary: line(ai.summary, 500) } : null,
     // Phase 2: an invitation in the mail (the list's label "Einladung")
     invite: oneOf(INVITES, o.invite),
+    // the live search: the place in the mail's text where the words are, when the fields above do not show them
+    ...(line(o.hit, 200) ? { hit: line(o.hit, 200) } : {}),
   };
 }
 
-/** GET messages / search → { items, next, counts, remote }. */
+// the stages of the live search: the own copy, its texts, the accounts' servers
+const SEARCH_STAGES = Object.freeze(['quick', 'text', 'far']);
+
+/**
+ * GET messages / search → { items, next, counts, remote }; a stage of the live search also { stage, more: 'text' | null,
+ * far: 'done' | 'partial' | 'limited' | null }.
+ */
 function normalizeList(v) {
   const o = obj(v) || {};
   const c = obj(o.counts);
@@ -418,6 +430,7 @@ function normalizeList(v) {
     next: cursorOf(o.next),
     counts: c ? { relevant: count(c.relevant) || 0, other: count(c.other) || 0 } : null,
     remote: bool(o.remote),
+    ...(SEARCH_STAGES.includes(o.stage) ? { stage: o.stage, more: o.more === 'text' ? 'text' : null, far: oneOf(['done', 'partial', 'limited'], o.far) } : {}),
   };
 }
 
@@ -730,10 +743,16 @@ function searchQuery(q = {}) {
     if (!ms) return null;
     p[k] = ms;
   }
-  for (const k of ['attachments', 'unread']) if (o[k] === true || o[k] === 1 || o[k] === '1') p[k] = 1;
+  for (const k of ['attachments', 'unread', 'flagged']) if (o[k] === true || o[k] === 1 || o[k] === '1') p[k] = 1;
   if (o.cursor !== undefined && o.cursor !== null) {
     if (!cursorOf(o.cursor)) return null;
     p.cursor = o.cursor;
+  }
+  // the live search (feature `searchLive`): one of its stages, for this window
+  if (o.stage !== undefined && o.stage !== null) {
+    if (!SEARCH_STAGES.includes(o.stage)) return null;
+    p.stage = o.stage;
+    if (typeof o.sid === 'string' && /^[\w-]{1,40}$/.test(o.sid)) p.sid = o.sid;
   }
   return p;
 }

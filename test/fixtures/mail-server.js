@@ -25,6 +25,7 @@ const crypto = require('node:crypto');
 const { pimState, pimRoute, contactSuggestions, invitationView } = require('./mail-pim-server');
 const { planState, planRoute, PLAN_FEATURES } = require('./mail-plan-server');
 
+// Mail 1.20.4 (feature `purge`): messages/delete { purge } as the plugin answers it
 const MAIL13_FEATURES = ['copy', 'swipeV2', 'undo', 'bulkAll', 'threadScope'];
 const SWIPES_OLD = ['archive', 'delete', 'read', 'none'];
 const SWIPES_V2 = ['archive', 'delete', 'read', 'flag', 'move', 'junk', 'none'];
@@ -348,6 +349,11 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
       // from: part of the sender's address (as the plugin's LIKE); box: one account; cursor <date>.<id>; pages of `limit` (50)
       const from = String(url.searchParams.get('from') || '').toLowerCase();
       const box = url.searchParams.get('box');
+      // the live search (`searchLive`): quick and text from the copy, far only from the servers (state.farItems)
+      const stage = url.searchParams.get('stage');
+      if (stage && state.searchSuperseded) return err(res, 409, 'superseded');
+      if (stage === 'far') return json(res, 200, { items: (state.farItems || []).map(sum), next: null, stage, more: null, far: state.farState || 'done', index: { state: 'off' } });
+      if (stage === 'text') return json(res, 200, { items: [], next: null, stage, more: null, far: null, index: { state: 'off' } });
       const cur = /^(\d+)\.(\d+)$/.exec(url.searchParams.get('cursor') || '');
       const limit = Number(state.searchLimit) || 50;
       const items = [...state.messages.values()]
@@ -358,7 +364,7 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
         .filter((m) => !cur || m.date < Number(cur[1]) || (m.date === Number(cur[1]) && m.id < Number(cur[2])));
       const page = items.slice(0, limit);
       const last = page[page.length - 1];
-      return json(res, 200, { items: page.map(sum), next: items.length > limit ? `${last.date}.${last.id}` : null, remote: !from && items.length === 0 });
+      return json(res, 200, { items: page.map(sum), next: items.length > limit ? `${last.date}.${last.id}` : null, remote: !stage && !from && items.length === 0, ...(stage ? { stage, more: 'text', far: null, index: { state: 'off' } } : {}) });
     }
     if (req.method === 'GET' && seg[0] === 'threads' && seg.length === 2) {
       const items = [...state.messages.values()].filter((m) => m.threadId === Number(seg[1])).sort((a, b) => a.date - b.date);
@@ -477,6 +483,14 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
           return done('copy');
         }
         if (seg[1] === 'archive') { for (const m of ms) m.folderId = archive(m.accountId).id; return done('archive'); }
+        if (seg[1] === 'delete' && state.features.includes('purge')) {
+          const there = ms.filter((m) => m.folderId === trash(m.accountId).id);
+          if (body.purge === undefined && there.length === ms.length) return err(res, 409, 'in_trash', { hint: { de: 'Die Mails liegen schon im Papierkorb.', en: 'These mails are in the trash already.' } });
+          if (body.purge === true) { ms = there; before.splice(0, before.length, ...before.filter((b) => there.some((m) => m.id === b.id))); for (const m of there) { state.messages.delete(m.id); purged.push(m.id); } return done('delete', { purged, kept: [] }); }
+          for (const m of ms) m.folderId = trash(m.accountId).id;
+          before.splice(0, before.length, ...before.filter((b) => !there.some((m) => m.id === b.id)));
+          return done('delete', { purged, kept: there.map((m) => m.id) });
+        }
         if (seg[1] === 'delete') {
           for (const m of ms) { if (m.folderId === trash(m.accountId).id) { state.messages.delete(m.id); purged.push(m.id); } else m.folderId = trash(m.accountId).id; }
           return done('delete', { purged });

@@ -220,7 +220,7 @@ class MailApi {
   async search(query) {
     const params = mail.searchQuery(query);
     if (!params) throw new MailError('invalid search', { code: 'invalid' });
-    return mail.normalizeList(await this.api('GET', 'search', { params, timeout: 60000 }));
+    return mail.normalizeList(await this.api('GET', 'search', { params, timeout: params.stage && params.stage !== 'far' ? JSON_TIMEOUT_MS : 60000 }));
   }
 
   async thread(id) { return mail.normalizeThread(await this.api('GET', `threads/${this._id(id)}`)); }
@@ -282,10 +282,13 @@ class MailApi {
   /** POST messages/copy (Mail 1.13 `copy`): into a folder of the same account. */
   async copy(ids, folderId, { threads } = {}) { return this._bulk('copy', ids, { folderId: this._id(folderId) }, { threads }); }
 
-  /** POST messages/archive | delete | junk { ids }. */
-  async act(action, ids, { threads } = {}) {
+  /**
+   * POST messages/archive | delete | junk { ids }. `purge` (delete, Mail 1.20.4 `purge`): true — these were chosen in the
+   * trash, they go for good (nothing outside it is touched); false — into the trash, never for good.
+   */
+  async act(action, ids, { threads, purge } = {}) {
     if (!['archive', 'delete', 'junk'].includes(action)) throw new MailError('invalid action', { code: 'invalid' });
-    return this._bulk(action, ids, {}, { threads });
+    return this._bulk(action, ids, action === 'delete' && typeof purge === 'boolean' ? { purge } : {}, { threads });
   }
 
   async setTab(ids, tab, { threads } = {}) {

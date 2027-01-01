@@ -251,3 +251,53 @@ describe('mail IPC 1.13', () => {
     assert.equal(st.settings.confirmDelete, true);
   });
 });
+
+describe('deleting for good only what was chosen in the trash (Mail 1.20.4 `purge`)', () => {
+  const setup204 = () => setup({ features: [...BASE_FEATURES, ...MAIL13_FEATURES, 'purge'] });
+  const bodies = (srv) => (srv.state.bulkCalls || []).filter((c) => c.path === 'delete').map((c) => [c.body.ids, c.body.purge]);
+
+  it('into the trash with purge: false; the same mail named again stays there; chosen there: purge: true', async () => {
+    const { srv, svc } = await setup204();
+    assert.ok((await svc.act('delete', [204, 205])).undo);
+    const again = await svc.act('delete', [204, 205]);
+    assert.deepEqual([again.ok, again.purged, srv.state.messages.get(204).folderId], [true, [], 13]);
+    const r = await svc.act('delete', [204, 206], { purge: [204] });
+    assert.deepEqual([r.purged, r.count, r.undo.tokens.length, srv.state.messages.has(204), srv.state.messages.get(206).folderId], [[204], 2, 1, false, 13]);
+    assert.deepEqual(bodies(srv), [[[204, 205], false], [[204, 205], false], [[204], true], [[206], false]]);
+  });
+
+  it('a conversation with mails in both folders: what goes into the trash now is not deleted for good with the rest of it', async () => {
+    const { srv, svc } = await setup204();
+    const at = (id) => (srv.state.messages.get(id) || { folderId: 'gone' }).folderId;
+    for (const id of [204, 205, 206]) srv.state.messages.get(id).threadId = 9000;
+    srv.state.messages.get(204).folderId = 13;
+    srv.state.messages.get(205).folderId = 13;
+    const r = await svc.act('delete', [204, 206], { purge: [204], threads: true });
+    assert.deepEqual([at(204), at(205), at(206)], ['gone', 'gone', 13]);
+    assert.deepEqual([r.purged.sort(), r.undo.items.map((x) => x.id)], [[204, 205], [206]]);
+  });
+
+  it('the second call refused: what went stays done, the rest in `partial`; only the trash: the error', async () => {
+    const { svc } = await setup204();
+    const http = stubHttp((method, p, body) => { if (method === 'GET') return { features: ['mail', 'purge'] }; if (body.purge === false) throw new MessengerError('busy', { status: 409, code: 'busy' }); return { ok: true, items: [], count: body.ids.length, ids: body.ids, undo: null }; });
+    svc.api.http = http;
+    const r = await svc.act('delete', [204, 205], { purge: [205] });
+    assert.deepEqual([r.ids, r.partial], [[205], { code: 'busy', ids: [204] }]);
+    await assert.rejects(svc.act('delete', [204]), { code: 'busy' });
+  });
+
+  it('a plugin without the feature gets no `purge`', async () => {
+    const { srv, svc } = await setup13();
+    await svc.act('delete', [204], { purge: [204] });
+    assert.deepEqual(bodies(srv), [[[204], undefined]]);
+  });
+
+  it('ipc: `purge` is a list of ids out of the selection', async () => {
+    const { svc } = await setup204();
+    const handlers = {};
+    registerMailHandlers((ch, fn) => { handlers[ch] = fn; }, { mail: svc, getMainWindow: () => null, log });
+    const act = (a) => handlers['mail:act']({}, a);
+    for (const purge of [true, 'x', [0], [205]]) assert.deepEqual([(await act({ action: 'delete', ids: [204], purge })).code], ['invalid'], JSON.stringify(purge));
+    assert.equal((await act({ action: 'delete', ids: [204], purge: [] })).ok, true);
+  });
+});

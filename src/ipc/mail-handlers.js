@@ -20,14 +20,16 @@
  *   mail:avatar            ({ mediaId }) → { ok, mime, url }   an account's picture as a data: URL
  *   mail:folders           () → { ok, accounts: [{ accountId, folders }], offline? }
  *   mail:list              ({ box?, folder?, tab?, unread?, flagged?, attachments?, before?, limit? }) → { ok, items, next, counts, offline? }
- *   mail:search            ({ q?, box?, from?, after?, before?, attachments?, unread?, cursor? }) → { ok, items, next, remote } (q or from)
+ *   mail:search            ({ q?, box?, from?, after?, before?, attachments?, unread?, flagged?, cursor?, stage?, sid? }) → { ok, items, next, remote } (q or from)
+ *                          stage 'quick' | 'text' | 'far' (feature `searchLive`): also { stage, more, far }; code `superseded`: overtaken by a newer one of `sid`
  *   mail:thread            ({ id }) → { ok, items: [Message + doc + docDark] }
  *   mail:message           ({ id, markRead? }) → { ok, message, doc, docDark, offline? }
  *   mail:images            ({ id, allow: 'once' | 'sender' }) → { ok, message, doc }
  *   mail:flags             ({ ids, unread?, flagged?, threads? }) → { ok, items, count, ids, undo: null, purged }
- *   mail:act               ({ action: 'archive'|'delete'|'junk'|'move'|'copy'|'tab', ids, folderId?, tab?, threads? })
+ *   mail:act               ({ action: 'archive'|'delete'|'junk'|'move'|'copy'|'tab', ids, folderId?, tab?, threads?, purge? })
  *                          → { ok, items, count, ids, undo: { tokens, kind, count, expiresAt, items } | null, purged, partial? }
- *                          ids: 1 … 2000 (sent in parts of 500); copy and threads only with Mail 1.13's features
+ *                          ids: 1 … 2000 (sent in parts of 500); copy and threads only with Mail 1.13's features;
+ *                          purge (delete): those of `ids` shown in the trash, for good (Mail 1.20.4 `purge`)
  *   mail:undo              ({ tokens }) → { ok, kind, restored, failed, items }     Mail 1.13 `undo`
  *   mail:ids               ({ box?, folder?, tab?, unread?, flagged?, attachments? }) → { ok, ids, total, max, truncated }   Mail 1.13 `bulkAll`
  *   mail:attachment:open   ({ id, attachmentId, name?, mime? }) → { ok, path } | { ok: false, code: 'unsafe' }
@@ -219,7 +221,8 @@ function registerMailHandlers(handle, { mail: s, getMainWindow, log }) {
   })));
   // words, or a sender alone (the sender's mails)
   handle('mail:search', wrap(async (a) => ((isStr(a.q, 200) && optStr(a.from, 200)) || (optStr(a.q, 200) && isStr(a.from, 200)) ? s.search({
-    q: a.q, box: a.box, from: a.from, after: a.after, before: a.before, attachments: a.attachments === true, unread: a.unread === true, cursor: a.cursor,
+    q: a.q, box: a.box, from: a.from, after: a.after, before: a.before, attachments: a.attachments === true, unread: a.unread === true, flagged: a.flagged === true, cursor: a.cursor,
+    stage: a.stage, sid: a.sid,
   }) : invalid())));
   handle('mail:thread', byId(async (a) => s.thread(a.id)));
   handle('mail:message', byId(async (a) => s.message(a.id, { markRead: a.markRead !== false })));
@@ -232,7 +235,9 @@ function registerMailHandlers(handle, { mail: s, getMainWindow, log }) {
     if (!isIds(a.ids) || !['archive', 'delete', 'junk', 'move', 'copy', 'tab'].includes(a.action)) return invalid();
     if ((a.action === 'move' || a.action === 'copy') && !isId(a.folderId)) return invalid();
     if (a.action === 'tab' && a.tab !== 'relevant' && a.tab !== 'other') return invalid();
-    return s.act(a.action, a.ids, { folderId: a.folderId || null, tab: a.tab || null, threads: a.threads === true });
+    const purge = a.purge === undefined || a.purge === null ? [] : a.purge;
+    if (!Array.isArray(purge) || (purge.length && !isIds(purge))) return invalid();
+    return s.act(a.action, a.ids, { folderId: a.folderId || null, tab: a.tab || null, threads: a.threads === true, purge });
   }));
   handle('mail:undo', wrap(async (a) => {
     const ok = Array.isArray(a.tokens) && a.tokens.length > 0 && a.tokens.length <= 4 && a.tokens.every((x) => isStr(x, 64));
