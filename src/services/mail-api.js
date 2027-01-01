@@ -66,6 +66,7 @@ const BULK_TIMEOUT_MS = 60000;      // a part of 500 mails: the plugin moves the
 const JOB_MIN_MS = 500;             // a job's state: asked again after this …
 const JOB_MAX_MS = 2000;            // … up to this
 const JOB_LOST_MS = 90000;          // no answer to it for this long: given up
+const JOB_STILL_MS = 10 * 60000;    // … nor when nothing of it has changed for this long
 const ACCOUNT_TIMEOUT_MS = 90000;   // adding an account: the server logs in to IMAP and SMTP first
 const IMAGE_TIMEOUT_MS = 20000;
 const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
@@ -287,24 +288,41 @@ class MailApi {
 
   /**
    * The answer `a` of a change as a job (Mail 1.23 `jobs`) until the job has ended: asked again every second or so, `onProgress`
-   * with { total, done, failed, ids (done so far) }. Short interruptions do not matter; for longer than JOB_LOST_MS, or when the plugin does not know
-   * the job any more (it was restarted): the last answer with `lost` (the code).
+   * with { total, done, failed, ids (done so far) }. Only an answer about this very job counts, anything else (a Wi-Fi's sign-in
+   * page) is like none; short interruptions do not matter. Given up, with the last answer and `lost` (the code): no answer for
+   * JOB_LOST_MS, the plugin does not know the job any more (it was restarted), a refusal that will not pass (signed out), or the
+   * job has not moved for JOB_STILL_MS. Another server meanwhile: the error, nothing of the old one is told.
    */
   async _job(a, onProgress) {
     let last = a && typeof a === 'object' ? a : {};
+    const first = mail.normalizeJob(last.job);
     let since = null;
+    let moved = this.now();
     for (let wait = JOB_MIN_MS; ; wait = Math.min(JOB_MAX_MS, wait * 1.5)) {
       const job = mail.normalizeJob(last.job);
       if (job && onProgress) onProgress({ total: job.total, done: job.done, failed: job.failed, ids: (mail.normalizeBulk(last).ids || []) });
       if (!job || !job.running) return last;
+      const lost = (code) => ({ ...last, job: undefined, lost: code });
+      if (this.now() - moved > JOB_STILL_MS) return lost('timeout');
       await this.sleep(wait);
+      let code = 'bad_response';
       try {
-        last = await this.api('GET', `messages/jobs/${job.id}`, { timeout: JSON_TIMEOUT_MS });
-        since = null;
+        const next = await this.api('GET', `messages/jobs/${job.id}`, { timeout: JSON_TIMEOUT_MS });
+        const n = mail.normalizeJob(next && next.job);
+        if (n && n.id === first.id) {
+          if (n.done !== job.done || n.failed !== job.failed) moved = this.now();
+          last = next;
+          since = null;
+          continue;
+        }
       } catch (err) {
-        since = since === null ? this.now() : since;
-        if (err.code === 'not_found' || this.now() - since > JOB_LOST_MS) return { ...last, job: undefined, lost: err.code === 'not_found' ? 'interrupted' : err.code || 'network' };
+        if (err.code === 'server_changed') throw err;
+        if (err.code === 'not_found') return lost('interrupted');
+        if (!err.transient) return lost(err.code || 'error');
+        code = err.code || 'network';
       }
+      since = since === null ? this.now() : since;
+      if (this.now() - since > JOB_LOST_MS) return lost(code);
     }
   }
 

@@ -764,6 +764,7 @@ class MailService extends EventEmitter {
     if (first.partial) { first.partial.ids.push(...rest); return first; }
     let second;
     try { second = await this.api.act('delete', rest, { ...th, purge: false }); } catch (err) {
+      if (err.code === 'server_changed') throw err;
       first.partial = { code: err.code || 'error', ids: rest };
       return first;
     }

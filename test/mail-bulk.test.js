@@ -345,7 +345,7 @@ describe('a change to many mails as a job (Mail 1.23 `jobs`)', () => {
     const { srv, svc, ids } = await setup22();
     const api = svc.api.http._call.bind(svc.api.http);
     let cut = 0;
-    svc.api.http._call = async (method, ...rest) => { if (method === 'GET' && /messages\/jobs\//.test(rest[0]) && cut < 3) { cut += 1; throw new MessengerError('cut', { code: 'network' }); } return api(method, ...rest); };
+    svc.api.http._call = async (method, ...rest) => { if (method === 'GET' && /messages\/jobs\//.test(rest[0]) && cut < 3) { cut += 1; if (cut === 2) return {}; throw new MessengerError('cut', { code: 'network' }); } return api(method, ...rest); };
     assert.equal((await svc.act('delete', ids)).count, 600);
     assert.equal(cut, 3);
     srv.state.jobMs = 20;
@@ -355,5 +355,31 @@ describe('a change to many mails as a job (Mail 1.23 `jobs`)', () => {
     const r = await q;
     assert.equal(r.partial.code, 'interrupted');
     assert.equal(r.count + r.partial.ids.length, 600);
+  });
+
+  it('given up at once when it will not pass, and when a job does not move; another server: nothing of the old one is told', async () => {
+    const { srv, svc, ids } = await setup22();
+    srv.state.jobMs = 30;
+    const real = svc.api.http._call.bind(svc.api.http);
+    let asked = 0;
+    const instead = (fn) => { asked = 0; svc.api.http._call = async (method, p, ...rest) => { if (method !== 'GET' || !/messages\/jobs\//.test(p)) return real(method, p, ...rest); asked += 1; return fn(p); }; };
+    instead(() => { throw new MessengerError('signed out', { status: 401, code: 'unauthorized' }); });
+    const out = await svc.act('archive', ids);
+    assert.deepEqual([asked, out.partial.code, out.count + out.partial.ids.length], [1, 'unauthorized', 600]);
+    instead(() => { throw new MessengerError('another server', { code: 'server_changed' }); });
+    await assert.rejects(svc.act('delete', ids), { code: 'server_changed' });
+    assert.equal(asked, 1);
+    // answers of something else, then the same state for ever: the clock ends it
+    let now = 1e12;
+    svc.api.now = () => now;
+    svc.api.sleep = async (ms) => { now += ms; };
+    instead(() => ({}));
+    const page = await svc.act('archive', ids);
+    assert.equal(page.count + page.partial.ids.length, 600);
+    assert.ok(page.partial.ids.length > 0 && asked < 100, String(asked));
+    instead((p) => ({ ok: true, ids: [], count: 0, job: { id: p.split('/').pop(), state: 'running', total: 600, done: 0, failed: 0 } }));
+    const still = await svc.act('archive', ids);
+    assert.deepEqual([still.partial.code, still.partial.ids.length], ['timeout', 600]);
+    assert.ok(asked < 400, String(asked));
   });
 });
