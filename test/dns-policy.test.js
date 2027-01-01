@@ -1,12 +1,13 @@
 'use strict';
 
-// DnsPolicy.ruleFor: the NRPT rule for peer hostnames follows the server's
+// ruleFor: the NRPT rule for peer hostnames follows the server's
 // settings (GET /client/config → internalDns) instead of a fixed
 // .gc.internal → 10.8.0.1, with a fallback for servers that do not say.
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const DnsPolicy = require('../src/services/dns-policy');
+const DnsPolicy = require('../src/system/dns-policy');
+const { rulesFor, ruleFor } = require('../src/utils/dns-rules');
 
 const wg = (address, dns) => [
   '[Interface]',
@@ -20,30 +21,30 @@ const wg = (address, dns) => [
   'Endpoint = gate.example.com:51820',
 ].join('\n');
 
-describe('DnsPolicy.ruleFor', () => {
+describe('ruleFor', () => {
   it('takes domain and resolver from the server', () => {
     assert.deepEqual(
-      DnsPolicy.ruleFor({ internalDns: { domain: 'VPN.Home', server: '10.44.0.1' }, wgConfig: wg('10.8.0.5/32', '10.8.0.1') }),
+      ruleFor({ internalDns: { domain: 'VPN.Home', server: '10.44.0.1' }, wgConfig: wg('10.8.0.5/32', '10.8.0.1') }),
       { namespace: '.vpn.home', nameServer: '10.44.0.1' });
   });
 
   it('no rule when the server has internal DNS off', () => {
-    assert.equal(DnsPolicy.ruleFor({ internalDns: null, wgConfig: wg('10.8.0.5/32', '10.8.0.1') }), null);
+    assert.equal(ruleFor({ internalDns: null, wgConfig: wg('10.8.0.5/32', '10.8.0.1') }), null);
   });
 
   it('older server: default domain, resolver from the tunnel config', () => {
-    assert.deepEqual(DnsPolicy.ruleFor({ wgConfig: wg('10.20.30.7/32', '10.20.30.1, 1.1.1.1') }),
+    assert.deepEqual(ruleFor({ wgConfig: wg('10.20.30.7/32', '10.20.30.1, 1.1.1.1') }),
       { namespace: '.gc.internal', nameServer: '10.20.30.1' });
     // Public resolvers only: the gateway (first address of the subnet).
-    assert.deepEqual(DnsPolicy.ruleFor({ wgConfig: wg('172.22.5.9/32', '1.1.1.1, 8.8.8.8') }),
+    assert.deepEqual(ruleFor({ wgConfig: wg('172.22.5.9/32', '1.1.1.1, 8.8.8.8') }),
       { namespace: '.gc.internal', nameServer: '172.22.5.1' });
-    assert.deepEqual(DnsPolicy.ruleFor({ wgConfig: wg('10.8.0.5/32') }),
+    assert.deepEqual(ruleFor({ wgConfig: wg('10.8.0.5/32') }),
       { namespace: '.gc.internal', nameServer: '10.8.0.1' });
   });
 
   it('no usable config: the previous fixed values', () => {
-    assert.deepEqual(DnsPolicy.ruleFor({}), { namespace: '.gc.internal', nameServer: '10.8.0.1' });
-    assert.deepEqual(DnsPolicy.ruleFor(), { namespace: '.gc.internal', nameServer: '10.8.0.1' });
+    assert.deepEqual(ruleFor({}), { namespace: '.gc.internal', nameServer: '10.8.0.1' });
+    assert.deepEqual(ruleFor(), { namespace: '.gc.internal', nameServer: '10.8.0.1' });
   });
 
   it('values that would break the PowerShell command are not taken from the server', () => {
@@ -53,7 +54,7 @@ describe('DnsPolicy.ruleFor', () => {
       { domain: 'gc.internal', server: '300.1.1.1' },
       { domain: '', server: '10.8.0.1' },
     ]) {
-      assert.deepEqual(DnsPolicy.ruleFor({ internalDns, wgConfig: wg('10.8.0.5/32', '10.8.0.1') }),
+      assert.deepEqual(ruleFor({ internalDns, wgConfig: wg('10.8.0.5/32', '10.8.0.1') }),
         { namespace: '.gc.internal', nameServer: '10.8.0.1' });
     }
   });
@@ -75,12 +76,12 @@ describe('DnsPolicy.add', () => {
 
 // „Namen im VPN“: the server answers several zones (internalDns.domains,
 // GateControl >= 1.271) — one NRPT rule each, kept in step with the list.
-describe('DnsPolicy.rulesFor', () => {
+describe('rulesFor', () => {
   const config = wg('10.8.0.5/32', '10.8.0.1');
 
   it('one rule per zone of the server, all to its resolver', () => {
     assert.deepEqual(
-      DnsPolicy.rulesFor({
+      rulesFor({
         internalDns: { domain: 'gc.internal', server: '10.8.0.1', domains: ['VPN.Example.com', 'gc.internal'], primary: 'vpn.example.com' },
         wgConfig: config,
       }),
@@ -91,19 +92,19 @@ describe('DnsPolicy.rulesFor', () => {
   });
 
   it('an older server without `domains`: the one rule for `domain`, as before', () => {
-    assert.deepEqual(DnsPolicy.rulesFor({ internalDns: { domain: 'vpn.home', server: '10.44.0.1' }, wgConfig: config }),
+    assert.deepEqual(rulesFor({ internalDns: { domain: 'vpn.home', server: '10.44.0.1' }, wgConfig: config }),
       [{ namespace: '.vpn.home', nameServer: '10.44.0.1' }]);
-    assert.deepEqual(DnsPolicy.rulesFor({ wgConfig: wg('10.20.30.7/32', '10.20.30.1') }),
+    assert.deepEqual(rulesFor({ wgConfig: wg('10.20.30.7/32', '10.20.30.1') }),
       [{ namespace: '.gc.internal', nameServer: '10.20.30.1' }]);
-    assert.deepEqual(DnsPolicy.rulesFor(), [{ namespace: '.gc.internal', nameServer: '10.8.0.1' }]);
+    assert.deepEqual(rulesFor(), [{ namespace: '.gc.internal', nameServer: '10.8.0.1' }]);
   });
 
   it('no rule while the internal DNS is off', () => {
-    assert.deepEqual(DnsPolicy.rulesFor({ internalDns: null, wgConfig: config }), []);
+    assert.deepEqual(rulesFor({ internalDns: null, wgConfig: config }), []);
   });
 
   it('drops entries that are no plain DNS names, and doubles', () => {
-    const rules = DnsPolicy.rulesFor({
+    const rules = rulesFor({
       internalDns: {
         domain: 'gc.internal',
         server: '10.8.0.1',
@@ -118,27 +119,27 @@ describe('DnsPolicy.rulesFor', () => {
 
   it('a list without a usable entry falls back to `domain`', () => {
     for (const domains of [[], ['bad zone'], 'gc.internal', { 0: 'vpn.example.com', length: 1 }]) {
-      assert.deepEqual(DnsPolicy.rulesFor({ internalDns: { domain: 'gc.internal', server: '10.8.0.1', domains }, wgConfig: config }),
+      assert.deepEqual(rulesFor({ internalDns: { domain: 'gc.internal', server: '10.8.0.1', domains }, wgConfig: config }),
         [{ namespace: '.gc.internal', nameServer: '10.8.0.1' }]);
     }
   });
 
   it('caps the number of zones', () => {
     const domains = Array.from({ length: 500 }, (_, i) => `zone${i}.example.com`);
-    const rules = DnsPolicy.rulesFor({ internalDns: { domain: 'gc.internal', server: '10.8.0.1', domains }, wgConfig: config });
+    const rules = rulesFor({ internalDns: { domain: 'gc.internal', server: '10.8.0.1', domains }, wgConfig: config });
     assert.equal(rules.length, 8);
     assert.equal(rules[0].namespace, '.zone0.example.com');
   });
 
   it('an unusable resolver: no rule to it for any zone', () => {
     assert.deepEqual(
-      DnsPolicy.rulesFor({ internalDns: { domain: 'gc.internal', server: "10.8.0.1'; calc; '", domains: ['vpn.example.com', 'gc.internal'] }, wgConfig: config }),
+      rulesFor({ internalDns: { domain: 'gc.internal', server: "10.8.0.1'; calc; '", domains: ['vpn.example.com', 'gc.internal'] }, wgConfig: config }),
       [{ namespace: '.gc.internal', nameServer: '10.8.0.1' }]);
   });
 
   it('ruleFor keeps answering with the one rule for `domain`', () => {
     assert.deepEqual(
-      DnsPolicy.ruleFor({ internalDns: { domain: 'gc.internal', server: '10.8.0.1', domains: ['vpn.example.com', 'gc.internal'] }, wgConfig: config }),
+      ruleFor({ internalDns: { domain: 'gc.internal', server: '10.8.0.1', domains: ['vpn.example.com', 'gc.internal'] }, wgConfig: config }),
       { namespace: '.gc.internal', nameServer: '10.8.0.1' });
   });
 });

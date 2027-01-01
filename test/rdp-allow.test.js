@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const RdpAllow = require('../src/services/rdp-allow');
+const RdpAllow = require('../src/system/rdp-allow');
 const editions = require('../src/services/editions');
 
 const PRO_RULE = 'GateControl_Pro_RDP_Allow_In_3389';

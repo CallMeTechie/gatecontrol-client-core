@@ -19,7 +19,7 @@ Module._resolveFilename = function (request, ...rest) {
   return realResolve.call(this, request, ...rest);
 };
 const axios = require('axios');
-const Updater = require('../src/services/updater');
+const Updater = require('../src/system/updater');
 const { systemExe, systemDir, programFolders, powershellEnv, PS_MODULES } = require('../src/utils/windows-paths');
 
 const FILE = 'GateControl.Pro.Client.Setup.99.0.0.exe';

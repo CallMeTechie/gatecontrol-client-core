@@ -23,7 +23,7 @@ Module._resolveFilename = function (request, ...rest) {
 
 const electron = require('electron');
 const axios = require('axios');
-const Updater = require('../src/services/updater');
+const Updater = require('../src/system/updater');
 
 const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
 const PUB_PEM = publicKey.export({ type: 'spki', format: 'pem' });
