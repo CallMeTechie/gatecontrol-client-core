@@ -10,11 +10,13 @@
  *   const flow = createConnectionFlow({ log, tunnel, killSwitch, verify, reconnectDelay });
  *
  *   await flow.disconnect(async () => …)     ends the run under way at once; then the app's own steps, one disconnect after the other
- *   await flow.connect({ prepare, connected, failed })    → is it connected? One that runs already is joined; while the
- *                                            connection is being restored: false, nothing is done
+ *   await flow.connect({ prepare, connected, failed })    → is it connected? false is no error: failed() or a disconnect
+ *                                            said why. A run under way is joined; while the connection is being restored,
+ *                                            the next attempt begins at once
  *   await flow.reconnect({ started, connected, failed })  the connection was lost: up to maxRetries times, with pauses. Nothing
  *                                            happens when there is none any more (a check that was still under way says so late)
  *   await flow.restart(async () => …, { prepare, … })     disconnect, then connect – unless somebody disconnects meanwhile
+ *   flow.up                                  the tunnel is there; a connect that fails before it touches the tunnel leaves it so
  *   flow.busy                                a run is under way
  *   flow.reconnecting                        … to restore a lost connection
  *   flow.stops                               how often disconnect() was called: has somebody disconnected since?
@@ -58,6 +60,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
     const run = {
       kind,
       outdated: false,
+      skip: () => {}, // ends the pause before the next attempt
       end() { run.outdated = true; end(); },
       check() { if (run.outdated) throw new Outdated(); },
       async step(fn) {
@@ -68,19 +71,22 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
       },
       async pause(ms) {
         let timer;
-        try { await run.step(() => new Promise((r) => { timer = setTimeout(r, ms); })); } finally { clearTimeout(timer); }
+        try {
+          await run.step(() => new Promise((r) => { timer = setTimeout(r, ms); if (kind === 'reconnect') run.skip = r; }));
+        } finally { clearTimeout(timer); run.skip = () => {}; }
       },
     };
     return run;
   }
 
   async function up(run) {
-    // restoring a connection: the configuration is the same, rules that are there stay
-    if (killSwitch.wanted() && !(run.kind === 'reconnect' && killSwitch.enabled())) await run.step(() => killSwitch.enable());
-    await run.step(() => tunnel.connect());
+    // `wanted` is asked in the step itself: the person may have changed it a moment ago.
+    // Restoring a connection: the configuration is the same, rules that are there stay.
+    await run.step(() => (killSwitch.wanted() && !(run.kind === 'reconnect' && killSwitch.enabled()) ? killSwitch.enable() : undefined));
     try {
+      await run.step(() => { isUp = false; return tunnel.connect(); }); // until here the tunnel before is still there
       if (verify && !(await run.step(verify))) throw Object.assign(new Error('No WireGuard handshake'), { code: 'no_handshake' });
-      if (killSwitch.wanted() && !killSwitch.enabled()) await run.step(() => killSwitch.enable());
+      await run.step(() => (killSwitch.wanted() && !killSwitch.enabled() ? killSwitch.enable() : undefined));
       if (killSwitch.wanted() && !killSwitch.enabled()) throw Object.assign(new Error('The kill switch does not block'), { code: 'kill_switch' });
     } catch (err) {
       // not when somebody disconnected: that is done there
@@ -91,6 +97,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
 
   /** What belongs to a connection that is up: an error there is no failed connect. */
   async function after(run, connected) {
+    run.check(); // disconnected at the very end: not up
     isUp = true;
     try {
       await connected(run);
@@ -118,6 +125,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
   }
 
   const flow = {
+    get up() { return isUp; },
     get busy() { return !!current; },
     get reconnecting() { return !!current && current.kind === 'reconnect'; },
     get stops() { return stops; },
@@ -133,12 +141,9 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
     },
 
     connect({ prepare = async () => {}, connected, failed }) {
-      if (current && current.kind === 'reconnect') {
-        log.debug('Reconnect already in progress, nothing to connect');
-        return Promise.resolve(false);
-      }
+      // while the connection is being restored: the next attempt begins now
+      if (current) current.skip();
       if (current) return current.done;
-      isUp = false;
       return start('connect', async (run) => {
         try {
           await prepare(run);

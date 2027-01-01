@@ -7,7 +7,7 @@ const { createConnectionFlow } = require('../src/lifecycle/connection-flow');
 const turn = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 
 /** A flow with a tunnel and a kill switch that write down what they do; `hold(name)` stops at a step until released. */
-function setup({ wanted = true, verify, maxRetries = 3, blocks = true } = {}) {
+function setup({ wanted = true, verify, maxRetries = 3, blocks = true, reconnectDelay = () => 1 } = {}) {
   const seen = []; const held = new Map(); const fails = [];
   const at = async (name) => { seen.push(name); const h = held.get(name); if (h) { h.reached(); await h.gate; } };
   const hold = (name) => {
@@ -28,7 +28,7 @@ function setup({ wanted = true, verify, maxRetries = 3, blocks = true } = {}) {
     disconnect: async () => { await at('tunnel down'); world.tunnel = false; },
   };
   const flow = createConnectionFlow({
-    log: { info() {}, warn() {}, debug() {}, error() {} }, tunnel, killSwitch, reconnectDelay: () => 1, maxRetries,
+    log: { info() {}, warn() {}, debug() {}, error() {} }, tunnel, killSwitch, reconnectDelay, maxRetries,
     verify: verify && (async () => { await at('verify'); return verify(); }),
   });
   const says = [];
@@ -155,13 +155,62 @@ describe('connection flow', () => {
     assert.deepEqual([u.says, u.flow.busy], [['failed c'], false]);
   });
 
-  it('one at a time: a second connect joins; while restoring nothing is done', async () => {
+  it('one at a time: a second connect joins', async () => {
     const s = setup();
     assert.deepEqual(await Promise.all([s.connect(), s.connect()]), [true, true]);
     assert.equal(s.says.length, 1);
+  });
+
+  it('a connect while the connection is being restored: the next attempt begins at once', async () => {
+    const s = setup({ reconnectDelay: () => 60000 });
+    await s.connect();
     const restoring = s.flow.reconnect(s.handlers);
-    assert.equal(await s.connect(), false);
+    await turn();
+    assert.equal(s.seen.filter((x) => x === 'tunnel').length, 1, 'it waits');
+    assert.equal(await s.connect(), true);
     assert.equal(await restoring, true);
+    assert.deepEqual([s.says, s.seen.filter((x) => x === 'prepare').length], [['connected', 'connected'], 1]);
+  });
+
+  it('a disconnect at the very end of a connect counts: nothing is said, a loss later restores nothing', async () => {
+    // in each of the microtasks around the end of the last step
+    for (let n = 0; n < 12; n++) {
+      const s = setup();
+      const h = s.hold('tunnel');
+      const on = s.connect();
+      await h.arrived;
+      h.release();
+      for (let i = 0; i < n; i++) await null;
+      const before = s.says.length;
+      const off = s.disconnect();
+      await Promise.all([on, off]);
+      assert.deepEqual(s.says.slice(before), ['disconnected'], `after ${n}`);
+      assert.equal(s.flow.up, false, `after ${n}`);
+      assert.equal(await s.flow.reconnect(s.handlers), false, `after ${n}`);
+      assert.equal(s.world.tunnel, false, `after ${n}`);
+    }
+  });
+
+  it('the kill switch turned off while connecting stays off', async () => {
+    const s = setup();
+    const h = s.hold('prepare');
+    const on = s.connect();
+    await h.arrived;
+    h.release();
+    for (let i = 0; i < 20 && !s.seen.includes('block'); i++) { s.world.wanted = false; await null; }
+    assert.equal(await on, true);
+    assert.deepEqual([s.seen.includes('block'), s.world.blocks], [false, false]);
+  });
+
+  it('a connect that fails before the tunnel is touched leaves the one that is there; a loss is still restored', async () => {
+    const s = setup();
+    await s.connect();
+    assert.equal(await s.flow.connect({ ...s.handlers, prepare: async () => { throw new Error('config'); } }), false);
+    assert.deepEqual([s.flow.up, s.world.tunnel, s.says], [true, true, ['connected', 'failed config']]);
+    assert.equal(await s.flow.reconnect(s.handlers), true);
+    s.fails.push(new Error('adapter'));
+    assert.equal(await s.connect(), false);
+    assert.deepEqual([s.flow.up, s.world.tunnel], [false, false]);
   });
 
   it('a loss that is noticed only after the disconnect restores nothing', async () => {
