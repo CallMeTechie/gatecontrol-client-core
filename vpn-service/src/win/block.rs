@@ -3,10 +3,13 @@
 //! Die Filter gelten weiter, wenn der Dienst endet oder abstürzt, und auch nach einem Neustart.
 
 use super::{check, failed, wide, Failed, SERVICE};
-use std::net::IpAddr;
+use crate::nets;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{LocalFree, FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, HANDLE, HLOCAL};
+use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_TABLE};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
 use windows::Win32::Security::Authorization::*;
 use windows::Win32::Security::{LookupAccountNameW, PSECURITY_DESCRIPTOR, PSID, SID_NAME_USE};
 
@@ -140,17 +143,43 @@ impl Drop for Engine {
     }
 }
 
+/// Die Netze der Adapter, ohne den Tunnel.
+fn own_nets(tunnel: Option<u64>) -> Result<Vec<(IpAddr, u8)>, Failed> {
+    let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    check("own_nets", unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) }.0)?;
+    let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize) };
+    let mut nets: Vec<_> = rows
+        .iter()
+        .filter(|r| Some(unsafe { r.InterfaceLuid.Value }) != tunnel)
+        .filter_map(|r| {
+            let ip: IpAddr = unsafe {
+                match r.Address.si_family {
+                    AF_INET => Ipv4Addr::from(u32::from_be(r.Address.Ipv4.sin_addr.S_un.S_addr)).into(),
+                    AF_INET6 => Ipv6Addr::from(r.Address.Ipv6.sin6_addr.u.Byte).into(),
+                    _ => return None,
+                }
+            };
+            nets::own(ip, r.OnLinkPrefixLength)
+        })
+        .collect();
+    unsafe { FreeMibTable(table.cast()) };
+    nets.sort();
+    nets.dedup();
+    Ok(nets)
+}
+
 fn cond(field: GUID, kind: FWP_DATA_TYPE, value: FWP_CONDITION_VALUE0_0, how: FWP_MATCH_TYPE) -> FWPM_FILTER_CONDITION0 {
     FWPM_FILTER_CONDITION0 { fieldKey: field, matchType: how, conditionValue: FWP_CONDITION_VALUE0 { r#type: kind, Anonymous: value } }
 }
 
-/// Erlaubt bleiben: der PC selbst, der Tunnel, das Heimnetz, die Adresse vom Router (DHCP), die Nachbarsuche von IPv6; die
-/// Gegenstelle des Tunnels und der Server nur für diesen Dienst. Es fehlt noch: das eigene Netz mit öffentlichen Adressen.
+/// Erlaubt bleiben: der PC selbst, der Tunnel, das Heimnetz, das eigene Netz (nets.rs), die Adresse vom Router (DHCP), die Nachbarsuche von IPv6; die
+/// Gegenstelle des Tunnels und der Server nur für diesen Dienst.
 /// `trial`: Im Versuch liegt die Gegenstelle auf demselben Rechner. Verbindungen dieses PCs zu sich selbst sind dann nicht
 /// allgemein erlaubt, sonst käme jedes Programm zu ihr; genannt sind das Merkmal für den Treiber und das Programm der Gegenstelle.
 pub fn on(tunnel: Option<u64>, endpoint: Option<(IpAddr, u16)>, server: Option<(IpAddr, u16)>, trial: Option<(u8, std::path::PathBuf)>) -> Result<(), Failed> {
     let (mut kernel, mut service) = (Who::kernel(trial.as_ref().map_or(b's', |t| t.0))?, Who::service()?);
     let mut peer = trial.as_ref().filter(|t| t.1.is_absolute()).map(|t| Who::new(&t.1, None)).transpose()?;
+    let own = own_nets(tunnel)?;
     let e = Engine::open()?;
     let mut name: Vec<u16> = super::wide("GateControl VPN (Versuch)");
     let show = FWPM_DISPLAY_DATA0 { name: PWSTR(name.as_mut_ptr()), description: PWSTR::null() };
@@ -224,6 +253,29 @@ pub fn on(tunnel: Option<u64>, endpoint: Option<(IpAddr, u16)>, server: Option<(
                 add(layer, true, &mut c)?;
             }
             // mehrere Werte zum selben Merkmal: einer davon genügt
+            let mut own4: Vec<_> = own
+                .iter()
+                .filter_map(|(ip, p)| match ip {
+                    IpAddr::V4(a) if v4 => Some(FWP_V4_ADDR_AND_MASK { addr: (*a).into(), mask: u32::MAX << (32 - *p as u32) }),
+                    _ => None,
+                })
+                .collect();
+            let mut own6: Vec<_> = own
+                .iter()
+                .filter_map(|(ip, p)| match ip {
+                    IpAddr::V6(a) if !v4 => Some(FWP_V6_ADDR_AND_MASK { addr: a.octets(), prefixLength: *p }),
+                    _ => None,
+                })
+                .collect();
+            let mut c: Vec<_> = own4
+                .iter_mut()
+                .map(|n| equal(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_V4_ADDR_MASK, FWP_CONDITION_VALUE0_0 { v4AddrMask: n }))
+                .chain(own6.iter_mut().map(|n| equal(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_V6_ADDR_MASK, FWP_CONDITION_VALUE0_0 { v6AddrMask: n })))
+                .collect();
+            // ohne Bedingung wäre alles erlaubt
+            if !c.is_empty() {
+                add(layer, true, &mut c)?;
+            }
             if v4 {
                 let mut nets = HOME.map(|(addr, mask)| FWP_V4_ADDR_AND_MASK { addr, mask });
                 let mut home: Vec<_> =
