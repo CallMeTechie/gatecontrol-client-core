@@ -564,7 +564,7 @@ class MailApi {
   // ── Drive ────────────────────────────────────────────────
 
   async suggest(id, aid) {
-    const r = await this.api('POST', `messages/${this._id(id)}/attachments/${this._id(aid)}/drive/suggest`, { body: {}, timeout: 120000 });
+    const r = await this.api('POST', `messages/${this._id(id)}/attachments/${this._id(aid)}/drive/suggest`, { body: {}, timeout: 120000, reads: true });
     return { suggestion: mail.normalizeSuggestion(r.suggestion), duplicate: r.duplicate === true };
   }
 
@@ -857,7 +857,7 @@ class MailApi {
   async mergePreview(ids) {
     const body = mail.previewBody({ ids });
     if (!body) throw this._bad('ids');
-    const p = mail.normalizePreview((await this.api('POST', 'cards/merge/preview', { body, timeout: 60000 })).preview);
+    const p = mail.normalizePreview((await this.api('POST', 'cards/merge/preview', { body, timeout: 60000, reads: true })).preview);
     if (!p) throw new MailError('bad preview answer', { code: 'bad_response' });
     return p;
   }
@@ -928,14 +928,14 @@ class MailApi {
   async freeBusy(input) {
     const body = mail.freeBusyBody(input);
     if (!body) throw this._bad('freebusy');
-    return mail.normalizeFreeBusy(await this.api('POST', 'freebusy', { body, timeout: 60000 }));
+    return mail.normalizeFreeBusy(await this.api('POST', 'freebusy', { body, timeout: 60000, reads: true }));
   }
 
   /** POST freebusy/suggest { duration, from?, to?, attendees, resources?, limit? } → { items, unknown, workHours, timeZone }. */
   async suggestTimes(input) {
     const body = mail.suggestBody(input);
     if (!body) throw this._bad('suggest');
-    return mail.normalizeSuggest(await this.api('POST', 'freebusy/suggest', { body, timeout: 60000 }));
+    return mail.normalizeSuggest(await this.api('POST', 'freebusy/suggest', { body, timeout: 60000, reads: true }));
   }
 
   /** GET calendars/<id>/shares → { items: [Share], freeBusy }. */

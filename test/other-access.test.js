@@ -32,6 +32,8 @@ const { createMemoryStore } = require('./fixtures/memory-store');
 const { driveServer } = require('./fixtures/drive-server');
 const { notesServer, FEATURES, STAGE1, STAGE2 } = require('./fixtures/notes-server');
 const { gatedropServer } = require('./fixtures/gatedrop-server');
+const DnsProtectService = require('../src/services/dns-protect');
+const MailApi = require('../src/services/mail-api');
 const { registerMailHandlers } = require('../src/ipc/mail-handlers');
 
 const log = { info() {}, warn() {}, debug() {}, error() {} };
@@ -215,7 +217,36 @@ describe('Fernzugriff (this PC as the host)', () => {
   });
 });
 
+describe('DNS-Schutz', () => {
+  it('what a typed address is about: no answer, nor „erlauben“, of the account before', async () => {
+    const a = { apiKey: 'one', serverUrl: 'https://gc.example.com' };
+    const sent = [];
+    a.client = { request: async (c) => { sent.push(c.url); a.apiKey = 'two'; return { status: 200, data: { ok: true, page: { domain: 'shop.example', blocked: true, can: 'allow' } } }; } };
+    const s = new DnsProtectService({ api: new MessengerApi({ apiClient: a, log }), log, getLocale: () => 'de' });
+    s._pages = (fn) => fn('/base/'); // (which plugin it is: test/dns-protect.test.js)
+    await assert.rejects(s.checkPage({ domain: 'shop.example' }), changed);
+    assert.equal(sent.length, 1);
+  });
+});
+
 describe('Mail: what was done is told to the page', () => {
+  it('a question of Mail is not one of it: nothing was „done“', async () => {
+    const day = Date.parse('2026-11-08T08:00:00Z');
+    const calls = {
+      'freebusy$': (m) => m.freeBusy({ from: day, to: day + 3600000, attendees: [{ email: 'anna@example.com' }] }),
+      'freebusy/suggest$': (m) => m.suggestTimes({ duration: 30, attendees: [{ email: 'anna@example.com' }] }),
+      'cards/merge/preview$': (m) => m.mergePreview([1, 2]),
+      'drive/suggest$': (m) => m.suggest(1, 2),
+      'search$': (m) => m.search({ q: 'rechnung' }, { post: true }),
+      'search/understand$': (m) => m.understand('Rechnung vom Amt'),
+    };
+    for (const [route, call] of Object.entries(calls)) {
+      const a = { apiKey: 'one', serverUrl: 'https://gc.example.com' };
+      a.client = { request: async (c) => { assert.match(c.url, new RegExp(route)); a.apiKey = 'two'; return { status: 200, data: { ok: true } }; } };
+      await assert.rejects(call(new MailApi({ apiClient: a, log })), (e) => changed(e) && e.done === undefined, route);
+    }
+  });
+
   it('server_changed with detail.done', async () => {
     const handlers = new Map();
     const err = Object.assign(new MessengerApi.MessengerError('x', { code: 'server_changed' }), { done: true });
