@@ -173,10 +173,10 @@ class DriveApi {
    * JSON call below …/gatecontrol-drive/api/. Drive 1.24 ('homeCachePreviews'): a GET carries `X-GC-Local` and the
    * previews' hints of its answer are kept (_keepPreviewLans).
    */
-  api(method, p, { body, params, timeout = JSON_TIMEOUT_MS, headers = null } = {}) {
+  api(method, p, { body, params, timeout = JSON_TIMEOUT_MS, headers = null, reads = false } = {}) {
     const lans = method === 'GET' && this._previewLanOn();
     const h = lans && !headers ? HC.localHeaders(this.getInterfaces) : headers;
-    const run = this.http._call(method, drive.API_BASE + p, { body, params: { ...(params || {}), ...this._lang() }, timeout, ...(h && Object.keys(h).length ? { headers: h } : {}) });
+    const run = this.http._call(method, drive.API_BASE + p, { body, params: { ...(params || {}), ...this._lang() }, timeout, reads, ...(h && Object.keys(h).length ? { headers: h } : {}) });
     return lans ? run.then((data) => { this._keepPreviewLans(data); return data; }) : run;
   }
 
@@ -548,7 +548,7 @@ class DriveApi {
   /** POST ops/check { op, ids, target? } → { files, folders, bytes, conflicts, blocked } (changes nothing) */
   async opsCheck(o) {
     const { onConflict, ...rest } = o || {};
-    const r = drive.normalizeOpCheck(await this.api('POST', 'ops/check', { body: this._opBody(rest), timeout: 120000 }));
+    const r = drive.normalizeOpCheck(await this.api('POST', 'ops/check', { body: this._opBody(rest), timeout: 120000, reads: true }));
     if (!r) throw new DriveError('bad check answer', { code: 'bad_response' });
     return r;
   }
@@ -588,7 +588,7 @@ class DriveApi {
     const body = { ids: list };
     const n = typeof name === 'string' ? drive.safeName(name) : null;
     if (n) body.name = n;
-    const z = drive.normalizeZip(await this.api('POST', 'zip', { body, timeout: 120000 }));
+    const z = drive.normalizeZip(await this.api('POST', 'zip', { body, timeout: 120000, reads: true }));
     if (!z) throw new DriveError('bad zip answer', { code: 'bad_response' });
     return z;
   }
@@ -622,7 +622,7 @@ class DriveApi {
     const body = { parentId: this._id(parentId), name };
     if (drive.sha256Of(sha256)) body.sha256 = drive.sha256Of(sha256);
     if (drive.count(size) !== null) body.size = size;
-    const c = drive.normalizeUploadCheck(await this.api('POST', 'uploads/check', { body }));
+    const c = drive.normalizeUploadCheck(await this.api('POST', 'uploads/check', { body, reads: true }));
     if (!c) throw new DriveError('bad check answer', { code: 'bad_response' });
     return c;
   }
@@ -1173,7 +1173,7 @@ class DriveApi {
 
   /** POST nodes/<id>/insight: recognise again (write right; 422 unsupported { reason: no_text | media_disabled }) */
   recognize(id) {
-    return this._insight(this.api('POST', `nodes/${this._id(id)}/insight`, { body: {} }));
+    return this._insight(this.api('POST', `nodes/${this._id(id)}/insight`, { body: {}, reads: true }));
   }
 
   /** POST nodes/<id>/insight/apply { name?: true, folder?: true } → { node, insight } */
@@ -1256,7 +1256,7 @@ class DriveApi {
   async ask(q, { area = null } = {}) {
     const text = typeof q === 'string' ? q.replace(/[\u0000-\u001F\u007F]/g, ' ').trim() : '';
     if (text.length < 3 || text.length > 300) throw new DriveError('invalid question', { code: 'invalid' });
-    const r = drive.normalizeAsk(await this.api('POST', 'ask', { body: { q: text, ...this._area(area) }, timeout: 120000 }));
+    const r = drive.normalizeAsk(await this.api('POST', 'ask', { body: { q: text, ...this._area(area) }, timeout: 120000, reads: true }));
     if (!r) throw new DriveError('bad answer', { code: 'bad_response' });
     return r;
   }
@@ -1271,7 +1271,7 @@ class DriveApi {
   async scanClassify({ mediaIds, text = null } = {}) {
     const body = { mediaIds: this._mediaIds(mediaIds) };
     if (typeof text === 'string' && text.trim()) body.text = text.slice(0, drive.TEXT_MAX);
-    const r = drive.normalizeScanClass(await this.api('POST', 'scans/classify', { body, timeout: 120000 }));
+    const r = drive.normalizeScanClass(await this.api('POST', 'scans/classify', { body, timeout: 120000, reads: true }));
     if (!r) throw new DriveError('bad classify answer', { code: 'bad_response' });
     return r;
   }
@@ -1293,7 +1293,7 @@ class DriveApi {
       if (images.length > drive.SCAN_PAGES_MAX || !images.every(Buffer.isBuffer)) throw new DriveError('invalid images', { code: 'invalid' });
       body.images = images.map((b) => b.toString('base64'));
     }
-    const r = drive.normalizeScanConvert(await this.api('POST', 'scans/convert', { body, timeout: 300000 }));
+    const r = drive.normalizeScanConvert(await this.api('POST', 'scans/convert', { body, timeout: 300000, reads: true }));
     if (!r) throw new DriveError('bad convert answer', { code: 'bad_response' });
     return r;
   }
@@ -1332,7 +1332,7 @@ class DriveApi {
 
   /** POST nodes/<id>/office → { url, mode: 'edit' | 'view', expiresAt } (409 encrypted / office_unavailable) */
   async office(id) {
-    const r = drive.normalizeOffice(await this.api('POST', `nodes/${this._id(id)}/office`, { body: {} }));
+    const r = drive.normalizeOffice(await this.api('POST', `nodes/${this._id(id)}/office`, { body: {}, reads: true }));
     if (!r) throw new DriveError('bad office answer', { code: 'bad_response' });
     return r;
   }

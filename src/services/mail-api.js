@@ -139,9 +139,9 @@ class MailApi {
   }
 
   /** JSON call below …/gatecontrol-mail/api/. */
-  async api(method, p, { body, params, timeout = JSON_TIMEOUT_MS } = {}) {
+  async api(method, p, { body, params, timeout = JSON_TIMEOUT_MS, reads = false } = {}) {
     try {
-      return await this.http._call(method, mail.API_BASE + p, { body, params: { ...(params || {}), ...this._lang() }, timeout });
+      return await this.http._call(method, mail.API_BASE + p, { body, params: { ...(params || {}), ...this._lang() }, timeout, reads });
     } catch (err) {
       throw pluginError(err);
     }
@@ -182,7 +182,7 @@ class MailApi {
 
   async discover(email) {
     if (!mail.isEmail(email)) throw new MailError('invalid email', { code: 'invalid' });
-    return mail.normalizeDiscover(await this.api('POST', 'accounts/discover', { body: { email: email.trim() }, timeout: ACCOUNT_TIMEOUT_MS }));
+    return mail.normalizeDiscover(await this.api('POST', 'accounts/discover', { body: { email: email.trim() }, timeout: ACCOUNT_TIMEOUT_MS, reads: true }));
   }
 
   _account(r) {
@@ -237,7 +237,7 @@ class MailApi {
     const params = mail.searchQuery(query);
     if (!params) throw new MailError('invalid search', { code: 'invalid' });
     const timeout = params.stage && params.stage !== 'far' ? JSON_TIMEOUT_MS : 60000;
-    return mail.normalizeList(await (post ? this.api('POST', 'search', { body: mail.searchBody(params), timeout }) : this.api('GET', 'search', { params, timeout })));
+    return mail.normalizeList(await (post ? this.api('POST', 'search', { body: mail.searchBody(params), timeout, reads: true }) : this.api('GET', 'search', { params, timeout })));
   }
 
   /** „Mit KI“ (feature `aiSearch`): a sentence → filters. Only the sentence and the day go along. */
@@ -264,7 +264,7 @@ class MailApi {
     const who = this.scope();
     // another sign-in meanwhile: the answer is about the mails of the one before
     const mine = (r) => { if (this.scope() !== who) throw new MailError('server changed', { code: 'server_changed' }); return r; };
-    let r = mine(await this.api('POST', p, { body, timeout: 60000 }));
+    let r = mine(await this.api('POST', p, { body, timeout: 60000, reads: true }));
     let missed = 0;
     while (r && typeof r.pending === 'string') {
       if (!/^[0-9a-f]{24}$/.test(r.pending) || Date.now() > until) throw new MailError('no answer in time', { code: 'timeout' });

@@ -119,7 +119,7 @@ class NotesApi {
   }
 
   async parse(text, area) {
-    const r = await this.api('POST', 'parse', { body: { text, ...(area ? { area } : {}) } });
+    const r = await this.api('POST', 'parse', { body: { text, ...(area ? { area } : {}) }, reads: true });
     return N.normalizeParsed(r.parsed);
   }
 
@@ -129,13 +129,13 @@ class NotesApi {
    */
   async suggest(text, area, listId = null) {
     // `listId` (plugin 1.6.0): the list the line is typed in — only there the server reads stars
-    const r = await this.api('POST', 'parse', { body: { text, ...(area ? { area } : {}), ...(listId ? { listId } : {}) } });
+    const r = await this.api('POST', 'parse', { body: { text, ...(area ? { area } : {}), ...(listId ? { listId } : {}) }, reads: true });
     return { parsed: N.normalizeParsed(r.parsed), attach: N.normalizeAttach(r.attach), place: N.normalizePlaceSuggest(r.place) };
   }
 
   /** POST parse { text, mode: 'event' } (plugin 1.9.0) → what the parser makes of the line as an event (location, endTime …). */
   async parseEvent(text) {
-    const r = await this.api('POST', 'parse', { body: { text, mode: 'event' } });
+    const r = await this.api('POST', 'parse', { body: { text, mode: 'event' }, reads: true });
     return N.normalizeParsed(r.parsed);
   }
 
@@ -271,7 +271,7 @@ class NotesApi {
   async setPlaceFav(body) { return N.normalizeFavs((await this.api('PUT', 'places/favs', { body })).favs); }
 
   /** POST places/search (utils/notes.js placeSearchArg: near one of the person's places — no position leaves this PC). */
-  async searchPlaces(body) { return N.normalizePlaceSearch(await this.api('POST', 'places/search', { body, timeout: PLACE_SEARCH_TIMEOUT_MS })); }
+  async searchPlaces(body) { return N.normalizePlaceSearch(await this.api('POST', 'places/search', { body, timeout: PLACE_SEARCH_TIMEOUT_MS, reads: true })); }
 
   /** POST tasks/<id>/place/consent { accept } — the person whose phone is to watch the place → 'accepted' | 'declined' */
   async placeConsent(id, accept) {
