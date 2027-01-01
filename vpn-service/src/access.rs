@@ -326,7 +326,14 @@ impl<A: Ask> Access<A> {
     fn policy(&self, server: &str, key: &Secret, etag: Option<&str>) -> Result<Option<(Policy, Option<String>)>, Why> {
         Ok(self.json::<PolicyAnswer>(server, "/api/v1/client/policy", key, etag)?.map(|(a, etag)| {
             let p = a.policy;
-            (Policy { always_on: p.auto_connect == AutoConnect::AlwaysOn, kill_switch: p.kill_switch == KillSwitch::Required }, short(etag))
+            (
+                Policy {
+                    always_on: p.auto_connect == AutoConnect::AlwaysOn,
+                    boot: p.auto_connect != AutoConnect::User,
+                    kill_switch: p.kill_switch == KillSwitch::Required,
+                },
+                short(etag),
+            )
         }))
     }
 
@@ -494,7 +501,7 @@ mod tests {
         let k = t.on_disk();
         assert_eq!(
             (k.server.as_deref(), k.policy, k.policy_etag.as_deref(), k.config_hash.as_deref()),
-            (Some(S), Some(Policy { always_on: true, kill_switch: true }), Some("\"v1\""), Some("h1"))
+            (Some(S), Some(Policy { always_on: true, boot: true, kill_switch: true }), Some("\"v1\""), Some("h1"))
         );
         assert!(k.candidates.is_empty());
 
@@ -653,7 +660,7 @@ mod tests {
         // das Gerät hat am Server neue WireGuard-Schlüssel: mit demselben Zugang ist das in Ordnung
         t.says([policy("required", "user"), config(&wg(K2, "10.8.0.2"), "h2")]);
         assert_eq!(t.a.look(), Ok(Changed { config: true, policy: true }));
-        assert_eq!((t.on_disk().config_hash, t.on_disk().policy), (Some("h2".into()), Some(Policy { always_on: false, kill_switch: true })));
+        assert_eq!((t.on_disk().config_hash, t.on_disk().policy), (Some("h2".into()), Some(Policy { always_on: false, boot: false, kill_switch: true })));
 
         // nichts davon nimmt etwas weg, was schon gilt
         let before = t.on_disk();
@@ -675,7 +682,7 @@ mod tests {
         // eine neue Richtlinie gilt, auch wenn die Konfiguration daneben nicht zu gebrauchen ist
         t.says([policy("user", "always_on"), config("x", "h3")]);
         assert_eq!(t.a.look(), Err(Why::Answer));
-        assert_eq!(t.on_disk().policy, Some(Policy { always_on: true, kill_switch: false }));
+        assert_eq!(t.on_disk().policy, Some(Policy { always_on: true, boot: true, kill_switch: false }));
         assert_eq!(t.on_disk().config, before.config);
     }
 

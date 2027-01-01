@@ -28,6 +28,10 @@ pub trait Net: Send + Sync + 'static {
     fn resolve(&self, name: &str, shut: bool) -> Vec<IpAddr>;
     /// Der Dienst beginnt: wegräumen, was von einem früheren Ende übrig ist
     fn begin(&self) {}
+    /// Zum ersten Mal gefragt, seit der PC hochgefahren ist? Ein Absturz oder ein Update des Dienstes ist kein Hochfahren.
+    fn booted(&self) -> bool {
+        false
+    }
     /// Adapter, Adresse, Namensserver, Routen. Geht etwas davon nicht, ist danach nichts davon da.
     fn up(&self, c: &Conf, to: SocketAddr) -> Result<(), &'static str>;
     /// Der Server unter einer anderen Adresse, sonst bleibt alles

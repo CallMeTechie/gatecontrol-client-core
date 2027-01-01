@@ -291,6 +291,9 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     assert.deepEqual(one(await asPerson('ask', order('look'))), ok);
     assert.match(stored().config, /10\.8\.0\.7/);
     assert.deepEqual(one(await adminAsync('ask', order('disconnect'))), refused('policy'));
+    // the switches of the whole PC: an administrator only, and not against the server
+    assert.deepEqual(one(await asPerson('ask', order('set', { boot: false }))), refused('admin_needed'));
+    assert.deepEqual(one(await adminAsync('ask', order('set', { boot: false }))), refused('policy'));
 
     // a start: known at once, then it asks by itself; the server away changes nothing
     srv.asked = [];
@@ -302,7 +305,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     good.closeAllConnections();
     assert.deepEqual(one(await asPerson('ask', order('look'))), refused('unreachable'));
     const [, gone] = await adminAsync('ask', order('status'));
-    assert.deepEqual([gone.vpn, gone.rules.always_on], [{ state: 'connecting', waits: gone.vpn.waits, problem: 'unreachable' }, true]);
+    assert.deepEqual([gone.vpn, gone.rules.always_on], [{ state: 'connecting', waits: gone.vpn.waits, problem: 'unreachable', boot: 'required' }, true]);
 
     // a server that does not answer does not hold up the state or the end
     const mute = net.createServer((s) => { s.on('error', () => {}); }); // the service goes away in the middle of it
@@ -364,6 +367,27 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.equal((await one('connect')).ok, true);
       console.log(`connect again: ${Date.now() - began} ms`);
       assert.equal(await echo(), true);
+
+      // "connect when Windows starts" switched off: a crash is no start of Windows. The volatile key stands for it: gone with a restart of the PC.
+      const switches = async (o) => assert.deepEqual((await adminAsync('ask', order('set', o))).at(-1), { ok: true });
+      const mark = 'HKLM\\SOFTWARE\\GateControlVpnService';
+      await switches({ boot: false, admin_only: true });
+      assert.deepEqual(await one('disconnect'), refused('admin_needed'));
+      spawnSync('taskkill', ['/f', '/im', 'gc-vpn-service.exe']);
+      await until('STOPPED');
+      await start();
+      await wait('connected');
+      await stop();
+      assert.equal(spawnSync('reg', ['delete', mark, '/f']).status, 0);
+      await start();
+      await sleep(2000);
+      assert.deepEqual([await vpn(), adapter()], [{ state: 'off', boot: 'off' }, '']);
+      await switches({ boot: true, admin_only: false });
+      assert.equal((await one('connect')).ok, true);
+      await stop();
+      assert.equal(spawnSync('reg', ['delete', mark, '/f']).status, 0);
+      await start();
+      await wait('connected');
 
       // everything through the tunnel, to a server that does not answer: the way to it stays beside the tunnel
       const router = powershell("(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).NextHop");

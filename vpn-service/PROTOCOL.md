@@ -22,19 +22,21 @@ und die vorige; sonst `{"ok":false,"code":"version","versions":[älteste, neuest
 
 | Auftrag | Antwort |
 |---|---|
-| `{"order":"status"}` | `{"ok":true,"vpn":{"state","waits","problem","sent","received","kill_switch","blocked","suspended","block_problem"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
+| `{"order":"status"}` | `{"ok":true,"vpn":{"state","waits","problem","sent","received","kill_switch","blocked","suspended","block_problem","boot"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
 | `{"order":"connect"}` | `{"ok":true,"n"}`, sobald der Server geantwortet hat; sonst nach höchstens 20 Sekunden eine Ablehnung, versucht wird es weiter |
 | `{"order":"disconnect"}` | `{"ok":true,"n"}`; beendet ein laufendes Verbinden (dort `ended`) |
 | `{"order":"killswitch","on":true}` oder `false` | `{"ok":true,"n"}` |
 | `{"order":"setup","server","key"}` | `{"ok":true}`: Zugang eingerichtet. Nur mit Administratorrechten |
 | `{"order":"renew","key"}` | `{"ok":true}`: neuer Schlüssel für dasselbe Gerät am eingerichteten Server |
+| `{"order":"set","boot","admin_only"}` | `{"ok":true}`: Schalter für den ganzen PC, mindestens einer, `true` oder `false`. Nur mit Administratorrechten |
 | `{"order":"look"}` | `{"ok":true}`: nachgesehen, ob sich am Server etwas geändert hat |
 
 `state` ist `not_set_up`, `off`, `connecting` oder `connected`. `sent` und `received` sind die Bytes seit dem Verbinden. `waits` sagt,
 warum es noch nicht steht: `name` (der Name des Servers lässt sich nicht auflösen), `no_answer` (er antwortet nicht), `driver` (wireguard.dll
 oder ihr Treiber geht nicht), `windows` (etwas anderes in Windows). `kill_switch`: Die Person will ihn. `blocked`: Die Sperre steht.
 `suspended`: Der Notausgang hat sie ausgesetzt. `block_problem`: Windows lehnt die letzte Änderung daran ab, es gilt weiter, was vorher
-war. Diese vier fehlen, wenn es nicht so ist. `problem` betrifft den Zugang und fehlt, wenn alles stimmt:
+war. Diese vier fehlen, wenn es nicht so ist. `boot`: `off`, wenn der PC beim Hochfahren nicht von selbst verbinden soll, `required`, wenn
+der Server es vorschreibt; sonst fehlt es. `problem` betrifft den Zugang und fehlt, wenn alles stimmt:
 
 | `problem` | Bedeutung |
 |---|---|
@@ -61,7 +63,7 @@ Ablehnung: `{"ok":false,"code"}`, nie mit Texten von Windows, Pfaden oder Adress
 | `waiting` | von diesem Konto wartet schon ein Verbinden | bleibt |
 | `session` | geschaltet wird nur aus einer Sitzung, die gerade benutzt wird | bleibt |
 | `policy` | eine Richtlinie schreibt es vor, auch für Administratoren | bleibt |
-| `admin_needed` | `setup`, oder „Ausschalten nur mit Administratorrechten“ ist an | bleibt |
+| `admin_needed` | `setup`, `set`, oder „Ausschalten nur mit Administratorrechten“ ist an | bleibt |
 | `unreachable`, `certificate` | der Server antwortet nicht brauchbar; sein Zertifikat passt nicht | bleibt |
 | `refused`, `forbidden`, `off` | der Server kennt den Schlüssel nicht; lässt das Gerät nicht; hat es ausgeschaltet | bleibt |
 | `answer` | der Server hat keine gültige Konfiguration oder Richtlinie geschickt | bleibt |
@@ -71,7 +73,7 @@ Ablehnung: `{"ok":false,"code"}`, nie mit Texten von Windows, Pfaden oder Adress
 | `ended` | ein Trennen kam dazwischen, oder der Dienst hält an | bleibt |
 | `not_set_up` | noch kein Zugang eingerichtet | bleibt |
 
-`setup` und `renew` zählen wie Schaltvorgänge. Alle drei Aufträge zum Zugang laufen neben der Reihe: Ein langsamer Server hält das Trennen
+`setup`, `set` und `renew` zählen wie Schaltvorgänge. Alle drei Aufträge zum Zugang laufen neben der Reihe: Ein langsamer Server hält das Trennen
 nicht auf.
 
 Trennen wird nie wegen einer Zahl abgelehnt. Es zählt für sich; ab dem 31. in einer Minute wartet jedes weitere eine Sekunde.
@@ -96,6 +98,12 @@ Befehle (`PostUp` und ähnliche) gibt es nicht.
 Ein Faden hält ihn so, wie er sein soll (`src/tunnel.rs`), alle anderen sagen nur, was gewünscht ist. Er soll stehen, wenn die Richtlinie
 es verlangt, oder wenn jemand verbunden und seitdem nicht getrennt hat. Das steht in `tunnel.json` neben `state.json` und gilt auch
 nach einem Neustart; das Ende des Dienstes oder ein Update zählen nicht als Trennen.
+
+Beim Hochfahren des PCs kommen zwei Schalter dazu: Ist `boot` aus, bleibt der Tunnel dann weg, bis jemand verbindet. Schreibt der Server
+das Verbinden vor, kommt er, auch wenn zuletzt jemand getrennt hat. Ein Absturz des Dienstes ist kein Hochfahren: Danach steht alles wie
+vorher, auch der Kill-Switch. Woran er das Hochfahren erkennt: an einem flüchtigen Schlüssel in der Registry
+(`HKLM\SOFTWARE\GateControlVpnService`), den nur Administratoren ändern können. Mit dem „Schnellstart“ von Windows ist Herunterfahren und
+Einschalten für den Dienst wie Standby, er läuft danach einfach weiter.
 
 - **Verbunden** heißt: Der letzte Handshake ist höchstens 185 Sekunden her. Nennt die Konfiguration kein Lebenszeichen, gilt eines alle 25 Sekunden.
 - **Adresse des Servers:** zuerst, was der Namensserver jetzt nennt, dann die, unter der er zuletzt geantwortet hat, dann die übrigen, je 10

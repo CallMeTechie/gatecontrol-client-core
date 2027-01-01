@@ -19,6 +19,7 @@ use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::{IF_OPER_STATUS, NET_LUID_LH};
 use windows::Win32::Networking::WinSock::*;
 use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 const NAME: &str = "gatecontrol0";
@@ -422,9 +423,37 @@ fn said(f: Failed) -> &'static str {
     }
 }
 
+/// Ein flüchtiger Schlüssel in der Registry ist nach dem Hochfahren weg. Geht es nicht, gilt es nicht als Hochfahren: Dann bleibt alles,
+/// wie es war.
+fn first_since_boot() -> bool {
+    let (mut key, mut how) = (HKEY::default(), REG_CREATE_KEY_DISPOSITION::default());
+    let r = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\GateControlVpnService"),
+            None,
+            None,
+            REG_OPTION_VOLATILE,
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            None,
+            &mut key,
+            Some(&mut how),
+        )
+    };
+    if r != ERROR_SUCCESS {
+        log::warn("Ob der PC gerade hochfuhr, ist nicht festzustellen", Failed("boot", r.0));
+        return false;
+    }
+    let _ = unsafe { RegCloseKey(key) };
+    how == REG_CREATED_NEW_KEY
+}
+
 impl Net for Wg {
     fn begin(&self) {
         forget(&self.ledger);
+    }
+    fn booted(&self) -> bool {
+        first_since_boot()
     }
     fn resolve(&self, name: &str, shut: bool) -> Vec<IpAddr> {
         if shut {
