@@ -23,15 +23,17 @@ class UpdateControl {
     this._area = area;
     this._log = log;
     this._retryMs = retryMs;
-    this._state = { seq: 0, ready: false, downloading: false, problem: null, offered: null, announced: 0, info: null, policy: NO_POLICY };
+    this._state = { run: '', seq: 0, ready: false, downloading: false, problem: null, offered: null, announced: 0, info: null, policy: NO_POLICY };
     this._ready = null;
     this._policy = null;
     this._run = null; // the loop that waits for news
   }
 
   _take(s) {
-    if (!s.ok || s.seq < this._state.seq) return;
-    const was = this._state;
+    // src/system started again: it counts from the beginning, and nothing of before holds
+    const anew = s.run !== this._state.run;
+    if (!s.ok || (!anew && s.seq < this._state.seq)) return;
+    const was = anew ? { ...this._state, announced: 0 } : this._state;
     this._state = s;
     const call = (f, what) => { try { f(what); } catch (err) { this._log?.warn(`Update: ${err.message}`); } };
     if (this._ready && s.announced > was.announced && s.info) call(this._ready, { ...s.info });
@@ -41,22 +43,35 @@ class UpdateControl {
   start(onUpdateReady, { onPolicyChange = null } = {}) {
     this._ready = onUpdateReady;
     this._policy = onPolicyChange;
-    this._area.watch({ on: true });
-    const run = {};
-    this._run = run;
+    const loop = {};
+    this._run = loop;
     (async () => {
-      while (this._run === run) {
-        const s = await this._area.next({ seq: this._state.seq });
-        if (this._run !== run) return;
+      let watched = null; // the run of src/system that looks by itself: one that started again has to be told
+      while (this._run === loop) {
+        const { run, seq } = this._state;
+        let s;
+        try {
+          if (watched === null || (run && watched !== run)) watched = (await this._area.watch({ on: true })).run ?? null;
+          if (this._run !== loop) { this._watch(false); return; }
+          s = await this._area.next({ run, seq });
+        } catch (err) {
+          this._log?.warn(`Update: ${err && err.message}`);
+          s = { ok: false };
+          watched = null;
+        }
+        if (this._run !== loop) return;
         this._take(s);
-        if (!s.ok) await new Promise((r) => { setTimeout(r, this._retryMs).unref?.(); });
+        // no answer, or nothing new in it: never again without a pause
+        if (!s.ok || (s.run === run && s.seq === seq)) await new Promise((r) => { setTimeout(r, this._retryMs).unref?.(); });
       }
     })();
   }
 
+  _watch(on) { Promise.resolve().then(() => this._area.watch({ on })).catch((err) => this._log?.warn(`Update: ${err && err.message}`)); }
+
   stop() {
     this._run = null;
-    this._area.watch({ on: false });
+    this._watch(false);
   }
 
   configure() {}
@@ -95,7 +110,7 @@ class UpdateControl {
   async launchInstaller() { return this._told(await this._area.launch()); }
 
   async _told(a) {
-    this._take(await this._area.state());
+    try { this._take(await this._area.state()); } catch { /* the answer itself counts */ }
     return a.ok ? a : { ok: false, code: a.code, message: a.detail || '' };
   }
 }

@@ -689,6 +689,74 @@ describe('update through src/system', () => {
     assert.equal((await without.prepareInstall()).code, 'not_ready');
   });
 
+  /** An area as the app sees it: what it is asked, and answers from a list (the last one again and again). */
+  function fakeArea(answers) {
+    const asked = [];
+    const blank = { ok: true, ready: false, downloading: false, problem: null, offered: null, announced: 0, info: null, policy: { mandatory: false } };
+    return {
+      asked,
+      count: (order) => asked.filter((a) => a[0] === order).length,
+      watch: async (o) => { asked.push(['watch', o]); return { ok: true, run: answers[0]?.run || 'x' }; },
+      state: async () => ({ ...blank, run: 'x', seq: 1 }),
+      async next(o) {
+        asked.push(['next', o]);
+        const a = answers.length > 1 ? answers.shift() : answers[0];
+        if (a instanceof Error) throw a;
+        if (!a) return new Promise(() => {});
+        return { ...blank, ...a };
+      },
+    };
+  }
+
+  it('src/system started again: its state is taken over, it looks by itself again, and nobody asks without a pause', async () => {
+    const info = { version: '1.1.0' };
+    const a = fakeArea([{ run: 'a', seq: 40, announced: 3, info, ready: true }, { run: 'b', seq: 1 }, { run: 'b', seq: 2, announced: 1, info, ready: true }]);
+    const u = new UpdateControl(a, { retryMs: 40 });
+    const ready = [];
+    u.start((r) => ready.push(r.version));
+    await until(() => ready.length === 2);
+    assert.equal(u.isUpdateReady(), true);
+    assert.deepEqual(a.asked.filter((x) => x[0] === 'next').slice(0, 4).map((x) => x[1]), [{ run: '', seq: 0 }, { run: 'a', seq: 40 }, { run: 'b', seq: 1 }, { run: 'b', seq: 2 }]);
+    assert.ok(a.count('watch') >= 2);
+    // from here on it answers at once with what is known already
+    const before = a.count('next');
+    await new Promise((r) => { setTimeout(r, 200); });
+    assert.ok(a.count('next') - before <= 6, `${a.count('next') - before} times`);
+    u.stop();
+  });
+
+  it('no answer, or an error: a pause, then on', async () => {
+    const a = fakeArea([new Error('pipe'), { ok: false, code: 'failed' }, new Error('pipe'), { run: 'a', seq: 2, offered: '1.1.0' }]);
+    const u = new UpdateControl(a, { retryMs: 5 });
+    u.start(() => {});
+    await until(() => u.latestRelease);
+    assert.equal(u.latestRelease.version, '1.1.0');
+    u.stop();
+    await new Promise((r) => { setTimeout(r, 20); });
+    const n = a.count('next');
+    await new Promise((r) => { setTimeout(r, 40); });
+    assert.equal(a.count('next'), n, 'not after stop()');
+    assert.deepEqual(a.asked.filter((x) => x[0] === 'watch').at(-1)[1], { on: false });
+  });
+
+  it('next: another run is answered at once; who waits in vain gets the same after a while', async () => {
+    const alive = setInterval(() => {}, 1000); // the wait itself keeps no process going
+    const { area } = make({ parts: { nextMs: 10 } });
+    const s = await area.state();
+    assert.match(s.run, /^[0-9a-f-]{36}$/);
+    const wait = async (o) => { const t = Date.now(); await area.next(o); return Date.now() - t; };
+    assert.ok(await wait({ run: 'other', seq: s.seq }) < 8);
+    assert.ok(await wait({ run: s.run, seq: s.seq }) >= 9);
+    clearInterval(alive);
+  });
+
+  it('each path in a message loses its folder, what is between them stays', async () => {
+    const text = 'spawn C:\\Program Files\\GateControl Pro Update\\x.exe EACCES: blocked by D:\\Scan\\av.dll, see \\\\pc\\logs\\a b\\av.log';
+    const { u } = make({ parts: { spawn: () => { throw Object.assign(new Error(text), { code: 'EACCES' }); }, openPath: async () => 'no' } });
+    await u.check();
+    assert.match((await u.launchInstaller()).message, /spawn x\.exe EACCES: blocked by av\.dll, see av\.log/);
+  });
+
   it('what Windows says about the start names no folder; an order takes nothing else', async () => {
     const { area, u } = make({ parts: { spawn: () => { throw Object.assign(new Error('spawn C:\\Program Files\\GateControl Pro Update\\x.exe EACCES'), { code: 'EACCES' }); }, openPath: async () => 'no' } });
     await u.check();
