@@ -34,11 +34,19 @@ it('the person reads and opens a copy, and cannot change, add or exchange anythi
     fs.writeFileSync(script, [
       '@echo off', `set D=${copy}`, `set R=${share}\\%USERNAME%.txt`,
       'type "%D%\\Beleg.txt" > "%R%" 2>nul', 'echo.>> "%R%"',
-      ...[['write', 'echo x> "%D%\\Beleg.txt"'], ['add', 'echo x> "%D%\\new.txt"'], ['delete', 'del /f /q "%D%\\Beleg.txt" & if exist "%D%\\Beleg.txt" (exit /b 1)'], ['folder', 'move "%D%" "%D%2"'], ['root', `move "${dir}" "${dir}2"`], ['top', `mkdir "${path.dirname(dir)}\\x"`]]
-        .map(([what, line]) => `cmd /c "${line}" >nul 2>nul && echo ${what} worked>> "%R%"`),
+      ...[['write', 'echo x> "%D%\\Beleg.txt"'], ['add', 'echo x> "%D%\\new.txt"'], ['delete', 'del /f /q "%D%\\Beleg.txt"'], ['folder', 'move "%D%" "%D%2"'], ['root', `move "${dir}" "${dir}2"`], ['top', `mkdir "${path.dirname(dir)}\\x"`]]
+        .map(([what, line]) => `echo ${what}>> "%R%.log" & cmd /c "${line}" >> "%R%.log" 2>&1`),
       'echo done>> "%R%"', ''].join('\r\n'));
+    // what worked is seen here, not by the answers of cmd: for somebody who may not look a file „is not there“
+    const all = () => fs.readdirSync(path.dirname(dir), { recursive: true }).sort();
+    const before = all();
+    console.log(before.join(' | '));
+    for (const d of [path.dirname(dir), dir, path.join(dir, 'vault'), copy, path.join(copy, 'Beleg.txt')]) console.log(execFileSync(systemExe('icacls'), [d], { encoding: 'utf8' }));
     const answers = people.map((p) => {
       ps("$c=[pscredential]::new($env:GC_P,(ConvertTo-SecureString $env:GC_W -AsPlainText -Force)); Start-Process cmd.exe -ArgumentList '/c', $env:GC_S -Credential $c -WorkingDirectory C:\\Users\\Public -WindowStyle Hidden -Wait", { GC_P: p, GC_W: password, GC_S: script });
+      console.log(fs.readFileSync(path.join(share, `${p}.txt.log`), 'utf8'));
+      assert.deepEqual(all(), before, p);
+      assert.equal(fs.readFileSync(path.join(copy, 'Beleg.txt'), 'utf8'), 'GEHEIM', p);
       return fs.readFileSync(path.join(share, `${p}.txt`), 'utf8').split(/\r?\n/).filter(Boolean);
     });
     console.log(JSON.stringify(answers));
