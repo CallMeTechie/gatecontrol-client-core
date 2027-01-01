@@ -422,6 +422,10 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       // how: exactly one of { minutes } | { forever: true } | { extend }
       pause:     (how) => ipcRenderer.invoke('dnsprotect:pause', how && typeof how === 'object' ? { minutes: how.minutes, forever: how.forever, extend: how.extend } : {}),
       resume:    () => ipcRenderer.invoke('dnsprotect:resume'),
+      // one page for a while (plugin 1.3.0): what was last blocked here, an address, opening / ending / asking / answering
+      recentPages: () => ipcRenderer.invoke('dnsprotect:pages-recent'),
+      checkPage:   (q) => ipcRenderer.invoke('dnsprotect:pages-check', q && typeof q === 'object' ? { domain: q.domain, peerId: q.peerId } : {}),
+      changePage:  (op, q) => ipcRenderer.invoke('dnsprotect:pages-change', { ...(q && typeof q === 'object' ? { id: q.id, domain: q.domain, peerId: q.peerId, for: q.for, danger: q.danger, allow: q.allow } : {}), op }),
       // the card is on screen: the status is asked more often
       watch:     (on) => ipcRenderer.invoke('dnsprotect:watch', { on: on === true }),
       onChange:  (cb) => subscribe('dnsprotect:change', cb),
@@ -898,7 +902,7 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       // 'archive' | 'delete' | 'junk' | 'move' (folderId) | 'copy' (folderId, Mail 1.13) | 'tab' (tab); opts.threads
       act:          (action, ids, opts) => ipcRenderer.invoke('mail:act', { ...(opts || {}), action, ids }),
       // Mail 1.13: take a bulk action back (its undo.tokens); every id of a list (GET messages/ids)
-      undo:         (tokens) => ipcRenderer.invoke('mail:undo', { tokens: Array.isArray(tokens) ? tokens : [tokens] }),
+      undo:         (tokens, opts) => ipcRenderer.invoke('mail:undo', { ...(opts || {}), tokens: Array.isArray(tokens) ? tokens : [tokens] }),
       ids:          (query) => ipcRenderer.invoke('mail:ids', { ...(query || {}) }),
       openAttachment: (id, attachmentId, opts) => ipcRenderer.invoke('mail:attachment:open', { ...(opts || {}), id, attachmentId }),
       saveAttachment: (id, attachmentId, opts) => ipcRenderer.invoke('mail:attachment:save', { ...(opts || {}), id, attachmentId }),
@@ -938,6 +942,8 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       onState:      (cb) => subscribe('mail:state', cb),
       // lists to reload: { accountId, folderId, messageId, threadId, attachmentId } (null: all)
       onChanged:    (cb) => subscribe('mail:changed', cb),
+      // { op, done, total, ids (done so far) } of a change named with `op` (act, flags, undo)
+      onProgress:   (cb) => subscribe('mail:progress', cb),
       onOutbox:     (cb) => subscribe('mail:outbox', cb),
       onLoading:    (cb) => subscribe('mail:loading', cb),
 

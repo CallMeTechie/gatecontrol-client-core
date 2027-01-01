@@ -526,6 +526,65 @@ describe('DnsProtectService', () => {
   });
 });
 
+describe('one page for a while (plugin 1.3.0)', () => {
+  const GRANT = { id: 7, domain: 'Shop.Example', peerId: 21, device: 'Annas Laptop', since: '2026-11-12T13:00:00.000Z', until: '2026-11-12T14:00:00.000Z', remainingSeconds: 3600, danger: false, by: { userId: 2, name: 'Anna' }, byMe: true };
+  const ASK = { id: 3, domain: 'spiele.example', list: 'ads', state: 'open', at: '2026-11-12T13:40:00.000Z', expiresAt: '2026-11-12T15:40:00.000Z', device: { peerId: 30, name: 'Mias Tablet' }, userId: 5, name: 'Mia', by: null, until: null, can: 'allow', danger: false };
+  const PAGES = { mode: 'allow', reason: null, recent: true, danger: false, choices: [{ for: 15, minutes: 15 }, { for: 60, minutes: 60 }, { for: 'morning', until: '2026-11-13T06:00:00.000Z' }], running: [GRANT], asks: [], inbox: [ASK], children: [{ userId: 5, name: 'Mia', devices: [{ peerId: 30, name: 'Mias Tablet' }], running: [] }] };
+
+  it('status.pages: missing or null is "not offered"; only known fields and clean names', () => {
+    assert.equal(dns.normalizeStatus(status()).pages, null);
+    assert.equal(dns.normalizeStatus(status({ pages: null })).pages, null);
+    const p = dns.normalizeStatus(status({ pages: { ...PAGES, mode: 'all', reason: 'x', choices: [{ for: 90 }, ...PAGES.choices], running: [GRANT, { ...GRANT, domain: '<b>' }, { ...GRANT, until: 'x' }, null] } })).pages;
+    assert.deepEqual([p.mode, p.reason, p.choices.map((c) => c.for), p.running.length, p.running[0].domain], [null, null, [15, 60, 'morning'], 1, 'shop.example']);
+    assert.deepEqual([p.inbox[0].name, p.inbox[0].device.name, p.children[0].devices[0].peerId], ['Mia', 'Mias Tablet', 30]);
+    const inbox = (o) => dns.normalizeStatus(status({ pages: { ...PAGES, inbox: [{ ...ASK, ...o }] } })).pages.inbox[0];
+    assert.deepEqual([inbox({}).can, inbox({ danger: true }).can, inbox({ danger: true }).danger, inbox({ can: 'wait' }).can, inbox({ can: undefined }).can, inbox({ can: 'x' }).can], ['allow', 'no', true, 'wait', 'no', 'no'], 'only an explicit allow offers it');
+    assert.equal(dns.normalizeStatus(status({ may: { ...MAY, pause: false, reason: 'children' } })).may.reason, 'children');
+  });
+
+  it('bodies: only the known fields, nothing half', () => {
+    assert.deepEqual(dns.pageBody('allow', { domain: ' https://shop.example/x ', for: 60, x: 1 }), { domain: 'shop.example', for: 60 });
+    for (const x of ['https://me:geheim@shop.example:8443/reset?code=geheim#geheim', 'shop.example?code=geheim', ' shop.example/geheim ']) assert.deepEqual(dns.pageBody('check', { domain: x }), { domain: 'shop.example' }, x);
+    assert.deepEqual(dns.pageBody('allow', { domain: 'a.example', peerId: 30, danger: true, for: 60 }), { domain: 'a.example', peerId: 30, danger: true });
+    assert.deepEqual(dns.pageBody('answer', { id: 3, allow: false, for: 15 }), { id: 3, allow: false });
+    assert.deepEqual(dns.pageBody('answer', { id: 3, allow: true, for: 'morning' }), { id: 3, allow: true, for: 'morning' });
+    for (const [op, a] of [['allow', { domain: 'a.example' }], ['allow', { domain: 'a.example', for: 90 }], ['allow', { for: 60 }], ['ask', { domain: '' }], ['ask', { domain: 'x'.repeat(2001) }], ['ask', { domain: 'a.example', peerId: 'x' }], ['end', {}], ['answer', { id: 3 }], ['answer', { id: 3, allow: 1 }], ['drop', { domain: 'a.example' }], ['check', null]]) assert.equal(dns.pageBody(op, a), null, op + JSON.stringify(a));
+  });
+
+  it('what was last blocked goes to the one who asks and stays nowhere', async () => {
+    const { s } = service({ 'GET status': status({ pages: PAGES }), 'GET pages/recent': { ok: true, entries: [{ domain: 'Geheim.Example', agoSeconds: 20, list: 'ads', can: 'allow', asked: null }, { domain: 'x.example', can: 'later' }, { domain: 'nicht gut' }] } });
+    const seen = [];
+    s.on('change', (x) => seen.push(x));
+    await s.check();
+    const r = await s.recentPages();
+    assert.deepEqual(r.entries.map((e) => [e.domain, e.can]), [['geheim.example', 'allow'], ['x.example', 'no']]);
+    assert.ok(!JSON.stringify([seen, s.snapshot()]).includes('geheim'));
+  });
+
+  it('open, end, ask, answer take the status of the answer; a refusal carries its sentence', async () => {
+    const { s, api } = service({
+      'GET status': status({ pages: { ...PAGES, running: [] } }),
+      'POST pages/check': { ok: true, page: { domain: 'shop.example', blocked: true, danger: false, alwaysBlocked: false, list: 'ads', can: 'allow', device: { peerId: 21, name: 'Annas Laptop' } } },
+      'POST pages/allow': { ok: true, grant: { ...GRANT, stronger: 'schedule' }, status: status({ pages: PAGES }) },
+      'POST pages/end': { ok: true, ended: true, status: status({ pages: { ...PAGES, running: [] } }) },
+      'POST pages/answer': refusal(409, 'ask_answered', { error: 'Ben hat schon geantwortet.' }),
+    });
+    await s.check();
+    assert.equal((await s.checkPage({ domain: 'shop.example' })).page.can, 'allow');
+    const a = await s.changePage('allow', { domain: 'shop.example', for: 60 });
+    assert.deepEqual([a.stronger, a.snapshot.data.pages.running.length], [true, 1]);
+    assert.deepEqual(api.calls.at(-1).slice(0, 3), ['POST', 'pages/allow', { domain: 'shop.example', for: 60 }]);
+    s._started = true;
+    s._data.pages.running[0].until = s._data.serverTime + 30000;
+    s._schedulePoll();
+    assert.ok(s._pollTimer._idleTimeout <= 32000, 'asked shortly after the page ends, not after 5 min');
+    assert.equal((await s.changePage('end', { id: 7 })).snapshot.data.pages.running.length, 0);
+    await assert.rejects(s.changePage('answer', { id: 3, allow: true }), (e) => e.code === 'ask_answered' && /Ben/.test(e.message));
+    for (const op of ['recent', 'check', '../pause', undefined]) await assert.rejects(s.changePage(op, { domain: 'a.example', for: 60 }), (e) => e.code === 'invalid');
+    s.stop();
+  });
+});
+
 describe('dnsprotect:* IPC', () => {
   function register(s) {
     const handlers = {};
@@ -545,7 +604,7 @@ describe('dnsprotect:* IPC', () => {
       'POST resume': { ok: true, resumed: true, status: status() },
     });
     const { handlers, sent } = register(s);
-    for (const ch of ['dnsprotect:status', 'dnsprotect:check', 'dnsprotect:refresh', 'dnsprotect:pause', 'dnsprotect:resume', 'dnsprotect:watch']) assert.ok(handlers[ch], ch);
+    for (const ch of ['dnsprotect:status', 'dnsprotect:check', 'dnsprotect:refresh', 'dnsprotect:pause', 'dnsprotect:resume', 'dnsprotect:watch', 'dnsprotect:pages-recent', 'dnsprotect:pages-check', 'dnsprotect:pages-change']) assert.ok(handlers[ch], ch);
     assert.equal(handlers['dnsprotect:status']().state, 'unknown');
     assert.equal((await handlers['dnsprotect:check']()).state, 'available');
     assert.equal(sent.at(-1)[0], 'dnsprotect:change');
@@ -558,6 +617,8 @@ describe('dnsprotect:* IPC', () => {
     for (const bad of [null, {}, { minutes: '30' }, { minutes: 5, extend: 30 }]) assert.equal((await handlers['dnsprotect:pause'](null, bad)).code, 'invalid');
     assert.deepEqual(await handlers['dnsprotect:pause'](null, { forever: true }), { ok: false, code: 'not_allowed', error: 'Gesperrt.', status: 403, reason: 'profile' });
     assert.equal((await handlers['dnsprotect:resume']()).resumed, true);
+    assert.equal((await handlers['dnsprotect:pages-change'](null, { op: 'pause', minutes: 5 })).code, 'invalid');
+    assert.equal((await handlers['dnsprotect:pages-check'](null, {})).code, 'invalid');
     assert.deepEqual(await handlers['dnsprotect:watch'](null, { on: true }), { ok: true });
   });
 
@@ -596,7 +657,7 @@ describe('i18n dnsProtect.* (de / en)', () => {
       assert.ok(d[`dnsProtect.dur.${m}`], `dur ${m}`);
       assert.ok(d[`dnsProtect.tray.minutes.${m}`], `tray ${m}`);
     }
-    for (const r of ['profile', 'admins_only', 'internet_paused']) assert.ok(d[`dnsProtect.banner.${r}`], r);
+    for (const r of ['profile', 'admins_only', 'internet_paused', 'children']) assert.ok(d[`dnsProtect.banner.${r}`], r);
     for (const k of ['banner.internetTitle', 'banner.internetText', 'tray.internetPaused', 'profile.home']) assert.ok(d[`dnsProtect.${k}`], k);
     for (const s of ['active', 'paused', 'fallback', 'unfiltered', 'starting']) assert.ok(d[`dnsProtect.chip.${s}`], s);
   });

@@ -301,3 +301,85 @@ describe('deleting for good only what was chosen in the trash (Mail 1.20.4 `purg
     assert.equal((await act({ action: 'delete', ids: [204], purge: [] })).ok, true);
   });
 });
+
+describe('a change to many mails as a job (Mail 1.23 `jobs`)', () => {
+  const setup22 = async () => {
+    const { srv, svc } = await setup({ features: [...BASE_FEATURES, ...MAIL13_FEATURES, 'purge', 'jobs'] });
+    const base = srv.state.messages.get(204);
+    const ids = Array.from({ length: 600 }, (_, i) => 5000 + i);
+    for (const id of ids) srv.state.messages.set(id, { ...base, id, threadId: id });
+    srv.state.jobMs = 5;
+    svc.api._sleep = (ms) => new Promise((r) => { setTimeout(r, Math.min(ms, 10)); });
+    const seen = [];
+    svc.on('progress', (p) => seen.push(p));
+    return { srv, svc, ids, seen };
+  };
+  const inTrash = (srv, ids) => ids.filter((id) => srv.state.messages.get(id).folderId === 13).length;
+
+  it('600 mails in one call, the progress under the name the page gave, one undo for all', async () => {
+    const { srv, svc, ids, seen } = await setup22();
+    const r = await svc.act('delete', ids, { op: 'weg-1' });
+    assert.deepEqual([r.count, r.ids.length, r.partial, r.undo.tokens.length, inTrash(srv, ids)], [600, 600, undefined, 1, 600]);
+    assert.equal(srv.state.jobs.size, 1);
+    assert.ok(seen.length > 2);
+    assert.ok(seen.every((p, i) => p.op === 'weg-1' && p.total === 600 && p.done <= 600 && (!i || p.done >= seen[i - 1].done)));
+    assert.equal(seen[seen.length - 1].done, 600);
+    assert.ok(seen.every((p) => p.ids.length === p.done), 'the page can take out of its list what is done');
+    const u = await svc.undo(r.undo.tokens, { op: 'zurueck' });
+    assert.deepEqual([u.restored, u.failed, inTrash(srv, ids)], [600, 0, 0]);
+    // nobody asked: nothing is told
+    seen.length = 0;
+    assert.equal((await svc.flags(ids, { unread: false })).count, 600);
+    assert.equal(seen.length, 0);
+  });
+
+  it('what did not work is in `partial` and stays in the kept list', async () => {
+    const { srv, svc, ids } = await setup22();
+    srv.state.jobStop = 100;
+    const r = await svc.act('archive', ids);
+    assert.deepEqual([r.count, r.partial.code, r.partial.ids.length, r.undo.count], [100, 'unreachable', 500, 100]);
+    assert.ok(r.partial.ids.every((id) => !r.ids.includes(id)));
+  });
+
+  it('a short interruption does not matter; the job unknown (the plugin restarted): what is not known to be done is not', async () => {
+    const { srv, svc, ids } = await setup22();
+    const api = svc.api.http._call.bind(svc.api.http);
+    let cut = 0;
+    svc.api.http._call = async (method, ...rest) => { if (method === 'GET' && /messages\/jobs\//.test(rest[0]) && cut < 3) { cut += 1; if (cut === 2) return {}; throw new MessengerError('cut', { code: 'network' }); } return api(method, ...rest); };
+    assert.equal((await svc.act('delete', ids)).count, 600);
+    assert.equal(cut, 3);
+    srv.state.jobMs = 20;
+    const q = svc.act('archive', ids);
+    await new Promise((r) => { setTimeout(r, 120); });
+    srv.state.jobs.clear();
+    const r = await q;
+    assert.equal(r.partial.code, 'interrupted');
+    assert.equal(r.count + r.partial.ids.length, 600);
+  });
+
+  it('given up at once when it will not pass, and when a job does not move; another server: nothing of the old one is told', async () => {
+    const { srv, svc, ids } = await setup22();
+    srv.state.jobMs = 30;
+    const real = svc.api.http._call.bind(svc.api.http);
+    let asked = 0;
+    const instead = (fn) => { asked = 0; svc.api.http._call = async (method, p, ...rest) => { if (method !== 'GET' || !/messages\/jobs\//.test(p)) return real(method, p, ...rest); asked += 1; return fn(p); }; };
+    instead(() => { throw new MessengerError('signed out', { status: 401, code: 'unauthorized' }); });
+    const out = await svc.act('archive', ids);
+    assert.deepEqual([asked, out.partial.code, out.count + out.partial.ids.length], [1, 'unauthorized', 600]);
+    instead(() => { throw new MessengerError('another server', { code: 'server_changed' }); });
+    await assert.rejects(svc.act('delete', ids), { code: 'server_changed' });
+    assert.equal(asked, 1);
+    // answers of something else, then the same state for ever: the clock ends it
+    let now = 1e12;
+    svc.api.now = () => now;
+    svc.api._sleep = async (ms) => { now += ms; };
+    instead(() => ({}));
+    const page = await svc.act('archive', ids);
+    assert.equal(page.count + page.partial.ids.length, 600);
+    assert.ok(page.partial.ids.length > 0 && asked < 100, String(asked));
+    instead((p) => ({ ok: true, ids: [], count: 0, job: { id: p.split('/').pop(), state: 'running', total: 600, done: 0, failed: 0 } }));
+    const still = await svc.act('archive', ids);
+    assert.deepEqual([still.partial.code, still.partial.ids.length], ['timeout', 600]);
+    assert.ok(asked < 400, String(asked));
+  });
+});
