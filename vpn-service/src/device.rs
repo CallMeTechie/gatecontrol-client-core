@@ -192,7 +192,9 @@ impl<A: Ask, N: Net> Device<A, N> {
         };
         // ausgesetzt ist Sache des Tunnels: Er merkt als Erster, dass das Verbinden gelingt
         let case = Case { prescribed: k.rules.kill_switch, wished, tunnel: on, suspended: false };
-        self.tunnel.want(k.conf.clone().filter(|_| on), k.set_up && case.blocks())
+        // kam die Ablage beiseite, ist nicht bekannt, was vorgeschrieben war
+        let block = if k.moved && !k.set_up { None } else { Some(k.set_up && case.blocks()) };
+        self.tunnel.want(k.conf.clone().filter(|_| on), block)
     }
 
     /// Hält den Tunnel, bis `end`; kehrt zurück, wenn er weg ist.
@@ -283,6 +285,9 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
         if t.state == State::Connected {
             (v["sent"], v["received"]) = (t.sent.into(), t.received.into());
         }
+        if t.blocked == Some(true) {
+            v["blocked"] = true.into();
+        }
         if k.set_up {
             let m = lock(&self.notes.0).1.clone();
             if t.leads == Some(false) {
@@ -291,7 +296,7 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
             if let Some(b) = if k.boot { Some("required") } else { m.no_boot.then_some("off") } {
                 v["boot"] = b.into();
             }
-            let said = [("kill_switch", m.kill_switch), ("blocked", t.blocked == Some(true)), ("suspended", self.tunnel.suspended())];
+            let said = [("kill_switch", m.kill_switch), ("suspended", self.tunnel.suspended())];
             for (name, _) in said.into_iter().filter(|(_, is)| *is) {
                 v[name] = true.into();
             }
@@ -363,6 +368,7 @@ mod tests {
     use crate::wire::Traffic;
     use std::net::{IpAddr, SocketAddr};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
     const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -403,14 +409,14 @@ mod tests {
 
     /// Ein Netz, in dem der Server sofort antwortet, und was damit geschah
     #[derive(Default)]
-    struct Line(Mutex<Vec<String>>, AtomicBool, bool);
+    struct Line(Mutex<Vec<String>>, AtomicBool, bool, Arc<AtomicBool>);
     impl Line {
         fn silent() -> Line {
-            Line(Mutex::default(), true.into(), false)
+            Line(Mutex::default(), true.into(), false, Arc::default())
         }
         /// Der PC ist gerade hochgefahren
         fn booted() -> Line {
-            Line(Mutex::default(), false.into(), true)
+            Line(Mutex::default(), false.into(), true, Arc::default())
         }
     }
     impl Net for Line {
@@ -441,7 +447,11 @@ mod tests {
         fn own(&self) -> Vec<crate::conf::Net> {
             Vec::new()
         }
-        fn block(&self, _: Option<&Block>) -> Result<(), &'static str> {
+        fn blocked(&self) -> Option<bool> {
+            Some(self.3.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        fn block(&self, b: Option<&Block>) -> Result<(), &'static str> {
+            self.3.store(b.is_some(), std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
     }
@@ -471,7 +481,7 @@ mod tests {
             let s = Store::new(&d);
             let kept = match s.load() {
                 Ok(k) => k,
-                Err(_) if anew => s.set_aside().map(|()| Kept::default()).map_err(|_| "store")?,
+                Err(_) if anew => s.set_aside().map_err(|_| "store")?,
                 Err(_) => return Err("store"),
             };
             Ok(Access::new(f.clone(), s, kept))
@@ -707,6 +717,80 @@ mod tests {
         assert_eq!(d.status()["blocked"], true);
         d.end();
         h.join().unwrap();
+    }
+
+    /// Was Windows an Filtern hat, übersteht den Dienst. Kann er beim Start nicht lesen, was gilt, hebt er es nicht auf.
+    #[test]
+    fn what_cannot_be_read_opens_nothing() {
+        let stands = Arc::new(AtomicBool::new(false));
+        let (_, f, dir) = device();
+        let run = |check: &dyn Fn(&Device<Fake, Line>)| {
+            let line = Line(Mutex::default(), false.into(), false, stands.clone());
+            let d = Arc::new(Device::new(opens(&f, &dir.0), line, Arc::default(), Arc::default()));
+            let h = held(&d);
+            check(&d);
+            d.end();
+            h.join().unwrap();
+        };
+        let soon = |what: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !what() {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let is = || stands.load(Ordering::SeqCst);
+        run(&|d| {
+            d.access(&set_up()).unwrap();
+            soon(&is);
+        });
+        let good = std::fs::read(dir.0.join("state.json")).unwrap();
+        // beschädigt: Sie bleibt, und der Stand sagt es
+        std::fs::write(dir.0.join("state.json"), "{").unwrap();
+        run(&|d| {
+            soon(&|| d.status()["blocked"] == true);
+            assert_eq!(d.status(), json!({ "state": "not_set_up", "problem": "store", "blocked": true }));
+            // neu einrichten scheitert: Auch dann ist noch nicht bekannt, was gilt
+            lock(&f.server).status = 500;
+            d.access(&set_up()).unwrap_err();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(is());
+        });
+        run(&|d| {
+            soon(&|| d.status()["blocked"] == true);
+            assert_eq!(d.status()["problem"], "moved");
+            // der Server verlangt sie nicht mehr
+            (lock(&f.server).status, lock(&f.server).kill) = (200, "user");
+            d.access(&set_up()).unwrap();
+            soon(&|| !is());
+        });
+        // nicht zugänglich
+        stands.store(true, Ordering::SeqCst);
+        let away = dir.0.with_extension("away");
+        std::fs::rename(&dir.0, &away).unwrap();
+        run(&|d| {
+            soon(&|| d.status()["blocked"] == true);
+            assert_eq!(d.status()["problem"], "folder");
+            // sobald sie gelesen ist, gilt, was darin steht
+            std::fs::rename(&away, &dir.0).unwrap();
+            d.access(&Order::Look).unwrap();
+            soon(&|| !is());
+        });
+        // gelesen, und darin steht nichts
+        stands.store(true, Ordering::SeqCst);
+        std::fs::remove_file(dir.0.join("state.json")).unwrap();
+        run(&|_| soon(&|| !is()));
+        // der Notausgang: auch mit beschädigter Ablage bleibt sie danach weg
+        std::fs::write(dir.0.join("state.json"), "{").unwrap();
+        run(&|d| {
+            soon(&|| d.tunnel.seen().blocked.is_some());
+            assert!(!is());
+        });
+        let s = Store::new(&dir.0);
+        std::fs::write(dir.0.join("state.json"), good).unwrap();
+        s.remember(&Memory { suspended: true, ..s.memory() }).unwrap();
+        stands.store(true, Ordering::SeqCst);
+        run(&|_| soon(&|| !is()));
     }
 
     #[test]

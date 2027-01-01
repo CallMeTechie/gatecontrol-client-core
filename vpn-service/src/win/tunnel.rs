@@ -506,7 +506,7 @@ fn first_since_boot() -> bool {
 
 impl Net for Wg {
     fn lead(&self) -> Option<Leads> {
-        let Some(store) = store() else { return Some(Leads::App) };
+        let store = store()?;
         let mut seat = lock(&self.seat);
         match store.lead() {
             Err(_) => return None,
@@ -580,6 +580,9 @@ impl Net for Wg {
     }
     fn own(&self) -> Vec<conf::Net> {
         block::own_nets(self.luid()).unwrap_or_default()
+    }
+    fn blocked(&self) -> Option<bool> {
+        block::is_on().ok()
     }
     fn block(&self, b: Option<&Block>) -> Result<(), &'static str> {
         let r = match b {

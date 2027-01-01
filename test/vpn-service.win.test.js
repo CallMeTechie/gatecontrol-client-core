@@ -582,6 +582,26 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
       assert.deepEqual([await reach(), await one('killswitch', { on: false })], ['EACCES', refused('policy')]);
 
+      // what it knows cannot be read: it stays shut, over the start as well. The emergency exit opens all the same.
+      const file = path.join(FOLDER, 'state.json');
+      const kept = fs.readFileSync(file);
+      await stop();
+      fs.writeFileSync(file, '{');
+      await start();
+      for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
+      assert.deepEqual([await vpn(), await reach()], [{ state: 'not_set_up', problem: 'store', blocked: true }, 'EACCES']);
+      assert.deepEqual(admin('rescue'), [{ open: true, runs: true }]);
+      await until('RUNNING');
+      await sleep(1500);
+      assert.deepEqual([await vpn(), await reach()], [{ state: 'not_set_up', problem: 'store' }, 'open']);
+      await stop();
+      fs.writeFileSync(file, kept);
+      const memory = path.join(FOLDER, 'tunnel.json');
+      fs.writeFileSync(memory, JSON.stringify({ ...JSON.parse(fs.readFileSync(memory, 'utf8')), suspended: undefined }));
+      await start();
+      for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
+      assert.equal(await reach(), 'EACCES');
+
       // the emergency exit, and back with the next connection
       assert.deepEqual(admin('rescue'), [{ open: true, runs: true }]);
       await until('RUNNING');
@@ -602,6 +622,13 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       const first = all.indexOf('<name>GateControl VPN</name>', all.indexOf('<providers'));
       const ours = first < 0 ? '(no provider of ours)' : all.slice(first, first + 800);
       assert.match(ours, /^<name>GateControl VPN<\/name>(?:(?!<name>)[^])*?<serviceName>GateControlVpn<\/serviceName>/);
+
+      // somebody else may look into its folder: it takes another one, where nothing is written down yet. It stays shut, and the service's.
+      await stop();
+      powershell(`icacls $env:GC_DIR /grant '${PERSON}:(R)' | Out-Null`, { GC_DIR: FOLDER });
+      await begin();
+      for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
+      assert.deepEqual([await vpn(), await reach(), fs.readFileSync(LEAD, 'utf8')], [{ state: 'not_set_up', problem: 'moved', blocked: true }, 'EACCES', '{"leads":"service"}']);
     } finally {
       console.log(JSON.stringify(admin('rescue')));
       peer.kill();
