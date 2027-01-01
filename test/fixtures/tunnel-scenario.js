@@ -55,6 +55,8 @@ const koffi = {
 async function run(file, args) {
   const last = String(args[args.length - 1]);
   log.push(`${file} ${args.join(' ')}`);
+  // „no answer“: every program runs into the time limit, as Node reports it
+  if (fails.has('no answer')) throw Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM' });
   return { stdout: /Get-NetRoute/.test(last) ? '192.0.2.1|12\r\n' : '', stderr: '' };
 }
 

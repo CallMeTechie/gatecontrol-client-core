@@ -140,6 +140,31 @@ describe('tunnel through src/system', () => {
       assert.deepEqual([open(), (await t.state()).up], [1, true]);
     });
 
+    it('disconnect: a netsh that does not answer is not asked again for every route of the adapter', async () => {
+      const t = createSystem({ edition: 'pro', resourcesPath: '/x/resources', source: { config: () => fake.config('203.0.113.10:51820', '0.0.0.0/0'), split: () => '10.20.0.0/16\n10.21.0.0/16\n10.22.0.0/16\n10.23.0.0/16' } }).tunnel;
+      assert.equal((await t.connect()).ok, true);
+      const before = fake.log.length;
+      fake.fails.add('no answer');
+      assert.deepEqual(await t.disconnect(), { ok: true });
+      const asked = fake.log.slice(before).filter((l) => l.startsWith('netsh'));
+      assert.equal(asked.filter((l) => /delete (route 10\.2|address)/.test(l)).length, 1, asked.join('\n'));
+      assert.equal(open(), 0);
+    });
+
+    it('a connect ended by disconnect leaves no warnings in the log', async () => {
+      const warned = [];
+      const t = createSystem({ edition: 'pro', resourcesPath: '/x/resources', source: { config: () => NAMED }, log: { info() {}, debug() {}, warn: (m) => warned.push(m), error: (m) => warned.push(m) } }).tunnel;
+      for (const n of [1, 2]) {
+        const h = hold(n);
+        const connecting = t.connect();
+        await h.asked;
+        await t.disconnect();
+        assert.equal((await connecting).code, 'aborted');
+        h.release();
+      }
+      assert.deepEqual(warned.filter((w) => /abgebrochen/.test(w)), []);
+    });
+
     it('the route to the server of the tunnel before goes, whatever fails, and stays for the same server', async () => {
       const A = fake.config('192.0.2.50:51820', '0.0.0.0/0');
       const B = fake.config('192.0.2.60:51820', '0.0.0.0/0');
