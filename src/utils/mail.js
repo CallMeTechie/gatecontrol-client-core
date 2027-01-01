@@ -72,8 +72,9 @@ const MODES = Object.freeze(['reply', 'replyAll', 'forward']);
 const TODO_KINDS = Object.freeze(['question', 'deadline', 'event', 'amount', 'task']);
 const REASONS = Object.freeze(['rule', 'learned', 'ai', 'kind']);
 const OUTBOX_STATES = Object.freeze(['waiting', 'sending', 'failed']);
-// 'attachment_blocked' (Mail 1.8 'scan'): an attachment of the draft is blocked by the host's virus scan
-const WARNINGS = Object.freeze(['password', 'too_large', 'no_subject', 'attachment_blocked']);
+// 'attachment_blocked' (Mail 1.8 'scan'): an attachment of the draft is blocked by the host's virus scan;
+// 'attachment_gone' (Mail 1.20.1): the mail it came from was deleted
+const WARNINGS = Object.freeze(['password', 'too_large', 'no_subject', 'attachment_blocked', 'attachment_gone']);
 const CONTACT_SOURCES = Object.freeze(['contact', 'group', 'person', 'recent']);
 // Mail 1.9.0: 'freeBusy', 'calendarSharing', 'resources' (the administrator) and 'bookingRequests' (the person decides on requests)
 const FEATURES = Object.freeze(['mail', 'ai', 'microsoft', 'drive', 'familyCalendar', 'images', 'calendar', 'contacts', 'dav', 'familyOverlay', 'alltagOverlay', 'scan',
@@ -531,8 +532,9 @@ function normalizeDraft(v) {
       const kind = x && oneOf(WARNINGS, x.kind);
       if (!kind) return null;
       // Mail 1.8: which attachment is blocked (when the plugin says)
-      const aid = kind === 'attachment_blocked' ? posId(x.attachmentId) : null;
-      return { kind, text: line(x.text, 500), ...(aid ? { attachmentId: aid } : {}) };
+      const aid = /^attachment_/.test(kind) ? posId(x.attachmentId) : null;
+      const name = kind === 'attachment_gone' ? visibleName(line(x.name, NAME_MAX)) : null;
+      return { kind, text: line(x.text, 500), ...(aid ? { attachmentId: aid } : {}), ...(name ? { name } : {}) };
     }).filter(Boolean).slice(0, 10),
   };
 }
@@ -560,6 +562,8 @@ function normalizeOutbox(v) {
         sendAt: msOf(o.sendAt),
         state: oneOf(OUTBOX_STATES, o.state, 'waiting'),
         error: typeof e === 'string' ? line(e, 300) : (obj(e) ? (codeOf(e.code) || line(e.text, 300)) : null),
+        // Mail 1.20.1 attachment_gone: which one
+        ...(obj(e) && visibleName(line(e.name, NAME_MAX)) ? { errorName: visibleName(line(e.name, NAME_MAX)) } : {}),
       };
     }).filter(Boolean).slice(0, 200),
   };

@@ -41,6 +41,9 @@ und die vorige; sonst `{"ok":false,"code":"version","versions":[älteste, neuest
 | `network` | Windows gibt keine Verbindungen her |
 | sonst | woran der letzte Abruf scheiterte (`unreachable`, `certificate`, `refused`, `forbidden`, `off`, `answer`). Was vorher galt, gilt weiter |
 
+`problem` fehlt, wenn alles stimmt. `folder`: Der geschützte Ordner ließ sich nicht anlegen. `store`: Was darin steht, ist nicht zu
+lesen; der Dienst lässt es, wie es ist.
+
 `recent` sind die letzten 20 Schaltvorgänge seit dem Start des Dienstes. `n` zählt sie und steht auch in der Antwort auf den
 Auftrag: So erkennt die App, ob sie selbst geschaltet hat. `you` heißt: dasselbe Konto. `program` ist nur ein Hinweis und bei
 anderen Konten leer; Zeichen, die man nicht sieht oder die die Schreibrichtung ändern, fehlen darin.

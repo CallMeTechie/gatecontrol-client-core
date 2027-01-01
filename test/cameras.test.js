@@ -339,6 +339,18 @@ describe('CamerasService.handleProtocol (gccam:)', () => {
     assert.equal(seen.at(-1).url, media('snapshot.jpg'));
   });
 
+  it('another server or token: a picture that runs ends at once, a new one can be asked for', async () => {
+    const s = svc();
+    const r = await s.handleProtocol(req(`gccam://media/${TOK}/live.mp4`));
+    const reader = r.body.getReader();
+    assert.ok((await reader.read()).value.length);
+    s.resetForNewServer();
+    assert.equal(await liveClosed, true);
+    await assert.rejects(async () => { for (;;) if ((await reader.read()).done) return; });
+    assert.equal(s._running.size, 0);
+    assert.equal((await s.handleProtocol(req(`gccam://media/${TOK}/snapshot.jpg`))).status, 200);
+  });
+
   it('a clip with Range', async () => {
     const r = await svc().handleProtocol(req(`gccam://media/${TOK}/clip.mp4`, { Range: 'bytes=10-19' }));
     assert.equal(r.status, 206);

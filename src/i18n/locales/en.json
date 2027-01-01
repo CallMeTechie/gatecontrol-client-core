@@ -2624,6 +2624,8 @@
       "copy": "Copy",
       "open": "Open",
       "failed": "Receiving failed",
+      "endedOne": "1 file had not finished loading and is discarded because a new sign-in was set up.",
+      "ended": "{{n}} files had not finished loading and are discarded because a new sign-in was set up.",
       "failedBody": "{{from}} wanted to send you something. Open GateDrop to load it again."
     },
     "tray": "GateDrop – send files …",

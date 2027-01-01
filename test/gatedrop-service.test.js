@@ -364,6 +364,39 @@ describe('GateDropService', () => {
     assert.equal(srv.state.uploadCalls.length, 0, 'nothing went through the server');
   });
 
+  it('direct push while this PC gets another access: the connection ends, no file, nothing received', async () => {
+    const srv = await gatedropServer();
+    cleanup.push(() => srv.close());
+    const receiver = await setup(srv);
+    const rPort = receiver.listener.status().addresses[0].port;
+    srv.state.targets.devices = [{ id: 'tok_buero', name: 'Büro-PC', platform: 'windows', online: true, direct: true }];
+    srv.state.direct = () => [{ deviceId: 'tok_buero', transferId: `tr_${crypto.randomBytes(6).toString('hex')}`, mode: 'push', candidates: [`127.0.0.1:${rPort}`], key: KEY_B64(), ticket: TICKET() }];
+    const sender = await setup(srv);
+    const data = crypto.randomBytes(40 * 1024 * 1024);
+    const prep = await sender.svc.prepareFiles([writeFile(tmpDir('gd-src-'), 'video.mp4', data)]);
+    const svc = receiver.svc;
+    const sink = svc._sink.bind(svc);
+    let received = 0;
+    svc.on('received', () => { received++; });
+    const dirs = [];
+    const changed = new Promise((resolve) => {
+      svc._sink = async (m) => {
+        const t = await sink(m);
+        dirs.push(path.dirname(t.path));
+        setTimeout(() => {
+          srv.state.tokens = ['gc_token', 'gc_b'];
+          svc.api.http.apiClient.configure(srv.url, 'gc_b');
+          resolve(svc.resetForNewServer());
+        }, 0);
+        return t;
+      };
+    });
+    await sender.svc.send({ files: [prep.files[0].id], to: { devices: ['tok_buero'] } });
+    await changed;
+    for (let i = 0; i < 200 && (svc._direct.size || fs.readdirSync(dirs[0]).length); i++) await new Promise((r) => { setTimeout(r, 10); });
+    assert.deepEqual([dirs.length, fs.readdirSync(dirs[0]), received, svc._direct.size], [1, [], 0, 0]);
+  });
+
   it('direct push fails (nobody listening): result ok:false, upload and POST sends/<id>/items', async () => {
     const srv = await gatedropServer();
     cleanup.push(() => srv.close());
