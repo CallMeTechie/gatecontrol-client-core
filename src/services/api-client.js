@@ -62,6 +62,14 @@ class ApiClient {
   /**
    * Konfiguration aktualisieren
    */
+  /**
+   * While another server is only being tried (server:setup), the plugin services go on with the access of before (`held`, read by
+   * MessengerApi): hold() before configure(), release() once the new one counts or the one before is back.
+   */
+  hold() { this.held = { client: this.client, serverUrl: this.serverUrl, apiKey: this.apiKey }; }
+
+  release() { this.held = null; }
+
   configure(url, apiKey, peerId = null) {
     this.serverUrl = url;
     this.apiKey = apiKey;

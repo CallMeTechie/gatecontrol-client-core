@@ -397,13 +397,17 @@ function registerBaseHandlers(electronIpc, ctx) {
       apiClient.configure(url, key);
       getUpdater()?.configure(url, key);
     };
+    // the plugins' services go on with the access of before until the new one counts
+    if (typeof apiClient.hold === 'function') apiClient.hold();
+    const release = () => { if (typeof apiClient.release === 'function') apiClient.release(); };
     set(serverUrl, apiKey);
     return {
       async confirm() {
+        release();
         if (!before.url || (toServerOrigin(before.url) || before.url) === serverUrl || !wgConfigFile) return;
         try { await removeConfig(wgConfigFile); } catch (err) { log.error(`The configuration of the server before is still there: ${err.message}`); }
       },
-      back() { if (before.url && before.key) set(before.url, before.key); },
+      back() { if (before.url && before.key) set(before.url, before.key); release(); },
     };
   }
 

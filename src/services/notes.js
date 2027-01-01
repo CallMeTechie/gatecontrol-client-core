@@ -76,6 +76,7 @@ const { OpenedCopies, vaultPlace, tempDirs } = require('../utils/opened-copies')
 const { clearOldCopies } = require('./notes-old-copies');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
+const { accountJob } = require('../utils/account-job');
 
 const { MessengerError: NotesError } = MessengerApi;
 const NV = NotesVault.crypto;
@@ -365,7 +366,7 @@ class NotesService extends EventEmitter {
     if (!this.available() && this._state.state !== 'error') throw new NotesError('Notizen & Aufgaben is not available', { code: 'unavailable' });
     this._ensureScope();
     try {
-      return await fn();
+      return await accountJob(this.api, fn);
     } catch (err) {
       const e = err instanceof NotesError ? err : (err instanceof ImportError || (err && err.name === 'DriveVaultError') ? new NotesError(err.message, { code: err.code }) : MessengerApi.toMessengerError(err));
       if ((e.status === 404 && /^http_/.test(e.code)) || e.status === 401) this.check().catch(() => {});
@@ -624,7 +625,7 @@ class NotesService extends EventEmitter {
    */
   _shopFlush() {
     // one after the other: every caller gets its own answer, and what an earlier run sent is not told twice
-    const run = (this._shopFlushing || Promise.resolve()).catch(() => {}).then(() => this._shopFlushNow());
+    const run = (this._shopFlushing || Promise.resolve()).catch(() => {}).then(() => accountJob(this.api, () => this._shopFlushNow(), { anew: true }));
     this._shopFlushing = run;
     run.catch(() => {}).then(() => { if (this._shopFlushing === run) this._shopFlushing = null; });
     return run;
@@ -838,6 +839,7 @@ class NotesService extends EventEmitter {
         return { ok: true, event: null, items: [], queued: false, clientId: op.clientId, converted: true };
       }
       let calendarTried = false;
+      const scope = this._scopeNow();
       for (;;) {
         const b = { ...draft, clientId: crypto.randomUUID() };
         try {
@@ -845,6 +847,8 @@ class NotesService extends EventEmitter {
           return { ok: true, event: r.event, items: r.items, queued: false, clientId: b.clientId, replayed: r.replayed };
         } catch (err) {
           const e = MessengerApi.toMessengerError(err);
+          // another account meanwhile: this event does not wait in its queue
+          if (scope !== this._scopeNow()) throw e.code === 'server_changed' ? e : new NotesError('another server or token is set up', { code: 'server_changed' });
           const reason = e.body && typeof e.body.reason === 'string' ? e.body.reason : null;
           const field = e.body && typeof e.body.field === 'string' ? e.body.field : null;
           if (e.status === 404 && field === 'calendarId' && draft.calendarId != null && !calendarTried) {
@@ -913,7 +917,7 @@ class NotesService extends EventEmitter {
    * @returns {Promise<{ sent, changed, made: [{ clientId, event, items }], dropped: [{ clientId, code, status, body }], asTask }>}
    */
   _eventFlush() {
-    const run = (this._evFlushing || Promise.resolve()).catch(() => {}).then(() => this._eventFlushNow());
+    const run = (this._evFlushing || Promise.resolve()).catch(() => {}).then(() => accountJob(this.api, () => this._eventFlushNow(), { anew: true }));
     this._evFlushing = run;
     run.catch(() => {}).then(() => { if (this._evFlushing === run) this._evFlushing = null; });
     return run;
@@ -1241,13 +1245,14 @@ class NotesService extends EventEmitter {
   /** The text Windows reads in a picture → PUT attachments/<id>/text (for the search; best effort, in the background). */
   _ocrLater(a, file, mime, size) {
     if (!this.ocr || !a || !OCR_MIME_RE.test(mime) || size > OCR_MAX_BYTES || (this._me && !this._me.features.includes('ocrText'))) return;
-    (async () => {
+    // in the background, with the access the attachment was made with
+    accountJob(this.api, async () => {
       const av = await Promise.resolve(this.ocr.available()).catch(() => null);
       if (!av || !av.available) return;
       const r = await this.ocr.recognize(await fs.promises.readFile(file));
       const text = r && typeof r.text === 'string' ? r.text.trim() : '';
       if (text) await this.api.setAttachmentText(a.id, text.slice(0, 100000));
-    })().catch((err) => this.log.debug(`Notizen OCR: ${err && (err.code || err.message)}`));
+    }).catch((err) => this.log.debug(`Notizen OCR: ${err && (err.code || err.message)}`));
   }
 
   /** A fresh attachment (its signed url) and, for a Tresor's, its keys → { a, vid, keys } */

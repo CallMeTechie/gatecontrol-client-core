@@ -82,6 +82,22 @@ describe('another server: its configuration is not taken over', () => {
     });
   });
 
+  it('the services go on with the access of before until the new one counts, or the old one is back', async () => {
+    for (const fails of [false, true]) {
+      await withFile(async (file) => {
+        const { handlers, stored, ctx } = makeCtx({ file });
+        Object.assign(stored, OLD);
+        const order = [];
+        ctx.apiClient.hold = () => order.push('hold');
+        ctx.apiClient.release = () => order.push('release');
+        ctx.apiClient.configure = () => order.push('configure');
+        ctx.apiClient.register = async () => { order.push('register'); if (fails) throw new Error('timeout'); return { peerId: 9 }; };
+        await handlers['server:setup']({}, KEY);
+        assert.deepEqual(order, ['hold', 'configure', 'register', ...(fails ? ['configure', 'release'] : ['release'])]);
+      });
+    }
+  });
+
   it('it did not (no answer, wrong key, no device): all is as before', async () => {
     for (const step of ['ping', 'register']) {
       await withFile(async (file, there) => {

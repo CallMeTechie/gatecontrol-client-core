@@ -321,6 +321,7 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       onMessages:      (cb) => subscribe('chat:messages', cb),
       onTyping:        (cb) => subscribe('chat:typing', cb),
       onUnread:        (cb) => subscribe('chat:unread', cb),
+      onDropped:       (cb) => subscribe('chat:dropped', cb),
       onOutbox:        (cb) => subscribe('chat:outbox', cb),
       onNavigate:      (cb) => subscribe('chat:navigate', cb),
     },

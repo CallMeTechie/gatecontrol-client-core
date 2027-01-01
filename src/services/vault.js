@@ -74,6 +74,7 @@ const vh = require('../utils/vault-hello');
 const vpdf = require('../utils/vault-pdf');
 const vkeys = require('../utils/vault-keys');
 const { t } = require('../i18n');
+const { accountJob } = require('../utils/account-job');
 
 const { MessengerError } = MessengerApi;
 
@@ -1314,7 +1315,8 @@ class VaultService extends EventEmitter {
 
   /** One network write sequence at a time (sync, key change). */
   _exclusive(fn) {
-    const run = this._mutex.then(() => fn());
+    const scope = this._scopeNow();
+    const run = this._mutex.then(() => accountJob(this.api, fn, { scope, anew: true }));
     this._mutex = run.catch(() => {});
     return run;
   }

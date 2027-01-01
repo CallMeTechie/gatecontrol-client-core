@@ -36,10 +36,13 @@ const crypto = require('crypto');
 const { isClientId, posInt, baseMime, byteLength, toBuffer } = require('../utils/messenger');
 const { MessengerError } = require('./messenger-api');
 const SC = require('../utils/scan');
+const { accountJob } = require('../utils/account-job');
 
 const STORE_KEY = 'messengerOutbox';
 const MAX_ENTRIES = 200;
 const BACKOFF_MS = [2000, 5000, 15000, 30000, 60000, 120000, 300000];
+// Another server or token is set up, and nobody has said yet that it stays (reset()): looked at again after this time.
+const HOLD_MS = 2000;
 // 423 scan_pending: asked again after Retry-After (default 5 s), this many times (~ 5 minutes), then „Nicht gesendet“.
 const SCAN_WAITS = 60;
 const SCAN_WAIT_S = 5;
@@ -79,6 +82,8 @@ class MessengerOutbox extends EventEmitter {
 
   start() {
     this._running = true;
+    // set up anew while the app was closed
+    if (this._items.length && this._scope && this._scopeNow() && !this._here()) this.reset().catch(() => {});
     this._checkScope();
     this.kick();
   }
@@ -105,6 +110,8 @@ class MessengerOutbox extends EventEmitter {
     if (existing) return existing;
     if (this._items.length >= MAX_ENTRIES) throw new MessengerError('outbox full', { code: 'outbox_full' });
     this._checkScope();
+    if (!this._here()) throw new MessengerError('another server or token is set up', { code: 'server_changed' });
+    const scope = this._scopeNow();
     const entry = {
       clientId: id,
       conversationId: convId,
@@ -128,6 +135,11 @@ class MessengerOutbox extends EventEmitter {
       if (!data || !data.length || !mime) throw new MessengerError('invalid file', { code: 'invalid' });
       entry.files[role] = { mime, bytes: byteLength(data), name: typeof f.name === 'string' ? f.name.slice(0, 200) : null, file: null };
       entry.files[role].file = await this._writeFile(id, role, data);
+    }
+    if (scope !== this._scopeNow()) {
+      // another account while the files were written: it is not its message
+      await this._deleteFiles(entry);
+      throw new MessengerError('another server or token is set up', { code: 'server_changed' });
     }
     this._items.push(entry);
     this._save();
@@ -180,8 +192,9 @@ class MessengerOutbox extends EventEmitter {
   /** New server / token: entries of the old one are dropped. */
   async reset() {
     const items = this._items.splice(0);
-    this._scope = this.api && typeof this.api.scope === 'function' ? this._hash(this.api.scope()) : '';
+    this._scope = this._scopeNow();
     this._save();
+    if (items.length) this.emit('dropped', { count: items.length });
     for (const e of items) await this._deleteFiles(e);
     for (const id of new Set(items.map((e) => e.conversationId))) this._changed(id);
   }
@@ -197,13 +210,17 @@ class MessengerOutbox extends EventEmitter {
 
   async _process() {
     if (!this._running || this._busy) return;
+    this._checkScope();
+    // no access, or another one: nothing goes out and nothing is lost until it is back, or reset() says that the new one stays
+    if (!this._scope || !this._here()) { if (this._items.length) this._schedule(HOLD_MS); return; }
     const now = this.now();
     const next = this._items.find((e) => e.state === 'queued');
     if (!next) return;
     if (next.nextAt > now) { this._schedule(next.nextAt - now); return; }
     this._busy = true;
     try {
-      await this._sendOne(next);
+      // with the access of its account, compared before every request
+      await accountJob(this.api, () => this._sendOne(next), { anew: true });
     } finally {
       this._busy = false;
     }
@@ -237,6 +254,14 @@ class MessengerOutbox extends EventEmitter {
       this._changed(e.conversationId);
     } catch (err) {
       if (!this._items.includes(e)) return;
+      if (err && err.code === 'server_changed') {
+        // not sent to anybody: it waits with the others of its account
+        e.state = 'queued';
+        e.attempts = Math.max(0, e.attempts - 1);
+        this._save();
+        this._changed(e.conversationId);
+        return;
+      }
       // Messenger 1.14, a chat over a bridge: there is no queue — while the bridge is away (503 bridge_unreachable)
       // or the account is not linked nothing is taken; the message shows why and „Erneut senden“ instead of waiting
       const bridge = !!(err && typeof err.code === 'string' && err.code.startsWith('bridge_'));
@@ -284,6 +309,7 @@ class MessengerOutbox extends EventEmitter {
       if (!f || e[key]) continue;
       const data = await this._readFile(e.clientId, role, f);
       if (!data) throw new MessengerError('file gone', { code: 'file_missing' });
+      this._mine(e);
       try {
         const up = await this.api.upload({ data, mime: f.mime });
         e[key] = up.mediaId;
@@ -301,8 +327,14 @@ class MessengerOutbox extends EventEmitter {
    * way of the person the message must take (`wayId`).
    */
   _post(e) {
+    this._mine(e);
     if (e.wayId) return this.api.send(e.wayId, this._body(e));
     return e.personId ? this.api.personSend(e.personId, this._body(e)) : this.api.send(e.conversationId, this._body(e));
+  }
+
+  /** Right before a request: the message is still to be sent, by the account it was written for. */
+  _mine(e) {
+    if (!this._items.includes(e) || !this._here()) throw new MessengerError('another server or token is set up', { code: 'server_changed' });
   }
 
   _body(e) {
@@ -358,19 +390,17 @@ class MessengerOutbox extends EventEmitter {
     return s ? crypto.createHash('sha256').update(s).digest('hex').slice(0, 16) : '';
   }
 
-  /** Server / token changed since the entries were queued → drop them. */
+  _scopeNow() { return this.api && typeof this.api.scope === 'function' ? this._hash(this.api.scope()) : ''; }
+
+  /** Do the entries belong to the access of now? */
+  _here() { return this._scope === this._scopeNow(); }
+
+  /** The first access, or another one while nothing waits: from now on it is this one's outbox. */
   _checkScope() {
-    const scope = this.api && typeof this.api.scope === 'function' ? this._hash(this.api.scope()) : '';
-    if (!scope) return;
-    if (this._scope && this._scope !== scope && this._items.length) {
-      this.log.info('Chat outbox: new server or token — dropping unsent messages of the old one');
-      this.reset().catch(() => {});
-      return;
-    }
-    if (this._scope !== scope) {
-      this._scope = scope;
-      this._save();
-    }
+    const scope = this._scopeNow();
+    if (!scope || this._scope === scope || (this._scope && this._items.length)) return;
+    this._scope = scope;
+    this._save();
   }
 
   _load() {

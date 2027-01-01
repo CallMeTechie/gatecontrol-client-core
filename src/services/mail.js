@@ -88,6 +88,9 @@
  *   the requests, the answer to a booking its event, a share „Mit mir
  *   geteilt“ (pushTarget).
  *
+ * What a listener does later (a timer set in an event) still counts for the account the event was for: after a change its
+ * calls here end with 'server_changed'.
+ *
  * Events: 'state' (status()), 'changed' ({ accountId, folderId, messageId,
  * threadId, attachmentId }) lists to reload, 'outbox' ({}) the outbox
  * changed, 'loading' ({ messageId, attachmentId, retryAfter }) an embedded
@@ -112,6 +115,7 @@ const { unsafeToOpen, openForeign, markInternet, markedStream, closed } = requir
 const { removeBelow } = require('../utils/remove-tree');
 const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
+const { accountJob } = require('../utils/account-job');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 
 const { MessengerError: MailError } = MessengerApi;
@@ -427,7 +431,7 @@ class MailService extends EventEmitter {
     this._need();
     this._ensureScope();
     try {
-      return await this.cache.run(fn);
+      return await accountJob(this.api, () => this.cache.run(fn));
     } catch (err) {
       const e = err instanceof MailError ? err : MessengerApi.toMessengerError(err);
       if ((e.status === 404 && /^http_/.test(e.code)) || e.status === 401) this.check().catch(() => {});
@@ -612,7 +616,7 @@ class MailService extends EventEmitter {
     if (this._filling.has(key)) return;
     const filling = this._filling;
     filling.add(key);
-    (async () => {
+    accountJob(this.api, async () => {
       const limit = this.now() - MailCache.KEEP_MS;
       for (let i = 0; i < this.timing.fillPages; i += 1) {
         if (await this.cache.reaches(key, limit)) break;
@@ -622,7 +626,7 @@ class MailService extends EventEmitter {
         await this.cache.putList(key, page, { append: true });
         if (!page.next) break;
       }
-    })().catch((err) => this.log.debug(`Mail offline fill stopped: ${err.code || err.message}`))
+    }).catch((err) => this.log.debug(`Mail offline fill stopped: ${err.code || err.message}`))
       .finally(() => filling.delete(key));
   }
 

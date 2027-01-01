@@ -134,7 +134,7 @@ describe('createBridgeApi', () => {
     const events = [...new Set(ipc.calls.on.map((c) => c[0]))].sort();
     assert.deepEqual(events, [
       'cameras:push', 'cameras:state',
-      'chat:conversations', 'chat:feed', 'chat:handoff', 'chat:lists', 'chat:messages', 'chat:navigate', 'chat:outbox', 'chat:reminders',
+      'chat:conversations', 'chat:dropped', 'chat:feed', 'chat:handoff', 'chat:lists', 'chat:messages', 'chat:navigate', 'chat:outbox', 'chat:reminders',
       'chat:state', 'chat:suggestions', 'chat:typing', 'chat:unread',
       'dnsprotect:change',
       'drive:changed', 'drive:guard', 'drive:op', 'drive:remote', 'drive:state', 'drive:sync', 'drive:transfers', 'drive:vault', 'drive:vault-lock', 'drive:vault-move',
