@@ -1,0 +1,134 @@
+'use strict';
+
+// The kill switch on a real Windows firewall, with the real netsh (CI job "Kill-Switch (Windows-Firewall)", elevated runner).
+// It blocks this machine for some seconds, so it runs only with GC_KS_REAL=1.
+//
+// Whatever happens, the block is lifted: after every test, and by a process of its own (fixtures/killswitch-lift.js) that
+// was started before and needs neither this process nor the code under test. The first test shows that it does.
+
+const { describe, it, before, beforeEach, afterEach, after } = require('node:test');
+const assert = require('node:assert/strict');
+const dns = require('node:dns').promises;
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync, fork, spawn } = require('node:child_process');
+
+const { lift } = require('./fixtures/killswitch-lift');
+
+const skip = process.platform !== 'win32' ? 'Windows only' : process.env.GC_KS_REAL !== '1' ? 'set GC_KS_REAL=1 (elevated: blocks this machine for some seconds)' : false;
+const PROFILES = ['domain', 'private', 'public'];
+const WATCH_SECONDS = 120;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const netsh = (...args) => execFileSync('netsh', ['advfirewall', ...args], { encoding: 'utf8' });
+const powershell = (script) => execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }).trim();
+
+/** The default policy of every profile: { domain: 'blockinbound,allowoutbound', … } */
+const policy = () => Object.fromEntries(PROFILES.map((p) => [p, /\b(\w+Inbound\w*|NotConfigured),(\w+Outbound|NotConfigured)\b/i.exec(netsh('show', `${p}profile`, 'firewallpolicy'))[0].toLowerCase()]));
+const rules = () => powershell("Get-NetFirewallRule | ForEach-Object { \"$($_.Name)|$($_.DisplayName)|$($_.Enabled)|$($_.Direction)|$($_.Action)\" }").split(/\r?\n/).sort();
+
+/** A connection out of this machine: 'open', or why not. */
+const reach = (host) => new Promise((resolve) => {
+  const s = net.connect({ host, port: 443 });
+  s.setTimeout(4000, () => { s.destroy(); resolve('timeout'); });
+  s.once('connect', () => { s.destroy(); resolve('open'); }).once('error', (e) => resolve(e.code));
+});
+
+describe('kill switch on the real Windows firewall', { skip }, () => {
+  let dir;
+  let server; // stands for the GateControl server: the only one that may be reached
+  let other;
+  let config;
+  let wasOn; // the profiles whose firewall was on before
+  let was;
+  let watch;
+
+  const startWatch = (seconds) => {
+    watch = spawn(process.execPath, [path.join(__dirname, 'fixtures', 'killswitch-lift.js'), String(seconds), JSON.stringify(was.policy)], { detached: true, stdio: 'ignore', windowsHide: true });
+  };
+  const create = () => {
+    const { createSystem } = require('../src/system');
+    const KillSwitchControl = require('../src/services/killswitch-control');
+    return new KillSwitchControl(createSystem({ edition: 'pro', source: { config: () => config }, parts: { killSwitch: { stateFile: path.join(dir, 'killswitch-state.json') } } }).killSwitch);
+  };
+  const assertBlocked = async (what) => {
+    assert.notEqual(await reach(other), 'open', `${what}: nothing gets out`);
+    assert.equal(await reach(server), 'open', `${what}: the server can be reached`);
+    for (const value of Object.values(policy())) assert.match(value, /,blockoutbound$/);
+  };
+  const assertAsBefore = async () => {
+    assert.deepEqual(policy(), was.policy, 'the default policy as before');
+    const now = rules();
+    assert.deepEqual({ added: now.filter((r) => !was.rules.includes(r)), gone: was.rules.filter((r) => !now.includes(r)) }, { added: [], gone: [] }, 'the rules as before');
+    assert.equal(await reach(other), 'open');
+    assert.equal(fs.existsSync(path.join(dir, 'killswitch-state.json')), false);
+  };
+
+  before(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gc-ks-real-'));
+    server = (await dns.lookup('registry.npmjs.org', { family: 4 })).address;
+    other = (await dns.lookup('github.com', { family: 4 })).address;
+    assert.notEqual(server, other);
+    config = `[Interface]\nPrivateKey = ${Buffer.alloc(32, 1).toString('base64')}\nAddress = 10.8.0.5/32\nDNS = 10.8.0.1\n\n[Peer]\nPublicKey = ${Buffer.alloc(32, 2).toString('base64')}\nEndpoint = ${server}:51820\nAllowedIPs = 0.0.0.0/0\n`;
+    wasOn = powershell('Get-NetFirewallProfile | Where-Object Enabled | ForEach-Object Name').split(/\s+/).filter(Boolean);
+    console.log(`firewall on for: ${wasOn.join(', ') || 'no profile'}`);
+    netsh('set', 'allprofiles', 'state', 'on');
+    was = { policy: policy(), rules: rules() };
+    console.log(`default policy: ${JSON.stringify(was.policy)}, ${was.rules.length} rules`);
+    assert.ok(Object.values(was.policy).every((p) => !p.endsWith(',blockoutbound')), 'nothing blocks yet');
+    assert.deepEqual([await reach(server), await reach(other)], ['open', 'open'], 'this machine has a network');
+  });
+
+  beforeEach(() => startWatch(WATCH_SECONDS));
+  afterEach(() => {
+    watch.kill();
+    lift(was.policy);
+    fs.rmSync(path.join(dir, 'killswitch-state.json'), { force: true });
+  });
+
+  after(() => {
+    if (!was) return;
+    for (const p of ['Domain', 'Private', 'Public']) if (!wasOn.includes(p)) netsh('set', `${p.toLowerCase()}profile`, 'state', 'off');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('the way out works by itself', async () => {
+    const ks = create();
+    await ks.enable();
+    await assertBlocked('on');
+    watch.kill();
+    startWatch(1);
+    for (let i = 0; i < 60 && watch.exitCode === null; i++) await sleep(500);
+    assert.equal(watch.exitCode, 0, 'it ended');
+    assert.deepEqual(policy(), was.policy);
+    assert.equal(await reach(other), 'open');
+  });
+
+  it('on: nothing but the server; off: policy and rules as before', async () => {
+    const ks = create();
+    await ks.enable();
+    assert.equal(ks.enabled, true);
+    await assertBlocked('on');
+    await ks.disable();
+    assert.equal(ks.enabled, false);
+    await assertAsBefore();
+  });
+
+  it('the app ends without a word: still blocked, the next start cleans up', async () => {
+    const app = fork(path.join(__dirname, 'fixtures', 'killswitch-app.js'), [path.join(dir, 'killswitch-state.json'), config]);
+    const ended = new Promise((r) => { app.once('exit', r); });
+    const answer = await Promise.race([new Promise((r) => { app.once('message', r); }), ended.then(() => null)]);
+    assert.deepEqual(answer, { ok: true, enabled: true });
+    app.kill('SIGKILL');
+    await ended;
+    await assertBlocked('after the crash');
+
+    const next = create();
+    assert.equal(await next.isActive(), true, 'the next start sees it');
+    assert.equal(await next.recoverStaleState({ keepActive: false }), 'cleaned');
+    await assertAsBefore();
+    assert.equal(await next.isActive(), false);
+  });
+});
