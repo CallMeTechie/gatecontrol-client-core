@@ -943,7 +943,7 @@ class DriveService extends EventEmitter {
   /** A new key of the vault this PC cannot place → { ok, check: null | 'key', keyVersion, code }; `code` confirms it. */
   async vaultKeyCheck(vaultId) { return this._run(async () => ({ ok: true, ...this.vault.keyCheck(vaultId) })); }
 
-  async vaultConfirmKey(vaultId, code) { return this._run(async () => ({ ok: true, ...this.vault.confirmKey(vaultId, code) })); }
+  async vaultConfirmKey(vaultId, code, opts = {}) { return this._run(async () => ({ ok: true, ...this.vault.confirmKey(vaultId, code, opts) })); }
 
   /**
    * Drive 1.32 ('vaultLocal', „Nur auf diesem Gerät“): "Platzhalter entfernen" of a vault folder whose content lies only

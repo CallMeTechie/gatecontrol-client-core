@@ -87,8 +87,8 @@
  *   drive:vault:recover   ({ vaultId, recoveryKey }) → { ok, state }
  *   drive:vault:rotate    ({ vaultId, devices?: [{ deviceId, safetyNumber }], newRecovery? }) → { ok, vault, recoveryKey }
  *                         or { ok: false, code: 'vault_devices_check', check: { devices: [{ deviceId, name, platform, userId, safetyNumber }], recovery } }
- *   drive:vault:key-check ({ vaultId }) → { ok, check: null | 'key', keyVersion, code }
- *   drive:vault:key-confirm ({ vaultId, code }) → the same ('safety': not the key that was shown)
+ *   drive:vault:key-check ({ vaultId }) → { ok, check: null | 'key', keyVersion, code, denied }
+ *   drive:vault:key-confirm ({ vaultId, code, deny? }) → the same ('safety': not the key that was shown)
  *   drive:vault:local:forget ({ vaultId, nodeId }) → { ok, forgotten, trashed }   Drive 1.32 'vaultLocal': "Platzhalter
  *                         entfernen" of a folder that lies only on another device (409 conflict purge_pending | state);
  *                         a write into a placeholder fails with 409 local_only | local_moving and its deviceName
@@ -485,7 +485,7 @@ function registerDriveHandlers(handle, { drive: s, sync = null, maps = null, str
     return devices.every((d) => d && isVaultId(d.deviceId) && isStr(d.safetyNumber, 30)) ? s.vaultRotate(a.vaultId, { devices, newRecovery: a.newRecovery === true }) : invalid();
   }));
   handle('drive:vault:key-check', byVault(async (a) => s.vaultKeyCheck(a.vaultId)));
-  handle('drive:vault:key-confirm', byVault(async (a) => (isStr(a.code, 16) ? s.vaultConfirmKey(a.vaultId, a.code) : invalid())));
+  handle('drive:vault:key-confirm', byVault(async (a) => (isStr(a.code, 16) ? s.vaultConfirmKey(a.vaultId, a.code, { deny: a.deny === true }) : invalid())));
   handle('drive:vault:local:forget', byVault(async (a) => (isId(a.nodeId) ? s.vaultLocalForget(a.vaultId, a.nodeId) : invalid())));
   // Drive 1.35 'vaultDelete': "Tresor löschen" (at once and for good)
   handle('drive:vault:delete-info', byVault(async (a) => s.vaultDeleteInfo(a.vaultId)));

@@ -30,7 +30,7 @@ class NotesVault extends DriveVault {
     if (m && v.nameCipher) { try { name = NV.decryptName(m, v.id, v.nameCipher); } catch { name = null; } }
     if (v.keyVersion) this._current.set(v.id, Math.max(this._current.get(v.id) || 0, v.keyVersion));
     return {
-      id: v.id, notebookId: v.notebookId, area: v.area, name, keyVersion: v.keyVersion, check: this.checkOf(v.id), needsRotation: v.needsRotation,
+      id: v.id, notebookId: v.notebookId, area: v.area, name, keyVersion: v.keyVersion, check: this.checkOf(v.id), denied: this.isOpen(v.id) && this.keyCheck(v.id).denied, needsRotation: v.needsRotation,
       pending: v.pending, recoveryHolder: v.recoveryHolder, createdAt: v.createdAt,
       state: this.isOpen(v.id) ? 'open' : mine ? (mine.state === 'approved' ? (this.isUnlocked() ? 'approved' : 'locked') : mine.state) : 'none',
     };

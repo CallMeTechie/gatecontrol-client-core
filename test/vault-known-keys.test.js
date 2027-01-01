@@ -227,6 +227,38 @@ describe('Vault: a shared vault gets a new key', () => {
     assert.ok(opens(key, srv.items.get(id)));
   });
 
+  it('not confirmed, or nobody made it: nothing is ever encrypted with it, also after restarts; confirmed after all', async () => {
+    const { srv, anna, fam, item } = await family();
+    const key = vc.newVaultKey();
+    olderChange(srv, fam, key);
+    let s = anna;
+    const ids = [];
+    for (const step of ['open', 'deny', 'restart', 'restart']) {
+      if (step === 'restart') {
+        await s.flush();
+        s.lock();
+        s = await open(device(srv, 2, 'pc', anna.dir));
+      }
+      await s.sync();
+      const q = await s.keyCheck(fam);
+      if (step === 'deny') assert.equal((await s.confirmKeys(fam, { code: q.code, deny: true })).denied, true);
+      else assert.equal(q.denied, step !== 'open');
+      ids.push((await s.save({ vaultId: fam, data: login(`Neu ${step} ${ids.length}`) })).id);
+      await s.save({ id: item, vaultId: fam, data: login(`Router ${ids.length}`) });
+      await s.retag({ from: 'x', to: 'y' });
+      await s.sync();
+      assert.equal((await view(s, fam)).check, 'key');
+      assert.equal((await view(s, fam)).denied, step !== 'open');
+      assert.equal(s.status().pending, ids.length + 1, 'waits on this device');
+    }
+    for (const c of srv.calls) for (const it of (c.body && c.body.items) || []) assert.equal(opens(key, { ...it, rev: it.baseRev + 1 }), false);
+    assert.equal(opens(key, srv.items.get(item)), false);
+    await s.confirmKeys(fam, { code: (await s.keyCheck(fam)).code });
+    await s.sync();
+    assert.equal(s.status().pending, 0);
+    for (const id of ids) assert.ok(opens(key, srv.items.get(id)));
+  });
+
   it('a finished change of an older app: an entry that only the new key opens is not edited before', async () => {
     const { srv, anna, fam, item } = await family();
     const key = vc.newVaultKey();

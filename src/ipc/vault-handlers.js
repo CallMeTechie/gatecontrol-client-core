@@ -42,8 +42,8 @@
  *   vault:addMember        ({ vaultId, userId, role }) → { ok, vault }
  *   vault:setRole          ({ vaultId, userId, role }) → { ok, vault }
  *   vault:removeMember     ({ vaultId, userId }) → { ok, vault }   (vault null after leaving)
- *   vault:keyCheck         ({ vaultId }) → { ok, check: null | 'key' | 'members', code, members: [{ userId, name, safetyNumber, changed }] }
- *   vault:confirmKeys      ({ vaultId, code } | { vaultId, members: [{ userId, safetyNumber }] }) → like keyCheck ('safety': not what was shown)
+ *   vault:keyCheck         ({ vaultId }) → { ok, check: null | 'key' | 'members', code, denied, members: [{ userId, name, safetyNumber, changed }] }
+ *   vault:confirmKeys      ({ vaultId, code, deny? } | { vaultId, members: [{ userId, safetyNumber }] }) → like keyCheck ('safety': not what was shown)
  *   vault:emergency        () → { ok, granted, received }
  *   vault:emergencyAdd     ({ userId, waitHours }) → { ok, emergency }
  *   vault:emergencyRemove  ({ id }) → { ok }
@@ -240,7 +240,7 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
     const members = Array.isArray(a.members) ? a.members.slice(0, 50) : null;
     if (!vault.isId(a.vaultId) || (members ? !members.every((m) => m && userId(m.userId) && typeof m.safetyNumber === 'string' && m.safetyNumber.length <= 80)
       : typeof a.code !== 'string' || !/^[0-9a-f]{16}$/.test(a.code))) return invalid();
-    return s.confirmKeys(a.vaultId, members ? { members } : { code: a.code });
+    return s.confirmKeys(a.vaultId, members ? { members } : { code: a.code, deny: a.deny === true });
   }));
 
   // emergency access

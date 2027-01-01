@@ -37,7 +37,7 @@
  *   notes:vault:info · notes:vault:open · notes:vault:request · notes:vault:devices ({ vaultId })
  *   notes:vault:approve ({ vaultId, deviceId, safetyNumber }) · notes:vault:decline ({ vaultId, deviceId })
  *   notes:vault:recover ({ vaultId, text }) · notes:vault:rotate ({ vaultId, devices?, newRecovery? }) · notes:vault:key-check
- *   ({ vaultId }) · notes:vault:key-confirm ({ vaultId, code })   — all as in Drive
+ *   ({ vaultId }) · notes:vault:key-confirm ({ vaultId, code, deny? })   — all as in Drive
  *   notes:mstodo:accounts · notes:mstodo:consent ({ accountId }) · notes:mstodo:poll ({ accountId, deviceId })
  *   notes:mstodo:open ({ uri }) · notes:mstodo:preview ({ accountId }) · notes:mstodo:start ({ accountId, lists, doneDays, twoWay })
  *   notes:job ({ id }) · notes:mstodo:links · notes:mstodo:unlink ({ id })
@@ -308,7 +308,7 @@ function registerNotesHandlers(handle, { notes: s, getMainWindow, log }) {
       ? s.vaultRotate(a.vaultId, { devices, newRecovery: a.newRecovery === true }) : invalid('devices');
   });
   on('notes:vault:key-check', async (a) => (VID(a.vaultId) ? s.vaultKeyCheck(a.vaultId) : invalid('vaultId')));
-  on('notes:vault:key-confirm', async (a) => (VID(a.vaultId) && typeof a.code === 'string' && a.code.length <= 16 ? s.vaultConfirmKey(a.vaultId, a.code) : invalid('code')));
+  on('notes:vault:key-confirm', async (a) => (VID(a.vaultId) && typeof a.code === 'string' && a.code.length <= 16 ? s.vaultConfirmKey(a.vaultId, a.code, { deny: a.deny === true }) : invalid('code')));
 
   // moving over
   on('notes:mstodo:accounts', async () => s.msAccounts());

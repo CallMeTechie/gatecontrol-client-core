@@ -749,17 +749,24 @@ class VaultService extends EventEmitter {
     return key && trust.usable(this._trust, v.id, keyRev, key) ? { keyRev, key } : null;
   }
 
+  /** The key a save would have to use now, known or not. */
+  _askedKey(v) { return this._open(v.pending ? v.pending.sealedKey : v.sealedKey); }
+
+  /** Did a person say that nobody made the vault's new key? */
+  _denied(v) { return this._checkOf(v) === 'key' && trust.isDenied(this._trust, v.id, this._askedKey(v)); }
+
   /** What a person has to look at before this vault goes on: null | 'key' (a new key) | 'members' (before a key change). */
   _checkOf(v) {
     if (v.kind === 'personal') return null;
-    if (this._open(v.pending ? v.pending.sealedKey : v.sealedKey) && !this._writeKey(v)) return 'key';
+    if (this._askedKey(v) && !this._writeKey(v)) return 'key';
     return this._asks.has(v.id) && v.needsRekey && vault.canManage(v) ? 'members' : null;
   }
 
   /**
-   * What is asked about a vault → { check: null | 'key' | 'members', code, members: [{ userId, name, safetyNumber,
+   * What is asked about a vault → { check: null | 'key' | 'members', code, denied, members: [{ userId, name, safetyNumber,
    * changed }] }. 'key': the vault got a new key that this app cannot place (changed by an older app); until a person
-   * confirms it, entries stay readable and changes wait on this device. 'members': the vault needs a new key, and these
+   * confirms it, entries stay readable and changes wait on this device (`denied`: a person said that nobody made it —
+   * the same, and the page keeps warning). 'members': the vault needs a new key, and these
    * members' keys were never compared here (or are others than before).
    */
   async keyCheck(vaultId) {
@@ -768,24 +775,25 @@ class VaultService extends EventEmitter {
     const v = this._vault(vaultId);
     if (!v) throw fail('not_found');
     const check = this._checkOf(v);
-    if (check === 'key') return { check, code: trust.keyCode(this._open(v.pending ? v.pending.sealedKey : v.sealedKey)), members: [] };
-    return { check, code: null, members: check === 'members' ? this._asks.get(v.id).map(({ publicKey, ...m }) => ({ ...m })) : [] };
+    if (check === 'key') return { check, code: trust.keyCode(this._askedKey(v)), denied: this._denied(v), members: [] };
+    return { check, code: null, denied: false, members: check === 'members' ? this._asks.get(v.id).map(({ publicKey, ...m }) => ({ ...m })) : [] };
   }
 
   /**
-   * A person confirmed what keyCheck() showed: { code } the new key, or { members: [{ userId, safetyNumber }] } the
+   * A person confirmed what keyCheck() showed: { code } the new key ({ code, deny: true }: nobody made it), or { members: [{ userId, safetyNumber }] } the
    * members' numbers — exactly what was shown, anything else is refused ('safety').
    */
-  async confirmKeys(vaultId, { code = null, members = null } = {}) {
+  async confirmKeys(vaultId, { code = null, deny = false, members = null } = {}) {
     await this._ensureLoaded();
     this._needKeys();
     const v = this._vault(vaultId);
     if (!v) throw fail('not_found');
     const check = this._checkOf(v);
     if (check === 'key') {
-      const key = this._open(v.pending ? v.pending.sealedKey : v.sealedKey);
+      const key = this._askedKey(v);
       if (code !== trust.keyCode(key)) throw fail('safety');
-      trust.confirm(this._trust, v.id, vault.wantedKeyRev(v), key, v.pending ? this._open(v.sealedKey) : null);
+      if (deny) trust.deny(this._trust, v.id, key);
+      else trust.confirm(this._trust, v.id, vault.wantedKeyRev(v), key, v.pending ? this._open(v.sealedKey) : null);
     } else if (check === 'members') {
       const shown = new Map((Array.isArray(members) ? members : []).map((m) => [m && m.userId, m && m.safetyNumber]));
       const asked = this._asks.get(v.id);
@@ -937,7 +945,7 @@ class VaultService extends EventEmitter {
     return {
       id: v.id, kind: v.kind, personal: v.kind === 'personal', name: x.name, role: v.role,
       canWrite: vault.canWrite(v), canManage: vault.canManage(v), ownerId: v.ownerId, keyRev: v.keyRev,
-      needsRekey: v.needsRekey, rekeying: !!v.pending, check: this._checkOf(v), members: v.members.map((m) => ({ ...m })),
+      needsRekey: v.needsRekey, rekeying: !!v.pending, check: this._checkOf(v), denied: this._denied(v), members: v.members.map((m) => ({ ...m })),
       updatedAt: v.updatedAt, count, trash,
     };
   }

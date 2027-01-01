@@ -4,7 +4,8 @@
 //
 //   { v: 1, personal: <id> | null, me: <user id> | null,
 //     vaults: Map id → { keys: [{ rev, key, use }] (in the order they were learned),
-//                        people: Map user id → public key (base64url) a person here compared for this vault } }
+//                        people: Map user id → public key (base64url) a person here compared for this vault,
+//                        denied: [code of a key a person here said nobody made] } }
 //
 // `use`: 0 reading only, 1 may be written with, 2 the same, because a person said so (confirm()): keys not known to
 // belong to it are then for reading only.
@@ -30,7 +31,7 @@ const fileName = (publicKey) => `known-${crypto.createHash('sha256').update(Buff
 function seal(trust, userKey) {
   const o = {
     v: 1, personal: trust.personal, me: trust.me,
-    vaults: [...trust.vaults].map(([id, x]) => ({ id, keys: x.keys.map((k) => [k.rev, vc.b64(k.key), k.use]), people: [...x.people] })),
+    vaults: [...trust.vaults].map(([id, x]) => ({ id, keys: x.keys.map((k) => [k.rev, vc.b64(k.key), k.use]), people: [...x.people], denied: x.denied })),
   };
   const plain = new Uint8Array(Buffer.from(JSON.stringify(o), 'utf8'));
   try { return vc.b64(vc.wrap(userKey, plain, AD)); } finally { plain.fill(0); }
@@ -48,6 +49,7 @@ function open(text, userKey) {
     for (const x of o.vaults) {
       for (const [rev, key, use] of x.keys) add(t, x.id, rev, vc.unb64(key), use === 1 || use === 2 ? use : 0);
       for (const [uid, pk] of x.people) if (Number.isSafeInteger(uid) && vc.unb64(pk).length === 32) setPerson(t, x.id, uid, pk);
+      for (const c of Array.isArray(x.denied) ? x.denied : []) if (/^[0-9a-f]{16}$/.test(c) && t.vaults.has(x.id)) t.vaults.get(x.id).denied.push(c);
     }
   } catch {
     return null;
@@ -58,7 +60,7 @@ function open(text, userKey) {
 /** Remembers key `key` as generation `rev` of vault `id` → true when it is new. */
 function add(trust, id, rev, key, use = 1) {
   let x = trust.vaults.get(id);
-  if (!x) trust.vaults.set(id, x = { keys: [], people: new Map() });
+  if (!x) trust.vaults.set(id, x = { keys: [], people: new Map(), denied: [] });
   if (x.keys.some((k) => k.rev === rev && same(k.key, key))) return false;
   x.keys.push({ rev, key: Uint8Array.from(key), use });
   while (x.keys.length > MAX_KEYS) vc.wipe(x.keys.shift().key);
@@ -68,11 +70,20 @@ function add(trust, id, rev, key, use = 1) {
 /** A person says: this key is the vault's. The others then only open what they made (`before`, the one it replaces, stays). */
 function confirm(trust, id, rev, key, before = null) {
   add(trust, id, rev, key);
+  const x = trust.vaults.get(id);
+  x.denied = x.denied.filter((c) => c !== keyCode(key));
   for (const k of trust.vaults.get(id).keys) {
     if (k.rev === rev && same(k.key, key)) k.use = 2;
     else if (!before || !same(k.key, before)) k.use = 0;
   }
 }
+
+/** A person says: nobody here made this key. Remembered; it stays unused until someone confirms it after all. */
+function deny(trust, id, key) {
+  const x = trust.vaults.get(id);
+  if (x && !x.denied.includes(keyCode(key))) x.denied = [...x.denied, keyCode(key)].slice(-MAX_KEYS);
+}
+const isDenied = (trust, id, key) => trust.vaults.has(id) && trust.vaults.get(id).denied.includes(keyCode(key));
 
 const personOf = (trust, id, uid) => (trust.vaults.has(id) ? trust.vaults.get(id).people.get(uid) || null : null);
 function setPerson(trust, id, uid, publicKey) { if (trust.vaults.has(id)) trust.vaults.get(id).people.set(uid, publicKey); }
@@ -98,4 +109,4 @@ function wipe(trust) {
 /** A short name of a key, to say which one a person meant (16 hex characters; nothing of the key itself). */
 const keyCode = (key) => crypto.createHash('sha256').update('gcv1:key-code:').update(Buffer.from(key)).digest('hex').slice(0, 16);
 
-module.exports = { empty, seal, open, add, confirm, remove, personOf, setPerson, keysOf, usable, confirmed, latest, wipe, same, fileName, keyCode };
+module.exports = { empty, seal, open, add, confirm, deny, isDenied, remove, personOf, setPerson, keysOf, usable, confirmed, latest, wipe, same, fileName, keyCode };

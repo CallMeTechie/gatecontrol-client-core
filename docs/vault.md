@@ -538,7 +538,8 @@ Everything is readable with whatever key opens it; **written** is only with a kn
   pair comes from `HMAC-SHA256(key before, "gcv1:next:<vaultId>:<rev>:" ‖ recipient's public key ‖ new key)`
   (`sealNext`, `follows`; vectors `test/fixtures/vault-next-key-vectors.json`, the same for every app);
 - a key a person confirmed (`keyCheck(vaultId)` → `check: 'key'` with its `code`, `confirmKeys(vaultId, { code })`). Until
-  then entries stay readable and changes wait in the outbox (`vaults()[].check`).
+  then entries stay readable and changes wait in the outbox (`vaults()[].check`). `confirmKeys(vaultId, { code, deny:
+  true })`: nobody made it — remembered (`denied`), the page keeps warning.
 
 The personal vault keeps its key and its kind. A key change (someone left) gives the new key only to members whose
 safety number was compared here: added on this device, or confirmed (`check: 'members'`, `confirmKeys(vaultId, {

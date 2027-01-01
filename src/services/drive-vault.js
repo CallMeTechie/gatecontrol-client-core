@@ -201,7 +201,7 @@ class DriveVault {
 
   get _knownKey() { return `${this.storeKey}Known`; }
 
-  /** What this PC knows of the vaults of this server: { [vaultId]: { keys: { [version]: [print] }, devices: [id], recovery: [public key] } } */
+  /** What this PC knows of the vaults of this server: { [vaultId]: { keys: { [version]: [print] }, devices: [id], recovery: [public key], denied: [code] } } */
   _loadKnown() {
     if (this._known) return this._known;
     let o = null;
@@ -274,20 +274,28 @@ class DriveVault {
     return tk && !this._isKnown(vaultId, want, tk) ? 'key' : null;
   }
 
-  /** What is asked about the key → { check: null | 'key', keyVersion, code }. */
+  /** What is asked about the key → { check: null | 'key', keyVersion, code, denied } (denied: a person said that nobody made it). */
   keyCheck(vaultId) {
     const m = this.keys(vaultId);
     const check = this.checkOf(vaultId);
     const keyVersion = this._current.get(vaultId) || Math.max(...m.keys());
-    return { check, keyVersion, code: check ? this.V.keyPrint(m.get(keyVersion)).slice(0, 16) : null };
+    const code = check ? this.V.keyPrint(m.get(keyVersion)).slice(0, 16) : null;
+    return { check, keyVersion, code, denied: !!code && (this._knownOf(vaultId).denied || []).includes(code) };
   }
 
-  /** A person confirmed the key keyCheck() showed (`code`) → like keyCheck(). */
-  confirmKey(vaultId, code) {
+  /** A person confirmed the key keyCheck() showed (`code`), or said that nobody made it (`deny`) → like keyCheck(). */
+  confirmKey(vaultId, code, { deny = false } = {}) {
     const q = this.keyCheck(vaultId);
     if (q.check) {
       if (code !== q.code) throw new DriveError('not the key that was shown', { code: 'safety' });
-      this._knownOf(vaultId).keys = {};
+      const k = this._knownOf(vaultId);
+      k.denied = (k.denied || []).filter((c) => c !== code);
+      if (deny) {
+        k.denied = [...k.denied, code].slice(-50);
+        this._saveKnown();
+        return this.keyCheck(vaultId);
+      }
+      k.keys = {};
       this._learn(vaultId, { keyVersion: q.keyVersion, tk: this.keys(vaultId).get(q.keyVersion) });
     }
     return this.keyCheck(vaultId);
@@ -477,7 +485,7 @@ class DriveVault {
     if (v.keyVersion) this._current.set(v.id, Math.max(this._current.get(v.id) || 0, v.keyVersion));
     return {
       id: v.id, nodeId: v.nodeId, areaId: v.areaId, parentId: v.parentId, name, keyVersion: v.keyVersion,
-      check: this.checkOf(v.id), needsRotation: v.needsRotation, pending: v.pending, recoveryHolder: v.recoveryHolder, createdAt: v.createdAt,
+      check: this.checkOf(v.id), denied: this.isOpen(v.id) && this.keyCheck(v.id).denied, needsRotation: v.needsRotation, pending: v.pending, recoveryHolder: v.recoveryHolder, createdAt: v.createdAt,
       state: this.isOpen(v.id) ? 'open' : mine ? (mine.state === 'approved' ? (this.isUnlocked() ? 'approved' : 'locked') : mine.state) : 'none',
     };
   }

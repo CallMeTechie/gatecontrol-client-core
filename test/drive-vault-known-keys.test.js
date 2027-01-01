@@ -61,6 +61,12 @@ for (const [name, Class, F] of [['Drive', DriveVault, V], ['Notizen', NotesVault
         assert.equal(s.keyCheck(x.id).check, 'key');
       }
       assert.throws(() => x.s.confirmKey(x.id, 'falsch'), code('safety'));
+      // nobody made it: remembered, also after a restart
+      assert.equal(x.s.confirmKey(x.id, x.s.keyCheck(x.id).code, { deny: true }).denied, true);
+      const later = x.make();
+      await later.open(x.id);
+      assert.deepEqual([later.keyCheck(x.id).check, later.keyCheck(x.id).denied], ['key', true]);
+      assert.throws(() => later.encryptName(x.id, 'Neu'), code('vault_key_check'));
       assert.equal(x.s.confirmKey(x.id, x.s.keyCheck(x.id).code).check, null);
       assert.equal(x.s.encryptName(x.id, 'Neu').keyVersion, 2);
       const again = x.make();
