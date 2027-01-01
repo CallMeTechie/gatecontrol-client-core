@@ -68,6 +68,46 @@ afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+describe('the server has answered at one of its addresses', () => {
+  const named = () => fs.writeFileSync(configPath, CONFIG.replace('203.0.113.10:51820', 'vpn.example.com:51820'));
+  const two = { dnsLookup: async () => ['203.0.113.10', '203.0.113.11'].map((address) => ({ address, family: 4 })) };
+  const servers = (fw) => fw.ksRules().filter((r) => /_(WG_Endpoint|WG_Endpoint_In|API)$/.test(r.name)).map((r) => r.args.find((x) => x.startsWith('remoteip=')));
+
+  it('only that one is let through; rules are changed, not taken away, and the next connect finds them in order', async () => {
+    named();
+    const fw = new FakeFirewall(USER_POLICY);
+    const ks = makeKs(fw, two);
+    await ks.enable(configPath);
+    assert.deepEqual(servers(fw), Array(3).fill('remoteip=203.0.113.10,203.0.113.11'));
+    fw.calls.length = 0;
+    await ks.narrow('203.0.113.11');
+    assert.deepEqual(servers(fw), Array(3).fill('remoteip=203.0.113.11'));
+    assert.deepEqual(fw.calls.map((c) => c[2]), ['set', 'set', 'set']);
+    fw.calls.length = 0;
+    await ks.narrow('203.0.113.11');
+    assert.equal(fw.calls.length, 0);
+    await ks.enable(configPath); // both may be it again
+    assert.deepEqual(servers(fw), Array(3).fill('remoteip=203.0.113.10,203.0.113.11'));
+    await ks.disable();
+    assert.deepEqual(fw.ksRules(), []);
+  });
+
+  it('not one of them, off, or the firewall refuses: nothing changes', async () => {
+    named();
+    const fw = new FakeFirewall(USER_POLICY);
+    const ks = makeKs(fw, two);
+    await ks.narrow('203.0.113.10');
+    assert.equal(fw.calls.length, 0);
+    await ks.enable(configPath);
+    await ks.narrow('198.51.100.7');
+    await assert.rejects(ks.narrow('x'));
+    fw.failOn = (args) => (args[2] === 'set' ? new Error('refused') : null);
+    await assert.rejects(ks.narrow('203.0.113.10'), /refused/);
+    assert.deepEqual(servers(fw), Array(3).fill('remoteip=203.0.113.10,203.0.113.11'));
+    assert.equal(ks.enabled, true);
+  });
+});
+
 describe('KillSwitch.parsePolicyOutput', () => {
   it('parses English output', () => {
     assert.equal(KillSwitch.parsePolicyOutput('Firewall Policy    BlockInbound,AllowOutbound'), 'blockinbound,allowoutbound');

@@ -183,6 +183,17 @@ describe('kill switch on the real Windows firewall', { skip }, () => {
     await assertAsBefore();
   });
 
+  it('two addresses the server may have; it has answered at one: the other is blocked again', async () => {
+    const KillSwitch = require('../src/system/killswitch');
+    const ks = new KillSwitch({ info() {}, warn() {}, debug() {}, error() {} }, { edition: 'pro', stateFile: path.join(dir, 'killswitch-state.json'), addresses: { all: async () => [server, other] } });
+    await ks.enable(async () => config.replace(`${server}:51820`, 'vpn.example.com:51820'));
+    assert.deepEqual([await reach(server), await reach(other)], ['open', 'open']);
+    await ks.narrow(server);
+    await assertBlocked('narrowed');
+    await ks.disable();
+    await assertAsBefore();
+  });
+
   it('the app ends without a word: still blocked, the next start cleans up', async () => {
     const app = fork(path.join(__dirname, 'fixtures', 'killswitch-app.js'), [path.join(dir, 'killswitch-state.json'), config]);
     const ended = new Promise((r) => { app.once('exit', r); });

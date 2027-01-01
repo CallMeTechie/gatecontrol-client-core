@@ -70,6 +70,16 @@ describe('the address of the VPN server', () => {
     assert.equal((await make({ lookup: answer(...Array.from({ length: 40 }, (_, i) => `203.0.113.${i + 1}`)) }).all(HOST)).length, 4);
   });
 
+  it('says at which one it has answered', async () => {
+    const told = [];
+    const a = make({ lookup: answer('203.0.113.10', '203.0.113.11') });
+    a.onAnswered = (ip) => told.push(ip);
+    await connect(a);
+    await a.answered();
+    await a.answered();
+    assert.deepEqual(told, ['203.0.113.10']);
+  });
+
   it('a broken file, and one that cannot be written, do no harm', async () => {
     const file = tempFile();
     for (const text of ['{', 'null', '[]', '{"host":7,"ip":"1.2.3.4"}', '{"host":"vpn.example.com"}']) {

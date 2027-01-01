@@ -159,6 +159,7 @@ function later(make) {
 
 function killSwitch(log, edition, source, addresses, parts) {
   const service = later(() => new (require('./killswitch'))(log || quiet, { edition, ...(parts && parts.dnsLookup ? {} : { addresses }), ...parts }));
+  addresses.onAnswered = (ip) => { service().narrow(ip).catch((err) => (log || quiet).warn(`Kill-switch: the other addresses of the server stay open: ${err.message}`)); };
   const codes = ['off', 'source', 'bad_config', 'endpoint', 'firewall'];
   const answer = (run) => async (order) => {
     const ks = service();

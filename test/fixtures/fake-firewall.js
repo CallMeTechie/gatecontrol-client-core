@@ -44,6 +44,12 @@ class FakeFirewall {
       this.rules.push({ name, dir, args });
       return { stdout: 'Ok.\n' };
     }
+    if (verb === 'firewall' && a === 'set' && b === 'rule') {
+      const found = this.rules.filter(r => r.name === c.slice(5) && `dir=${r.dir}` === args[5]);
+      assert.ok(found.length > 0 && args[6] === 'new' && args[7].startsWith('remoteip='), args.join(' '));
+      for (const r of found) r.args = r.args.map(x => (x.startsWith('remoteip=') ? args[7] : x));
+      return { stdout: 'Ok.\n' };
+    }
     if (verb === 'firewall' && a === 'delete' && b === 'rule') {
       const name = c.slice(5);
       const before = this.rules.length;
