@@ -28,7 +28,36 @@ const powershell = (script) => execFileSync('powershell', ['-NoProfile', '-NonIn
 
 /** The default policy of every profile: { domain: 'blockinbound,allowoutbound', … } */
 const policy = () => Object.fromEntries(PROFILES.map((p) => [p, /\b(\w+Inbound\w*|NotConfigured),(\w+Outbound|NotConfigured)\b/i.exec(netsh('show', `${p}profile`, 'firewallpolicy'))[0].toLowerCase()]));
-const rules = () => powershell("Get-NetFirewallRule | ForEach-Object { \"$($_.Name)|$($_.DisplayName)|$($_.Enabled)|$($_.Direction)|$($_.Action)\" }").split(/\r?\n/).sort();
+/**
+ * Every rule: Map of its unique name → { text, app }. `text`: what it allows or blocks, for whom; the name shown only for our own
+ * rules, Windows translates that of app packages now and then. `app`: it belongs to an app package, Windows adds and renews
+ * these by itself.
+ */
+const RULES = String.raw`
+$port = @{}; Get-NetFirewallPortFilter -All | ForEach-Object { $port[$_.InstanceID] = "$($_.Protocol);$($_.LocalPort -join ',');$($_.RemotePort -join ',')" }
+$addr = @{}; Get-NetFirewallAddressFilter -All | ForEach-Object { $addr[$_.InstanceID] = "$($_.LocalAddress -join ',');$($_.RemoteAddress -join ',')" }
+$prog = @{}; Get-NetFirewallApplicationFilter -All | ForEach-Object { $prog[$_.InstanceID] = @("$($_.Program)", "$($_.Package)") }
+Get-NetFirewallRule -All | ForEach-Object {
+  $id = $_.InstanceID; $p = $prog[$id]
+  $app = [bool]($_.Owner -or $p[1] -or "$($_.Group)".StartsWith('@{'))
+  $name = if ("$($_.DisplayName)" -like 'GateControl*') { "$($_.DisplayName)" } else { '' }
+  @("$($_.Name)", "$app", $name, "$($_.Enabled)", "$($_.Direction)", "$($_.Action)", "$($_.Profile)", $port[$id], $addr[$id], $p[0]) -join '|'
+}`;
+const rules = () => new Map(powershell(RULES).split(/\r?\n/).filter(Boolean).map((line) => {
+  const [name, app, ...text] = line.split('|');
+  return [name, { app: app === 'True', text: text.join('|') }];
+}));
+/** What is different: a rule added, gone or changed → lines; those of app packages apart. */
+function difference(before, now) {
+  const all = [];
+  for (const [name, r] of now) if (!before.has(name)) all.push({ app: r.app, line: `added ${name} ${r.text}` });
+  for (const [name, r] of before) {
+    const n = now.get(name);
+    if (!n) all.push({ app: r.app, line: `gone ${name} ${r.text}` });
+    else if (n.text !== r.text) all.push({ app: r.app && n.app, line: `changed ${name} ${r.text} → ${n.text}` });
+  }
+  return { windows: all.filter((d) => d.app).map((d) => d.line), others: all.filter((d) => !d.app).map((d) => d.line) };
+}
 
 /** A connection out of this machine: 'open', or why not. */
 const reach = (host) => new Promise((resolve) => {
@@ -61,8 +90,9 @@ describe('kill switch on the real Windows firewall', { skip }, () => {
   };
   const assertAsBefore = async () => {
     assert.deepEqual(policy(), was.policy, 'the default policy as before');
-    const now = rules();
-    assert.deepEqual({ added: now.filter((r) => !was.rules.includes(r)), gone: was.rules.filter((r) => !now.includes(r)) }, { added: [], gone: [] }, 'the rules as before');
+    const { windows, others } = difference(was.rules, rules());
+    if (windows.length) console.log(`app packages, by Windows itself:\n  ${windows.join('\n  ')}`);
+    assert.deepEqual(others, [], 'no rule was added, changed or removed');
     assert.equal(await reach(other), 'open');
     assert.equal(fs.existsSync(path.join(dir, 'killswitch-state.json')), false);
   };
@@ -77,7 +107,7 @@ describe('kill switch on the real Windows firewall', { skip }, () => {
     console.log(`firewall on for: ${wasOn.join(', ') || 'no profile'}`);
     netsh('set', 'allprofiles', 'state', 'on');
     was = { policy: policy(), rules: rules() };
-    console.log(`default policy: ${JSON.stringify(was.policy)}, ${was.rules.length} rules`);
+    console.log(`default policy: ${JSON.stringify(was.policy)}, ${was.rules.size} rules, ${[...was.rules.values()].filter((r) => r.app).length} of app packages`);
     assert.ok(Object.values(was.policy).every((p) => !p.endsWith(',blockoutbound')), 'nothing blocks yet');
     assert.deepEqual([await reach(server), await reach(other)], ['open', 'open'], 'this machine has a network');
   });
@@ -135,8 +165,9 @@ describe('kill switch on the real Windows firewall', { skip }, () => {
   it('somebody else opens the firewall, turns a rule off or deletes one: on again blocks completely', async () => {
     const ks = create();
     await ks.enable();
-    const mine = () => rules().filter((r) => /GateControl_Pro_KS_/.test(r)).map((r) => r.split('|').slice(1).join('|')).sort();
+    const mine = () => [...rules().values()].map((r) => r.text).filter((r) => r.startsWith('GateControl_Pro_KS_')).sort();
     const all = mine();
+    assert.ok(all.length >= 17 && all.every((r) => r.includes('|True|')), all.join('\n'));
     for (const p of PROFILES) netsh('set', `${p}profile`, 'firewallpolicy', was.policy[p]);
     assert.equal(await reach(other), 'open');
     await ks.enable();
