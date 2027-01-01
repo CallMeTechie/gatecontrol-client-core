@@ -6,6 +6,7 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const dns = require('node:dns').promises;
 const fs = require('node:fs');
 const https = require('node:https');
 const net = require('node:net');
@@ -144,17 +145,37 @@ async function withServer(body) {
   }
 }
 
+/** The other end of a tunnel, on this machine: → its port and a configuration for it. Ends with `peer.kill()`. */
+async function otherEnd() {
+  const raw = (k) => Buffer.from(k.export({ format: 'der', type: k.type === 'public' ? 'spki' : 'pkcs8' }).subarray(-32));
+  const pair = () => { const k = crypto.generateKeyPairSync('x25519'); return { secret: raw(k.privateKey), open: raw(k.publicKey) }; };
+  const [far, mine, psk] = [pair(), pair(), crypto.randomBytes(32)];
+  const peerExe = path.join(BIN, 'wg-peer.exe');
+  const built = spawnSync('go', ['build', '-o', peerExe, '.'], { cwd: path.join(__dirname, 'fixtures', 'wg-peer'), encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const peer = spawn(peerExe, { stdio: ['pipe', 'pipe', 'inherit'] });
+  const port = await new Promise((resolve, reject) => {
+    peer.once('exit', (c) => reject(new Error(`the other end is over: ${c}`)));
+    peer.stdout.once('data', (d) => resolve(JSON.parse(String(d)).port));
+    peer.stdin.write(`${JSON.stringify({ privateKey: far.secret.toString('hex'), clientPublicKey: mine.open.toString('hex'), presharedKey: psk.toString('hex'), address: '10.98.7.1', clientAddress: '10.98.7.2' })}\n`);
+  });
+  const wg = ({ allowed = '10.98.7.0/24', endpoint = `${VPN}:${port}` } = {}) => ['[Interface]', `PrivateKey = ${mine.secret.toString('base64')}`, 'Address = 10.98.7.2/32', 'DNS = 10.98.7.1', 'MTU = 1380', '',
+    '[Peer]', `PublicKey = ${far.open.toString('base64')}`, `PresharedKey = ${psk.toString('base64')}`, `AllowedIPs = ${allowed}`, `Endpoint = ${endpoint}`, ''].join('\n');
+  return { peer, peerExe, wg };
+}
+
 describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () => {
   before(async () => {
     for (const name of [PERSON, GUEST]) powershell(`New-LocalUser -Name '${name}' -Password (ConvertTo-SecureString $env:GC_PW -AsPlainText -Force) | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member '${name}'`);
     powershell(`Add-LocalGroupMember -SID 'S-1-5-32-546' -Member '${GUEST}'`);
     const r = sc('create', SERVICE, 'binPath=', `"${path.join(BIN, 'gc-vpn-service.exe')}"`, 'start=', 'demand', 'obj=', 'LocalSystem');
     assert.equal(r.status, 0, r.stdout);
+    assert.equal(sc('sidtype', SERVICE, 'unrestricted').status, 0);
     // somebody was there first
     assert.deepEqual(await asPerson('plant', FOLDER), [0]);
     await start();
   });
-  after(() => { sc('stop', SERVICE); sc('delete', SERVICE); for (const name of [PERSON, GUEST]) powershell(`Remove-LocalUser -Name '${name}'`); });
+  after(() => { spawnSync(probe, ['rescue']); sc('stop', SERVICE); sc('delete', SERVICE); for (const name of [PERSON, GUEST]) powershell(`Remove-LocalUser -Name '${name}'`); });
 
   it('answers the administrator and an ordinary account', async () => {
     for (const who of [admin, asPerson]) {
@@ -252,11 +273,12 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     assert.equal(fs.readdirSync(FOLDER).filter((n) => n.startsWith('state.broken-')).length, 1);
     assert.deepEqual(srv.asked.map((a) => [a.method, a.url, a.headers['x-api-token'], a.headers['x-machine-fingerprint']]),
       ['/api/v1/client/config', '/api/v1/client/policy'].map((u) => ['GET', u, key('a'), getMachineFingerprint()]), 'the same mark of the PC as the app');
-    const [, now] = await asPerson('ask', order('status'));
-    assert.deepEqual([now.vpn, now.rules], [{ state: 'off' }, { always_on: false, kill_switch: true, admin_only: false }]);
+    let now;
+    for (let i = 0; i < 20; i++) { [, now] = await asPerson('ask', order('status')); if (now.vpn.blocked) break; await sleep(100); }
+    assert.deepEqual([now.vpn, now.rules], [{ state: 'off', blocked: true }, { always_on: false, kill_switch: true, admin_only: false }]);
     assert.ok(!JSON.stringify(now).includes(HOST), 'not where it asks');
     assert.deepEqual(await asPerson('meddle', FOLDER), [Array(6).fill(5)]);
-    assert.deepEqual(one(await adminAsync('ask', order('killswitch', { on: true }))), refused('no_kill_switch'));
+    assert.deepEqual(one(await adminAsync('ask', order('killswitch', { on: false }))), refused('policy'));
 
     // an ordinary account: a new key of the same device, and a look
     assert.deepEqual(one(await asPerson('ask', order('renew', { key: key('b') }))), ok);
@@ -296,20 +318,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
   }));
 
   it('holds the tunnel: connects, comes back after a start, and leaves nothing behind', () => withServer(async ({ srv, good, at }) => {
-    const raw = (k) => Buffer.from(k.export({ format: 'der', type: k.type === 'public' ? 'spki' : 'pkcs8' }).subarray(-32));
-    const pair = () => { const k = crypto.generateKeyPairSync('x25519'); return { secret: raw(k.privateKey), open: raw(k.publicKey) }; };
-    const [far, mine, psk] = [pair(), pair(), crypto.randomBytes(32)];
-    const peerExe = path.join(BIN, 'wg-peer.exe');
-    const built = spawnSync('go', ['build', '-o', peerExe, '.'], { cwd: path.join(__dirname, 'fixtures', 'wg-peer'), encoding: 'utf8' });
-    assert.equal(built.status, 0, built.stderr);
-    const peer = spawn(peerExe, { stdio: ['pipe', 'pipe', 'inherit'] });
-    const port = await new Promise((resolve, reject) => {
-      peer.once('exit', (c) => reject(new Error(`the other end is over: ${c}`)));
-      peer.stdout.once('data', (d) => resolve(JSON.parse(String(d)).port));
-      peer.stdin.write(`${JSON.stringify({ privateKey: far.secret.toString('hex'), clientPublicKey: mine.open.toString('hex'), presharedKey: psk.toString('hex'), address: '10.98.7.1', clientAddress: '10.98.7.2' })}\n`);
-    });
-    const wg = ({ allowed = '10.98.7.0/24', endpoint = `${VPN}:${port}` } = {}) => ['[Interface]', `PrivateKey = ${mine.secret.toString('base64')}`, 'Address = 10.98.7.2/32', 'DNS = 10.98.7.1', 'MTU = 1380', '',
-      '[Peer]', `PublicKey = ${far.open.toString('base64')}`, `PresharedKey = ${psk.toString('base64')}`, `AllowedIPs = ${allowed}`, `Endpoint = ${endpoint}`, ''].join('\n');
+    const { peer, peerExe, wg } = await otherEnd();
     Object.assign(srv, { config: () => wg(), policy: { killSwitch: 'user', autoConnect: 'user' } });
     const one = async (...o) => (await asPerson('ask', order(...o))).at(-1);
     const vpn = async () => (await one('status')).vpn;
@@ -393,6 +402,117 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       fs.rmSync(dll, { force: true });
       fs.rmSync(peerExe, { force: true });
     }
+  }));
+
+  it('kill switch: nothing but the tunnel gets out, as long as it is wanted or prescribed', () => withServer(async ({ srv, good, at }) => {
+    const { peer, peerExe, wg } = await otherEnd();
+    const outside = (await dns.lookup('github.com', { family: 4 })).address;
+    /** A connection out of this machine: 'open', or why not. */
+    const reach = () => new Promise((resolve) => {
+      const s = net.connect({ host: outside, port: 443 });
+      s.setTimeout(4000, () => { s.destroy(); resolve('timeout'); });
+      s.once('connect', () => { s.destroy(); resolve('open'); }).once('error', (e) => resolve(e.code));
+    });
+    const firewall = () => powershell('Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction | ConvertTo-Json -Compress; (Get-NetFirewallRule).Count');
+    /** Are there filters of ours for the time before Windows starts its own? */
+    const atBoot = () => { spawnSync('netsh', ['wfp', 'show', 'boottimepolicy', `file=${path.join(BIN, 'boot.xml')}`]); const all = fs.readFileSync(path.join(BIN, 'boot.xml'), 'latin1').replace(/\0/g, ''); return /GateControl VPN|6b0f5a0e-2f0c-4c61/i.test(all); };
+    const echo = async () => (await fetch('http://10.98.7.1:8080/', { method: 'POST', body: 'x', signal: AbortSignal.timeout(20000) })).text();
+    const one = async (...o) => (await asPerson('ask', order(...o))).at(-1);
+    const vpn = async () => { const { sent, received, ...v } = (await one('status')).vpn; return v; }; // eslint-disable-line no-unused-vars
+    const dll = path.join(BIN, 'wireguard.dll');
+    Object.assign(srv, { config: () => wg(), policy: { killSwitch: 'user', autoConnect: 'user' } });
+    const was = firewall();
+    try {
+      await stop();
+      fs.rmSync(FOLDER, { recursive: true, force: true });
+      fs.copyFileSync(path.join(__dirname, '..', 'resources', 'bin', 'wireguard.dll'), dll);
+      await start();
+      assert.deepEqual((await adminAsync('ask', order('setup', { server: at(good), key: `gcs_${'a'.repeat(64)}` }))).at(-1), { ok: true });
+      assert.equal((await one('killswitch', { on: true })).ok, true);
+      assert.deepEqual([await vpn(), await reach()], [{ state: 'off', kill_switch: true }, 'open'], 'nobody is connected: nobody is shut out');
+
+      assert.equal((await one('connect')).ok, true);
+      assert.deepEqual(await vpn(), { state: 'connected', kill_switch: true, blocked: true });
+      assert.deepEqual([await reach(), await echo()], ['EACCES', 'x']);
+      assert.equal((await one('look')).ok, true, 'the service reaches its server');
+      // a new configuration: the tunnel goes and comes, and nothing slips out in between
+      let going = true;
+      const seen = new Map();
+      const watching = Array.from({ length: 4 }, async () => { while (going) { const r = await reach(); seen.set(r, (seen.get(r) || 0) + 1); await sleep(5); } });
+      for (const more of ['', ', 10.98.8.0/24', '']) {
+        srv.config = () => wg({ allowed: `10.98.7.0/24${more}` });
+        assert.equal((await one('look')).ok, true);
+        await sleep(300);
+        for (let i = 0; i < 60 && (await vpn()).state !== 'connected'; i++) await sleep(100);
+      }
+      going = false;
+      await Promise.all(watching);
+      console.log(`while the tunnel was made anew: ${JSON.stringify([...seen])}`);
+      assert.deepEqual([...seen.keys()], ['EACCES']);
+      // without the service: shut all the same, and it goes on where it was
+      spawnSync('taskkill', ['/f', '/im', 'gc-vpn-service.exe']);
+      await until('STOPPED');
+      assert.equal(await reach(), 'EACCES');
+      await start();
+      for (let i = 0; i < 60 && (await vpn()).state !== 'connected'; i++) await sleep(250);
+      assert.deepEqual([await vpn(), await reach(), await echo()], [{ state: 'connected', kill_switch: true, blocked: true }, 'EACCES', 'x']);
+      assert.equal((await one('disconnect')).ok, true);
+      assert.deepEqual([await vpn(), await reach()], [{ state: 'off', kill_switch: true }, 'open']);
+
+      // prescribed: also without the tunnel, and nobody switches it off
+      srv.policy = { killSwitch: 'required', autoConnect: 'user' };
+      assert.equal((await one('look')).ok, true);
+      for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
+      assert.deepEqual([await reach(), await one('killswitch', { on: false })], ['EACCES', refused('policy')]);
+
+      // what it knows cannot be read: it stays shut, over the start as well. The emergency exit opens all the same.
+      const file = path.join(FOLDER, 'state.json');
+      const kept = fs.readFileSync(file);
+      await stop();
+      fs.writeFileSync(file, '{');
+      await start();
+      for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
+      assert.deepEqual([await vpn(), await reach()], [{ state: 'not_set_up', problem: 'store', blocked: true }, 'EACCES']);
+      assert.deepEqual(admin('rescue'), [{ open: true, runs: true }]);
+      await until('RUNNING');
+      await sleep(1500);
+      assert.deepEqual([await vpn(), await reach()], [{ state: 'not_set_up', problem: 'store' }, 'open']);
+      await stop();
+      fs.writeFileSync(file, kept);
+      const memory = path.join(FOLDER, 'tunnel.json');
+      fs.writeFileSync(memory, JSON.stringify({ ...JSON.parse(fs.readFileSync(memory, 'utf8')), suspended: undefined }));
+      await start();
+      for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
+      assert.equal(await reach(), 'EACCES');
+
+      // the emergency exit, and back with the next connection
+      assert.deepEqual(admin('rescue'), [{ open: true, runs: true }]);
+      await until('RUNNING');
+      assert.deepEqual([await vpn(), await reach(), atBoot()], [{ state: 'off', kill_switch: true, suspended: true }, 'open', false]);
+      // it stays open over the next start, until the VPN stands
+      await stop();
+      await start();
+      await sleep(1500);
+      assert.deepEqual([await vpn(), await reach()], [{ state: 'off', kill_switch: true, suspended: true }, 'open']);
+      assert.equal((await one('connect')).ok, true);
+      for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
+      assert.deepEqual([await vpn(), await reach(), await echo(), atBoot()], [{ state: 'connected', kill_switch: true, blocked: true }, 'EACCES', 'x', true]);
+
+      // for Windows they belong to the service: without it, or when it does not start by itself, they are not put back at the next
+      // start of the PC (FWPM_PROVIDER0.serviceName). That start itself cannot be made here: nobody may stop BFE, not even an administrator.
+      spawnSync('netsh', ['wfp', 'show', 'state', `file=${path.join(BIN, 'state.xml')}`]);
+      const all = fs.readFileSync(path.join(BIN, 'state.xml'), 'latin1').replace(/\0/g, '');
+      const first = all.indexOf('<name>GateControl VPN</name>', all.indexOf('<providers'));
+      const ours = first < 0 ? '(no provider of ours)' : all.slice(first, first + 800);
+      assert.match(ours, /^<name>GateControl VPN<\/name>(?:(?!<name>)[^])*?<serviceName>GateControlVpn<\/serviceName>/);
+    } finally {
+      console.log(JSON.stringify(admin('rescue')));
+      peer.kill();
+      if (state() === 'RUNNING') await stop();
+      fs.rmSync(dll, { force: true });
+      fs.rmSync(peerExe, { force: true });
+    }
+    assert.deepEqual([await reach(), firewall()], ['open', was], 'the Windows firewall is as it was');
   }));
 
   it('takes nothing that is not exactly a message', () => {
