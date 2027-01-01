@@ -266,6 +266,7 @@ describe('QuickActionsService', () => {
       'busy': httpError(429, { ok: false, error: 'rate_limited' }),
       'slow': httpError(504, { ok: false, error: 'timeout' }),
       'nouser': httpError(403, { ok: false, error: 'no_user' }),
+      'car': { ok: true, pending: true },
       'says-no': { ok: false, message: 'Fenster offen', state: null, widget: null },
     };
     const routes = {};
@@ -280,6 +281,9 @@ describe('QuickActionsService', () => {
     assert.equal((await s.run('gatecontrol-smarthome', 'busy')).reason, 'busy');
     assert.equal((await s.run('gatecontrol-smarthome', 'slow')).reason, 'timeout');
     assert.equal((await s.run('gatecontrol-smarthome', 'nouser')).reason, 'no_user');
+    // GateControl ≥ 1.391.0: under way; older servers never say so
+    assert.equal((await s.run('gatecontrol-smarthome', 'car')).pending, true);
+    assert.ok(!('pending' in on));
     const no = await s.run('gatecontrol-smarthome', 'says-no');
     assert.deepEqual([no.ok, no.reason, no.message], [false, 'failed', 'Fenster offen']);
     // checked before anything is sent

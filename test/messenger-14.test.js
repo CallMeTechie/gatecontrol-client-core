@@ -354,6 +354,10 @@ describe('Messenger 1.4.0 – home actions and plugin cards', () => {
     let r = await ipc('chat:action', { id: req.id, op: 'approve' });
     assert.equal(r.message.action.state, 'done');
     assert.equal(r.result.ok, true);
+    assert.ok(!('pending' in r.result), 'a messenger before 1.28.4');
+    srv.state.pendingRuns = true;
+    const way = srv.addMsg(fam, { senderId: 8, kind: 'action', text: null, action: { mode: 'request', actionId: 'car.lock', label: 'Auto', state: 'open', can: { run: false, approve: true, deny: true } } });
+    assert.equal((await ipc('chat:action', { id: way.id, op: 'approve' })).result.pending, true, 'under way, not done');
     assert.equal((await ipc('chat:action', { id: req.id, op: 'deny' })).code, 'closed');
     const req2 = srv.addMsg(fam, { senderId: 8, kind: 'action', text: null, action: { mode: 'request', actionId: 'garage.open', label: 'Garage öffnen', state: 'open', can: { run: false, approve: true, deny: true } } });
     r = await ipc('chat:action', { id: req2.id, op: 'deny' });

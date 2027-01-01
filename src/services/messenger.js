@@ -2497,7 +2497,8 @@ class MessengerService extends EventEmitter {
 
   /**
    * Run (op 'run', a card button with { actionId, plugin }), approve or deny
-   * an action message → { message, result: { ok, message, state, error } | null }.
+   * an action message → { message, result: { ok, message, state, error, pending? } | null }
+   * (pending, Messenger 1.28.4: under way, not done; only then there).
    */
   async actionOp(messageId, op, { actionId, plugin } = {}) {
     if (!['run', 'approve', 'deny'].includes(op)) throw new MessengerError('invalid', { code: 'invalid' });
@@ -2506,7 +2507,7 @@ class MessengerService extends EventEmitter {
     if (op === 'run' && typeof plugin === 'string' && /^[a-z0-9][a-z0-9-]{0,80}$/.test(plugin)) body.plugin = plugin;
     const r = await this._messageOp(FEATURES_14.actions, () => this.api.action(messageId, op, body));
     const res = r.result && typeof r.result === 'object' ? r.result : null;
-    return { message: r.message || null, result: res ? { ok: res.ok === true, message: typeof res.message === 'string' ? res.message : null, state: res.state == null ? null : res.state, error: res.error || null } : null };
+    return { message: r.message || null, result: res ? { ok: res.ok === true, message: typeof res.message === 'string' ? res.message : null, state: res.state == null ? null : res.state, error: res.error || null, ...(res.ok === true && res.pending === true ? { pending: true } : {}) } : null };
   }
 
   /** The picture of a plugin card (base64 from the server) → { mime, data: Buffer } (cached). */

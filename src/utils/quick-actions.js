@@ -342,7 +342,10 @@ function runBody(opts = {}) {
   return body;
 }
 
-/** A run's 200 answer → { ok, message, state, widget, unchanged } (checked). */
+/**
+ * A run's 200 answer → { ok, message, state, widget, unchanged, pending? } (checked).
+ * pending: true (GateControl ≥ 1.391.0, only then there): under way, not done — no text may say it is.
+ */
 function sanitizeRunAnswer(data) {
   const d = isObj(data) ? data : {};
   return {
@@ -351,6 +354,7 @@ function sanitizeRunAnswer(data) {
     state: toggleState(d.state),
     widget: sanitizeWidget(d.widget),
     unchanged: d.unchanged === true,
+    ...(d.ok !== false && d.pending === true ? { pending: true } : {}),
   };
 }
 
