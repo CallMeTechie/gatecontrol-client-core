@@ -200,7 +200,7 @@ class DriveSync extends EventEmitter {
     this.api = api || (driveSvc && driveSvc.api) || new DriveApi({ log: this.log });
     this.store = store;
     this.dir = dir;
-    this.trashItem = typeof trashItem === 'function' ? trashItem : (p) => fs.promises.rm(p, { recursive: true, force: true });
+    this.trashItem = typeof trashItem === 'function' ? trashItem : async () => { throw new DriveError('no recycle bin', { code: 'unsupported' }); }; // never deleted for good
     this.dialog = dialog;
     this.shell = shell;
     this.getMainWindow = typeof getMainWindow === 'function' ? getMainWindow : () => null;

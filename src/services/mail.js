@@ -109,6 +109,7 @@ const SC = require('../utils/scan');
 const { startCodeListener } = require('./mail-loopback');
 const { safeFileName } = require('../utils/messenger');
 const { unsafeToOpen, openForeign, markInternet, markedStream, closed } = require('../utils/foreign-file');
+const { removeBelow } = require('../utils/remove-tree');
 const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
@@ -777,7 +778,7 @@ class MailService extends EventEmitter {
           if (!SC.isScanCode(err && err.code)) {
             this.log.debug(`Mail attachment check: ${(err && err.code) || err}`);
           } else {
-            await fs.promises.rm(path.dirname(file), { recursive: true, force: true }).catch(() => {});
+            removeBelow(this.tempDir(), path.dirname(file));
             throw err;
           }
         }
@@ -787,7 +788,7 @@ class MailService extends EventEmitter {
       } else {
         const media = await this._attachmentFile(mid, aid, file);
         if (unsafeToOpen(fname, media.mime)) {
-          await fs.promises.rm(path.dirname(file), { recursive: true, force: true }).catch(() => {});
+          removeBelow(this.tempDir(), path.dirname(file));
           return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
         }
       }
