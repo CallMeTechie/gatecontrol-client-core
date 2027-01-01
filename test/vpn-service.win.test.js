@@ -255,6 +255,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       waiting.kill();
       mute.close();
     } finally {
+      console.log(powershell(`(Get-EventLog -LogName Application -Source ${SERVICE} -Newest 12 | ForEach-Object { $_.ReplacementStrings }) -join ' | '`));
       fs.writeFileSync(hosts, before);
       for (const s of [good, bad]) { s.close(); s.closeAllConnections(); }
       powershell('Remove-Item "Cert:\\LocalMachine\\Root\\$(Get-Content (Join-Path $env:GC_DIR thumb))"', { GC_DIR: made });

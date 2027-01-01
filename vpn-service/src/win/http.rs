@@ -1,9 +1,10 @@
 //! Fragen an den Server über WinHTTP. Das Zertifikat prüft Windows, ohne Ausnahme; Weiterleitungen werden nicht verfolgt.
 
-use super::{failed, wide, Failed};
+use super::{failed, log, wide, Failed};
 use crate::access::{Answer, Ask, NoAnswer};
 use crate::store::Secret;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -28,6 +29,8 @@ pub struct Web {
     session: Http,
     /// Woran der Server den PC erkennt, wie bei der App: SHA-256 der MachineGuid
     machine: String,
+    /// Woran die letzte Frage scheiterte (Fehlercode von Windows), 0: an nichts
+    last: AtomicU32,
 }
 // SAFETY: Eine WinHTTP-Sitzung darf aus mehreren Threads benutzt werden
 unsafe impl Send for Web {}
@@ -77,7 +80,7 @@ impl Web {
             .or_else(|_| set(&session, WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2))
             .map_err(failed("http_tls"))?;
         unsafe { WinHttpSetTimeouts(session.0, STEP_MS, STEP_MS, STEP_MS, STEP_MS) }.map_err(failed("http_time"))?;
-        Ok(Web { session, machine })
+        Ok(Web { session, machine, last: AtomicU32::new(0) })
     }
 
     fn ask(&self, server: &str, path: &str, key: &Secret, etag: Option<&str>) -> windows::core::Result<Answer> {
@@ -153,7 +156,13 @@ fn header(r: &Http, which: u32) -> Option<String> {
 
 impl Ask for Web {
     fn get(&self, server: &str, path: &str, key: &Secret, etag: Option<&str>) -> Result<Answer, NoAnswer> {
-        self.ask(server, path, key, etag).map_err(|e| {
+        let r = self.ask(server, path, key, etag);
+        let code = r.as_ref().err().map_or(0, |e| e.code().0 as u32 & 0xffff);
+        // einmal je Grund, nicht bei jeder Frage
+        if self.last.swap(code, Ordering::SeqCst) != code && code != 0 {
+            log::warn("Der Server ist nicht zu fragen", Failed("http", code));
+        }
+        r.map_err(|_| {
             let certificate = [
                 ERROR_WINHTTP_SECURE_FAILURE,
                 ERROR_WINHTTP_SECURE_INVALID_CERT,
@@ -163,7 +172,6 @@ impl Ask for Web {
                 ERROR_WINHTTP_SECURE_CERT_REVOKED,
                 ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE,
             ];
-            let code = e.code().0 as u32 & 0xffff;
             if certificate.contains(&code) {
                 NoAnswer::Certificate
             } else {
