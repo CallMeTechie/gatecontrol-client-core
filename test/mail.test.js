@@ -303,7 +303,9 @@ describe('MailService', () => {
   });
 
   it('the live search: the stages and the window reach the server, a newer search is told as superseded', async () => {
-    const { svc, srv } = await setup();
+    const { svc, srv } = await setup({ features: ['mail', 'searchLive'] });
+    // the page turns the live search on by it: it has to get through
+    assert.ok((await svc.me()).features.includes('searchLive'));
     const quick = await svc.search({ q: 'rechnung', stage: 'quick', sid: 'w1' });
     assert.deepEqual([quick.ok, quick.stage, quick.more, quick.items.map((m) => m.id)], [true, 'quick', 'text', [101]]);
     const far = await svc.search({ q: 'rechnung', stage: 'far', sid: 'w1' });

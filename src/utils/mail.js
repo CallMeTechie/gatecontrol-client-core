@@ -82,7 +82,9 @@ const FEATURES = Object.freeze(['mail', 'ai', 'microsoft', 'drive', 'familyCalen
   // Mail 1.13: POST messages/copy, settings.swipe + confirmDelete, undo tokens, all: true + GET messages/ids, threads: true
   'copy', 'swipeV2', 'undo', 'bulkAll', 'threadScope',
   // Mail 1.19.0: the AI's to-dos are suggestions — POST ai/<id>/todo/<n> { action: 'task' | 'untask' }, `taken` per to-do
-  'todoTasks']);
+  'todoTasks',
+  // Mail 1.21.0: GET search?stage=quick|text|far — the search while typing
+  'searchLive']);
 const INVITES = Object.freeze(['request', 'cancel', 'reply', 'counter']);
 const PIM_STATES = Object.freeze(['ok', 'syncing', 'auth_failed', 'unreachable', 'consent_required', 'none', 'off']);
 const SCOPE_RE = /^[A-Za-z0-9_.:/-]{1,100}$/;
