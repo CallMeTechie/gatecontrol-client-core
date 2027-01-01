@@ -178,6 +178,19 @@ async function driveSetup(features = ['offline'], { getInterfaces = () => IFACES
 
 const mediaHits = (srv) => srv.state.requests.filter((r) => r.method === 'GET' && /\/gatecontrol-drive\/media\/[^/]+$/.test(r.path));
 
+/** A disk that is full: every write into a file opened meanwhile fails. */
+async function onFullDisk(fn) {
+  const open = fs.promises.open;
+  fs.promises.open = async (...a) => {
+    const h = await open(...a);
+    const full = async () => { throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC', syscall: 'write' }); };
+    h.write = full;
+    h.writev = full;
+    return h;
+  };
+  try { return await fn(); } finally { fs.promises.open = open; }
+}
+
 describe('home cache: Drive content', () => {
   it('content() sends X-GC-Local (not for a version, not without LAN addresses) and keeps a valid lan', async () => {
     const { srv, api } = await driveSetup();
@@ -253,6 +266,19 @@ describe('home cache: Drive content', () => {
     assert.equal(mediaHits(srv).length, 0);
   });
 
+  it('no space while it comes from the home gateway: it is not loaded from the server as well', async () => {
+    const { srv, api } = await driveSetup();
+    const data = srv.state.media.get(srv.state.nodes.get(12).mediaId).data;
+    const gw = await gateway({ [sha(data)]: data });
+    srv.lan = () => gw.lan(sha(data));
+    const c = await api.content(12);
+    assert.ok(c.lan);
+    const dir = tmpDir('hc-');
+    await onFullDisk(() => assert.rejects(api.downloadTo(c, path.join(dir, 'a')), (e) => e.code === 'disk_full'));
+    assert.deepEqual(fs.readdirSync(dir), []);
+    assert.deepEqual([gw.hits.length, mediaHits(srv).length], [1, 0]);
+  });
+
   it('the file is closed when downloadTo is done, also after a refusal', async () => {
     const { srv, api } = await driveSetup();
     const c = await api.content(12);
@@ -277,9 +303,10 @@ describe('home cache: Drive content', () => {
     } finally { fs.promises.open = open; }
   });
 
-  it('a full disk while it is written: disk_full, not „no connection“', { skip: !fs.existsSync('/dev/full') && 'no /dev/full here' }, async () => {
+  it('a full disk while it is written: disk_full, not „no connection“', async () => {
     const { api } = await driveSetup();
-    await assert.rejects(api.downloadTo(await api.content(12), '/dev/full'), (e) => e.code === 'disk_full');
+    const c = await api.content(12);
+    await onFullDisk(() => assert.rejects(api.downloadTo(c, path.join(tmpDir('hc-'), 'a')), (e) => e.code === 'disk_full'));
   });
 });
 

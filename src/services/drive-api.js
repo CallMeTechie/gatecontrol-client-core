@@ -681,6 +681,8 @@ class DriveApi {
         this.log.info(`Drive: aus dem Heimnetz geladen (${HC.lanWhere(c.lan)}, ${r.bytes} Bytes)`);
         return { bytes: r.bytes, mime: c.mime || null, via: 'lan' };
       } catch (err) {
+        // the server's copy would not fit either
+        if (err && err.code === 'disk_full') throw new DriveError(err.message, { code: 'disk_full' });
         this.log.info(`Drive: Heimnetz-Zwischenspeicher nicht nutzbar (${(err && err.code) || 'error'}) – lade vom Server`);
       }
     }

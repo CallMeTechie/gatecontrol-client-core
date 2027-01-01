@@ -571,6 +571,61 @@ describe('DriveSync: "Abgleichen"', () => {
     assert.equal(read(root, 'Lokal.txt'), 'vom PC');
   });
 
+  describe('no space left on this PC', () => {
+    const mediaHits = (srv) => srv.state.requests.filter((r) => r.method === 'GET' && /\/gatecontrol-drive\/media\/[^/]+$/.test(r.path)).length;
+    const state = (sync) => { const f = sync.status().folders[0]; return [f.state, f.reason, f.failed]; };
+    /** Twelve files in Drive that are not on the PC yet, one on the PC that is not in Drive yet. */
+    async function waiting() {
+      const env = await synced();
+      for (let i = 0; i < 12; i++) env.srv.mutate.file(10, `g${i}.txt`, `datei ${i}`);
+      write(env.root, 'Neu.txt', 'neu vom PC');
+      const { sync, folder } = env;
+      return { ...env, run: async (o = {}) => { const n = mediaHits(env.srv); sync.sync(folder.id, o); await sync.idle(); return mediaHits(env.srv) - n; } };
+    }
+
+    it('known before: nothing is loaded, the PC\'s files still go up; room again: all there', async () => {
+      const { srv, sync, root, run } = await waiting();
+      let free = 0;
+      sync.statfs = async () => ({ bavail: free, bsize: 1 });
+      assert.equal(await run(), 0);
+      assert.deepEqual(state(sync), ['waiting', 'disk_full', 0]);
+      assert.ok(childNamed(srv, 10, 'Neu.txt'));
+      // a poll without a change in Drive does not call it up to date
+      assert.equal(await run({ full: false, remote: true }), 0);
+      assert.deepEqual(state(sync), ['waiting', 'disk_full', 0]);
+      free = 1e9;
+      assert.equal(await run({ full: false, remote: true }), 12);
+      assert.deepEqual(state(sync), ['idle', null, 0]);
+      assert.equal(read(root, 'g7.txt'), 'datei 7');
+    });
+
+    it('learnt by writing (a quota): one file is tried, then none until there is more space or a while has passed', async () => {
+      const { sync, root, run } = await waiting();
+      let free = 1e6;
+      let at = Date.now();
+      let tries = 0;
+      sync.now = () => at;
+      sync.statfs = async () => ({ bavail: free, bsize: 1 });
+      const real = sync.api.downloadTo;
+      sync.api.downloadTo = async (_c, file) => { tries++; fs.writeFileSync(file, 'half'); throw Object.assign(new Error('full'), { code: 'disk_full' }); };
+      await run();
+      assert.deepEqual([tries, ...state(sync)], [1, 'waiting', 'disk_full', 0]);
+      assert.deepEqual(fs.readdirSync(root).filter((n) => n.startsWith('.')), [], 'nothing half is left');
+      for (let i = 0; i < 3; i++) { at += 4 * 60 * 1000; await run({ full: false, remote: true }); }
+      assert.equal(tries, 1, 'every poll without trying');
+      at += 5 * 60 * 1000;
+      await run({ full: false, remote: true });
+      assert.equal(tries, 2, 'after a while once more');
+      at += 16 * 60 * 1000;
+      await run({ full: false, remote: true });
+      assert.equal(tries, 2, 'the pause grows');
+      sync.api.downloadTo = real;
+      free = 2e6;
+      assert.equal(await run({ full: false, remote: true }), 12);
+      assert.deepEqual(state(sync), ['idle', null, 0]);
+    });
+  });
+
   it('merges both sides on the first run and follows the change log of Drive', async () => {
     const { srv, sync, root, folder } = await synced();
     assert.equal(folder.target.label, 'Meine Dateien › Dokumente');

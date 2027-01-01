@@ -22,6 +22,15 @@ async function setup(opts) {
   return { srv, api: new MessengerApi({ apiClient, log }), apiClient };
 }
 
+describe('errors of files on this PC', () => {
+  it('are not „no connection“; those of sockets are', () => {
+    const code = (c, syscall) => MessengerApi.toMessengerError(Object.assign(new Error(c), { code: c, syscall })).code;
+    for (const [c, call] of [['ENOENT', 'open'], ['ENOENT', 'stat'], ['EACCES', 'access'], ['ENOENT', 'scandir'], ['EPERM', 'rename'], ['EPERM', 'rm'], ['EBUSY', 'read'], ['EISDIR', 'read'], ['EIO', 'write']]) assert.equal(code(c, call), 'file_access', `${c} ${call}`);
+    for (const call of ['write', 'open']) assert.equal(code('ENOSPC', call), 'disk_full');
+    for (const [c, call] of [['ECONNRESET', 'read'], ['EPIPE', 'write'], ['ENOENT', 'getaddrinfo'], ['EACCES', 'connect'], ['ENOTFOUND', 'getaddrinfo']]) assert.equal(code(c, call), 'network', `${c} ${call}`);
+  });
+});
+
 describe('MessengerApi', () => {
   it('finds the plugin with its app tab', async () => {
     const { api, srv } = await setup();

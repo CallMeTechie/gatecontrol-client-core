@@ -102,6 +102,7 @@ function toError(err) {
   if (err instanceof HomeCacheError) return err;
   const c = err && err.code;
   if (c === 'ETIMEDOUT' || c === 'ESOCKETTIMEDOUT') return new HomeCacheError(err.message, 'timeout');
+  if (c === 'ENOSPC' || c === 'EDQUOT') return new HomeCacheError('no space left on this PC', 'disk_full');
   return new HomeCacheError((err && err.message) || 'network error', 'network');
 }
 
@@ -118,7 +119,7 @@ function request(lan, { agent, idleTimeoutMs }) {
 /**
  * `lan` (normalizeLan) → `file`. → { bytes, sha256 }; wirft HomeCacheError
  * (tls_pin, http_<status>, too_large, size_mismatch, sha256_mismatch,
- * timeout, network) und löscht `file` dann.
+ * timeout, network, disk_full) und löscht `file` dann.
  * @param {object} lan
  * @param {string} file
  * @param {object} [opts]
