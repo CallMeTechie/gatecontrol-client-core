@@ -49,6 +49,7 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
     media: new Map(),       // mediaId → { bytes, mime }
     uploads: [],
     settings: { threads: true, swipeLeft: 'archive', swipeRight: 'read' },
+    jobs: new Map(),        // Mail 1.23: id → { answer() }
     undo: new Map(),        // Mail 1.13: token → { kind, items: [{ id, newId, from, to, snapshot }], expiresAt, used }
     accounts: [
       { id: 1, provider: 'gmx', email: 'max@gmx.de', name: 'Privat · GMX', color: '#F5B544', kind: 'personal', state: 'ok', error: null, push: 'relevant', ai: true, attachments: 'suggest', signature: 'Max', calendar: { sync: true, state: 'ok', readOnly: false, server: 'caldav.gmx.net' }, contacts: { sync: true, state: 'ok', readOnly: true, server: 'carddav.gmx.net' }, missingScopes: [] },
@@ -442,6 +443,63 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
       list.sort((a, b) => b.date - a.date || b.id - a.id);
       const max = Number(state.idsMax) || 2000;
       return json(res, 200, { ids: list.slice(0, max).map((m) => m.id), total: list.length, max, truncated: list.length > max });
+    }
+    // Mail 1.23 (feature `jobs`): `job: true` — done in parts of state.jobStep mails, state.jobMs each (this server asked itself without
+    // `job`); GET messages/jobs/<id>. state.jobStop: a job ends after that many mails, the rest is `partial`; state.jobs.clear(): restarted
+    if (req.method === 'GET' && seg[0] === 'messages' && seg[1] === 'jobs' && seg.length === 3) {
+      const j = state.jobs.get(seg[2]);
+      return j ? json(res, 200, j.answer()) : err(res, 404, 'not_found');
+    }
+    if (req.method === 'POST' && seg[0] === 'messages' && seg.length === 2 && body.job === true && state.features.includes('jobs')) {
+      const id = `job-${++nextId}-${crypto.randomBytes(4).toString('hex')}`;
+      const undoing = seg[1] === 'undo';
+      const all = undoing ? [null] : body.ids;
+      const got = [];
+      const failed = [];
+      let code = null;
+      let running = true;
+      const ask = async (ids) => {
+        const q = { ...body, ...(ids ? { ids } : {}) };
+        delete q.job;
+        const a = await fetch(`http://127.0.0.1:${req.socket.localPort}${req.url}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-token': token }, body: JSON.stringify(q) });
+        return { status: a.status, json: await a.json() };
+      };
+      const flat = (k) => got.flatMap((g) => g[k] || []);
+      const answer = () => {
+        const done = undoing ? flat('items').length : new Set(flat('ids')).size;
+        const undos = got.map((g) => g.undo).filter(Boolean);
+        const last = undos[undos.length - 1] || null;
+        return {
+          ...(undoing ? got[0] || { ok: true, kind: 'delete', restored: 0, failed: 0, items: [] } : { ok: true, items: flat('items').slice(0, 300), count: done, ids: [...new Set(flat('ids'))], purged: flat('purged'), kept: flat('kept'), undo: last && { ...last, count: undos.reduce((n, u) => n + u.count, 0), items: undos.flatMap((u) => u.items) } }),
+          ...(failed.length ? { partial: { code, ids: failed } } : {}), job: { id, kind: seg[1], state: running ? 'running' : 'done', total: all.length, done, failed: failed.length, code },
+        };
+      };
+      const work = (async () => {
+        const step = undoing ? 1 : state.jobStep || 20;
+        for (let i = 0; i < all.length; i += step) {
+          if (state.jobMs) await new Promise((ok) => { setTimeout(ok, state.jobMs); });
+          const part = undoing ? null : all.slice(i, i + step);
+          const a = !undoing && state.jobStop && i >= state.jobStop ? { status: 502, json: { error: { code: 'unreachable' } } } : await ask(part);
+          if (a.status !== 200) {
+            if (!got.length) { running = false; return a; }
+            code = a.json.error.code;
+            failed.push(...all.slice(i));
+            break;
+          }
+          // one undo token for all of the job
+          const u = a.json.undo;
+          if (u && state.undo.has(u.token)) {
+            const first = got.map((g) => g.undo).find(Boolean);
+            if (first) { state.undo.get(first.token).items.push(...state.undo.get(u.token).items); state.undo.delete(u.token); u.token = first.token; }
+          }
+          got.push(a.json);
+        }
+        running = false;
+        return null;
+      })();
+      state.jobs.set(id, { answer });
+      const refused = await Promise.race([work, new Promise((ok) => { setTimeout(ok, 30, null); })]);
+      return refused ? json(res, refused.status, refused.json) : json(res, 200, answer());
     }
     if (req.method === 'POST' && route === 'messages/undo' && has13('undo')) {
       if (typeof body.token !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(body.token)) return err(res, 400, 'invalid', { field: 'token' });

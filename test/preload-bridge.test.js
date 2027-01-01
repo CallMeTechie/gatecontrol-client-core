@@ -140,7 +140,7 @@ describe('createBridgeApi', () => {
       'drive:changed', 'drive:guard', 'drive:op', 'drive:remote', 'drive:state', 'drive:sync', 'drive:transfers', 'drive:vault', 'drive:vault-lock', 'drive:vault-move',
       'familie:push', 'familie:state',
       'gatedrop:changed', 'gatedrop:compose', 'gatedrop:navigate', 'gatedrop:progress', 'gatedrop:received', 'gatedrop:state',
-      'locale:changed', 'mail:calendar', 'mail:changed', 'mail:contacts', 'mail:loading', 'mail:outbox', 'mail:resources', 'mail:state', 'navigate', 'notes:changed', 'notes:import', 'notes:state', 'notes:vault', 'notes:vault-lock', 'notify:fallback', 'notify:navigate', 'notify:new', 'notify:status', 'notify:update',
+      'locale:changed', 'mail:calendar', 'mail:changed', 'mail:contacts', 'mail:loading', 'mail:outbox', 'mail:progress', 'mail:resources', 'mail:state', 'navigate', 'notes:changed', 'notes:import', 'notes:state', 'notes:vault', 'notes:vault-lock', 'notify:fallback', 'notify:navigate', 'notify:new', 'notify:status', 'notify:update',
       'peer-expiry', 'places:changed', 'places:state', 'policy:changed', 'portal-url', 'print:job', 'print:push', 'print:state', 'print:transfers', 'school:push', 'school:state', 'tunnel-state', 'update-ready', 'update:policy',
       'vault:push', 'vault:state',
     ]);

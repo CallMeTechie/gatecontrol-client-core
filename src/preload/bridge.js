@@ -898,7 +898,7 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       // 'archive' | 'delete' | 'junk' | 'move' (folderId) | 'copy' (folderId, Mail 1.13) | 'tab' (tab); opts.threads
       act:          (action, ids, opts) => ipcRenderer.invoke('mail:act', { ...(opts || {}), action, ids }),
       // Mail 1.13: take a bulk action back (its undo.tokens); every id of a list (GET messages/ids)
-      undo:         (tokens) => ipcRenderer.invoke('mail:undo', { tokens: Array.isArray(tokens) ? tokens : [tokens] }),
+      undo:         (tokens, opts) => ipcRenderer.invoke('mail:undo', { ...(opts || {}), tokens: Array.isArray(tokens) ? tokens : [tokens] }),
       ids:          (query) => ipcRenderer.invoke('mail:ids', { ...(query || {}) }),
       openAttachment: (id, attachmentId, opts) => ipcRenderer.invoke('mail:attachment:open', { ...(opts || {}), id, attachmentId }),
       saveAttachment: (id, attachmentId, opts) => ipcRenderer.invoke('mail:attachment:save', { ...(opts || {}), id, attachmentId }),
@@ -938,6 +938,8 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       onState:      (cb) => subscribe('mail:state', cb),
       // lists to reload: { accountId, folderId, messageId, threadId, attachmentId } (null: all)
       onChanged:    (cb) => subscribe('mail:changed', cb),
+      // { op, done, total, ids (done so far) } of a change named with `op` (act, flags, undo)
+      onProgress:   (cb) => subscribe('mail:progress', cb),
       onOutbox:     (cb) => subscribe('mail:outbox', cb),
       onLoading:    (cb) => subscribe('mail:loading', cb),
 
