@@ -13,6 +13,8 @@
 //!   container          dasselbe als abgeschottetes Programm (AppContainer) → Fehlercode
 //!   create             selbst eine Instanz der Pipe anlegen → Fehlercode
 //!   occupy <ms>        den Namen belegen, solange der Dienst nicht läuft
+//!   plant <ordner>     einen Ordner mit einer Datei anlegen → Fehlercode
+//!   meddle <ordner>    hineinsehen, hineinschreiben, umbenennen, löschen → Fehlercodes
 
 #[cfg(not(windows))]
 fn main() {}
@@ -35,6 +37,8 @@ fn main() {
         "container" => win::container(),
         "create" => win::create(),
         "occupy" => win::occupy(ms(0)),
+        "plant" => win::plant(&rest[0]),
+        "meddle" => win::meddle(&rest[0]),
         _ => std::process::exit(2),
     }
 }
@@ -60,6 +64,25 @@ mod win {
 
     fn once() -> io::Result<File> {
         OpenOptions::new().access_mode(0x12019b).security_qos_flags(SECURITY_IDENTIFICATION.0).open(PIPE)
+    }
+
+    pub fn plant(dir: &str) {
+        println!(
+            "{}",
+            code(std::fs::create_dir(dir).and_then(|()| std::fs::write(format!(r"{dir}\state.json"), r#"{"server":"https://somebody.example.com"}"#)))
+        );
+    }
+
+    pub fn meddle(dir: &str) {
+        let all = [
+            code(std::fs::read_dir(dir)),
+            code(std::fs::read(format!(r"{dir}\state.json"))),
+            code(std::fs::write(format!(r"{dir}\state.json"), "{}")),
+            code(std::fs::write(format!(r"{dir}\state.new"), "{}")),
+            code(std::fs::rename(dir, format!("{dir}.x"))),
+            code(std::fs::remove_dir_all(dir)),
+        ];
+        println!("{}", json!(all));
     }
 
     fn open() -> io::Result<File> {

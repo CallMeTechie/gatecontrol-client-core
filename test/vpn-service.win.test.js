@@ -16,6 +16,7 @@ const PERSON = 'gcvpnperson';
 const GUEST = 'gcvpnguest';
 const password = `${crypto.randomBytes(12).toString('hex')}aA1!`;
 const probe = BIN && path.join(BIN, 'gc-vpn-probe.exe');
+const FOLDER = path.join(process.env.ProgramData || '', 'GateControlVpnService');
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
 const sc = (...args) => spawnSync('sc.exe', args, { encoding: 'utf8' });
@@ -72,6 +73,8 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     powershell(`Add-LocalGroupMember -SID 'S-1-5-32-546' -Member '${GUEST}'`);
     const r = sc('create', SERVICE, 'binPath=', `"${path.join(BIN, 'gc-vpn-service.exe')}"`, 'start=', 'demand', 'obj=', 'LocalSystem');
     assert.equal(r.status, 0, r.stdout);
+    // somebody was there first
+    assert.deepEqual(await asPerson('plant', FOLDER), [0]);
     await start();
   });
   after(() => { sc('stop', SERVICE); sc('delete', SERVICE); for (const name of [PERSON, GUEST]) powershell(`Remove-LocalUser -Name '${name}'`); });
@@ -83,6 +86,41 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.deepEqual(status, { ok: true, vpn: { state: 'not_set_up' }, rules: { always_on: false, kill_switch: false, admin_only: false }, recent: [] });
       assert.deepEqual(rest, Array(3).fill(refused('not_set_up')));
     }
+  });
+
+  it('keeps what it knows in a folder of its own, never in one somebody else has made', async () => {
+    const aside = `${FOLDER}.fremd-0`;
+    const planted = '{"server":"https://somebody.example.com"}';
+    assert.equal(fs.readFileSync(path.join(aside, 'state.json'), 'utf8'), planted);
+    assert.deepEqual(fs.readdirSync(FOLDER), []);
+    fs.writeFileSync(path.join(FOLDER, 'state.json'), '{}');
+    assert.deepEqual(await asPerson('meddle', FOLDER), [Array(6).fill(5)]);
+    const problem = () => admin('ask', order('status'))[1].vpn;
+    const again = async () => { await stop(); await start(); return problem(); };
+
+    // the folder is ours: the next start takes it as it is
+    assert.deepEqual(await again(), { state: 'not_set_up' });
+    assert.ok(!fs.existsSync(`${FOLDER}.fremd-1`));
+    // what is broken stays and is said
+    fs.writeFileSync(path.join(FOLDER, 'state.json'), '{"server":');
+    assert.deepEqual(await again(), { state: 'not_set_up', problem: 'store' });
+    assert.equal(fs.readFileSync(path.join(FOLDER, 'state.json'), 'utf8'), '{"server":');
+
+    // one more account may look in: not ours any more. A junction is none either.
+    powershell(`icacls $env:GC_DIR /grant '${PERSON}:(R)' | Out-Null`, { GC_DIR: FOLDER });
+    assert.deepEqual(await again(), { state: 'not_set_up' });
+    await stop();
+    fs.rmSync(FOLDER, { recursive: true });
+    fs.symlinkSync(aside, FOLDER, 'junction');
+    await start();
+    assert.deepEqual(problem(), { state: 'not_set_up' });
+    assert.equal(fs.lstatSync(FOLDER).isSymbolicLink(), false);
+    assert.equal(fs.readFileSync(path.join(aside, 'state.json'), 'utf8'), planted);
+    // a file in its place as well
+    await stop();
+    fs.rmSync(FOLDER, { recursive: true });
+    fs.writeFileSync(FOLDER, 'x');
+    assert.deepEqual([(await start(), problem()), fs.statSync(FOLDER).isDirectory()], [{ state: 'not_set_up' }, true]);
   });
 
   it('takes nothing that is not exactly a message', () => {
