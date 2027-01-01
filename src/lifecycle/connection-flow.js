@@ -10,7 +10,7 @@
  *   const flow = createConnectionFlow({ log, tunnel, killSwitch, verify, reconnectDelay });
  *
  *   await flow.disconnect(async () => …)     ends the run under way at once; then the app's own steps, one disconnect after the other
- *   await flow.connect({ prepare, connected, failed })    → is it connected? false is no error: failed() or a disconnect
+ *   await flow.connect({ prepare, connected, failed, auto })    → is it connected? false is no error: failed() or a disconnect
  *                                            said why. A run under way is joined; while the connection is being restored,
  *                                            the next attempt begins at once (after the one that runs)
  *   await flow.reconnect({ started, connected, failed })  the connection was lost: up to maxRetries times, with pauses. Nothing
@@ -27,12 +27,21 @@
  *   await run.pause(ms)
  *   run.check()               the same without waiting
  *
- * Connected with the kill switch wanted means: it blocks. It is turned on before the tunnel, looked at again afterwards (the
+ * auto: not the person, the app connects by itself (auto-connect.js); `verify` is told, it may wait longer then.
+ *
+ * Connected with the kill switch wanted means: it blocks. When it begins to: blocksFirst(). It is looked at again afterwards (the
  * person may have turned it on meanwhile). When it does not block, or cannot be turned on, the connect has failed (code
  * 'kill_switch'; whether it blocks all the same says the kill switch itself).
  * failed(err, { aborted }) is never called for a run that disconnect() ended. aborted: the tunnel was taken away in another way;
  * that is no error to report and is not tried again.
  */
+
+/**
+ * The one place that says when the kill switch begins to block: before the tunnel, for every connect – also right after the PC
+ * has started, when there is no network yet. Otherwise (false) as soon as the server has answered, before „connected“.
+ * @param {{ kind: 'connect'|'reconnect', auto: boolean }} _run
+ */
+const blocksFirst = (_run) => true;
 
 class Outdated extends Error {
   constructor() { super('Connection run is out of date'); this.outdated = true; }
@@ -45,7 +54,7 @@ const aborted = (err) => !!err && (err.outdated === true || err.code === 'aborte
  * @param {object} o.log
  * @param {{ connect: () => Promise<void>, disconnect: () => Promise<void> }} o.tunnel
  * @param {{ wanted: () => boolean, enabled: () => boolean, enable: () => Promise<void> }} o.killSwitch
- * @param {() => Promise<boolean>} [o.verify] - does the other end answer? (handshake); asked when connecting, not when restoring
+ * @param {(o: { auto: boolean }) => Promise<boolean>} [o.verify] - does the other end answer? (handshake); asked when connecting, not when restoring
  * @param {(attempt: number) => number} o.reconnectDelay
  * @param {number} [o.maxRetries=10]
  */
@@ -57,12 +66,13 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
   let isUp = false; // connected, as far as the flow knows
   let down = Promise.resolve(); // the disconnects under way
 
-  function newRun(kind) {
+  function newRun(kind, auto) {
     let end;
     const over = new Promise((_resolve, reject) => { end = () => reject(new Outdated()); });
     over.catch(() => {});
     const run = {
       kind,
+      auto: auto === true,
       outdated: false,
       why: null, // what ended it, for the log
       hurry: false, // somebody asked to connect: the next pause is left out
@@ -96,11 +106,11 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
   async function up(run) {
     // `wanted` is asked in the step itself: the person may have changed it a moment ago.
     // Restoring a connection: the configuration is the same, rules that are there stay.
-    await run.step(() => (killSwitch.wanted() && !(run.kind === 'reconnect' && killSwitch.enabled()) ? block() : undefined));
+    await run.step(() => (blocksFirst(run) && killSwitch.wanted() && !(run.kind === 'reconnect' && killSwitch.enabled()) ? block() : undefined));
     try {
       await run.step(() => { isUp = false; return tunnel.connect(); }); // until here the tunnel before is still there
       // Not when restoring: without a network there is no answer, and the tunnel comes back by itself once there is one.
-      if (verify && run.kind === 'connect' && !(await run.step(verify))) throw Object.assign(new Error('No WireGuard handshake'), { code: 'no_handshake' });
+      if (verify && run.kind === 'connect' && !(await run.step(() => verify({ auto: run.auto })))) throw Object.assign(new Error('No WireGuard handshake'), { code: 'no_handshake' });
       await run.step(() => (killSwitch.wanted() && !killSwitch.enabled() ? block() : undefined));
       if (killSwitch.wanted() && !killSwitch.enabled()) throw Object.assign(new Error('The kill switch does not block'), { code: 'kill_switch' });
     } catch (err) {
@@ -122,8 +132,8 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
     return !run.outdated;
   }
 
-  function start(kind, body) {
-    const run = newRun(kind);
+  function start(kind, body, auto) {
+    const run = newRun(kind, auto);
     current = run;
     run.done = (async () => {
       try {
@@ -157,7 +167,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
       return done;
     },
 
-    connect({ prepare = async () => {}, connected, failed }) {
+    connect({ prepare = async () => {}, connected, failed, auto = false }) {
       offByPerson = false;
       // while the connection is being restored: the next attempt begins now
       if (current && current.kind === 'reconnect') current.skip();
@@ -173,7 +183,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
           return false;
         }
         return after(run, connected);
-      });
+      }, auto);
     },
 
     reconnect({ started = () => {}, connected, failed }) {

@@ -41,11 +41,11 @@ const { systemExe } = require('../utils/windows-paths');
 
 const execFileAsync = promisify(execFile);
 
-const dns = require('dns').promises;
 const { validateIp, validateCidr, IPV4_RE } = require('../utils/validation');
 const { readConfig } = require('../utils/tunnel-config');
 const { validateWgConfig } = require('@callmetechie/gatecontrol-config-hash');
 const editions = require('../services/editions');
+const ServerAddress = require('./server-address');
 
 const LEGACY_RULE_PREFIX = editions.LEGACY_KILLSWITCH_RULE_PREFIX;
 // Alle Kill-Switch-Regeln aller Editionen und der Altversion:
@@ -172,6 +172,7 @@ class KillSwitch {
    *   null deaktiviert die Persistenz.
    * @param {Function} [options.netsh] - async (args[]) => { stdout } (für Tests)
    * @param {Function} [options.dnsLookup] - wie dns.promises.lookup (für Tests)
+   * @param {object} [options.addresses] - ServerAddress (server-address.js), gemeinsam mit dem Tunnel
    * @param {Function} [options.networkInterfaces] - wie os.networkInterfaces (für Tests)
    */
   constructor(log, options = {}) {
@@ -186,7 +187,7 @@ class KillSwitch {
     this._blocked = new Set();     // die Profile, die jetzt wegen uns sperren
     this._applied = new Map();     // Regelname → specOf(), was wir gesetzt haben
     this._netsh = options.netsh || runNetsh;
-    this._dnsLookup = options.dnsLookup || ((host, opts) => dns.lookup(host, opts));
+    this._addresses = options.addresses || new ServerAddress({ log, lookup: options.dnsLookup });
     this._networkInterfaces = options.networkInterfaces || (() => os.networkInterfaces());
     this._stateFileOption = options.stateFile;
     this._queue = Promise.resolve();
@@ -594,8 +595,7 @@ class KillSwitch {
     let ips;
     if (endpoint.needsResolve) {
       try {
-        const res = await this._dnsLookup(endpoint.host, { family: 4, all: true });
-        ips = (Array.isArray(res) ? res : [res]).map(r => (typeof r === 'string' ? r : r.address));
+        ips = await this._addresses.of(endpoint.host);
         this.log.info(`Kill-switch endpoint resolved: ${endpoint.host} -> ${ips.join(', ')}`);
       } catch (err) {
         this.log.error(`Kill-switch DNS resolution failed for ${endpoint.host}: ${err.message}`);

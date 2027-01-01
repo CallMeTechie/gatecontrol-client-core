@@ -284,3 +284,19 @@ describe('WireGuard _formatAge', () => {
     assert.equal(proto._formatAge(3600), 'vor 1h');
   });
 });
+
+describe('an address inside the VPN, for the first packet', () => {
+  const { addressInside } = WireGuardNative;
+  it('near the own one, never the own one, always one that goes through the tunnel', () => {
+    for (const [allowed, own, want] of [
+      ['0.0.0.0/0, ::/0', '10.8.0.5/24', '10.8.0.1'],
+      ['10.8.0.0/24', '10.8.0.1/32', '10.8.0.2'],
+      ['192.168.178.0/24', '10.8.0.5/24', '192.168.178.1'],
+      ['10.8.0.7/32', '10.8.0.5/32', '10.8.0.7'],
+      ['10.8.0.5/32', '10.8.0.5/32', null],
+      ['::/0', '10.8.0.5/24', null],
+      ['', '10.8.0.5/24', null],
+      [undefined, undefined, null],
+    ]) assert.equal(addressInside(allowed, own), want, `${allowed} ${own}`);
+  });
+});
