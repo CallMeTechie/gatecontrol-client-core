@@ -227,6 +227,7 @@ impl<A: Ask> Access<A> {
             policy: Some(policy),
             policy_etag,
             candidate: None,
+            moved: false,
             unknown: self.kept.unknown.clone(),
         })
     }

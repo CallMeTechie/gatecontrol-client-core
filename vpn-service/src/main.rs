@@ -11,8 +11,11 @@ fn main() {
 
 #[cfg(windows)]
 mod service {
-    use gc_vpn::hub::{Hub, NotSetUp};
-    use gc_vpn::store::Store;
+    use gc_vpn::access::Access;
+    use gc_vpn::device::Device;
+    use gc_vpn::hub::Hub;
+    use gc_vpn::store::{Kept, Store};
+    use gc_vpn::win::http::Web;
     use gc_vpn::win::{folder, log, pipe, wide, Failed, Owned, SERVICE};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicPtr, Ordering};
@@ -22,7 +25,8 @@ mod service {
     use windows::Win32::System::Services::*;
     use windows::Win32::System::Threading::SetEvent;
 
-    static STOP: OnceLock<(Arc<Hub<NotSetUp>>, Arc<Owned>)> = OnceLock::new();
+    type Whole = Arc<Hub<Device<Web>>>;
+    static STOP: OnceLock<(Whole, Arc<Owned>)> = OnceLock::new();
     static STATUS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
     fn report(state: SERVICE_STATUS_CURRENT_STATE) {
@@ -52,6 +56,7 @@ mod service {
                 if let Some((hub, e)) = STOP.get() {
                     report(SERVICE_STOP_PENDING);
                     hub.end();
+                    hub.engine.end();
                     let _ = unsafe { SetEvent(e.0) };
                 }
                 NO_ERROR.0
@@ -61,35 +66,42 @@ mod service {
     }
 
     /// Der geschützte Ordner und was darin steht. Stimmt etwas nicht, läuft der Dienst trotzdem, nur ohne VPN.
-    fn kept() -> Option<&'static str> {
-        let dir = match folder::place().and_then(|d| folder::prepare(&d).map(|n| (d, n))) {
-            Ok((d, 0)) => d,
-            Ok((d, _)) => {
-                log::info("An der Stelle des geschützten Ordners lag etwas Fremdes. Es liegt jetzt daneben.");
-                d
-            }
-            Err(f) => {
-                log::warn("Der geschützte Ordner ließ sich nicht anlegen", f);
-                return Some("folder");
-            }
-        };
-        match Store::new(&dir).load() {
-            Ok(_) => None,
+    fn open(anew: bool) -> Result<Access<Web>, &'static str> {
+        let (dir, moved) = folder::place().and_then(|d| folder::prepare(&d).map(|n| (d, n > 0))).map_err(|f| {
+            log::warn("Der geschützte Ordner ließ sich nicht anlegen", f);
+            "folder"
+        })?;
+        let store = Store::new(&dir);
+        if moved {
+            log::info("An der Stelle des geschützten Ordners lag etwas mit anderen Rechten. Es liegt jetzt daneben.");
+            store.save(&Kept { moved, ..Kept::default() }).map_err(|_| "store")?;
+        }
+        let kept = match store.load() {
+            Ok(k) => k,
+            Err(_) if anew => store.set_aside().map(|()| Kept::default()).map_err(|_| "store")?,
             Err(b) => {
                 log::warn("Was der Dienst sich gemerkt hat, ist nicht zu lesen", Failed("store", b as u32));
-                Some("store")
+                return Err("store");
             }
-        }
+        };
+        let web = Web::new().map_err(|f| {
+            log::warn("Der Server lässt sich nicht fragen", f);
+            "network"
+        })?;
+        Ok(Access::new(web, store, kept))
     }
 
     unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
         let name = wide(SERVICE);
         let Ok(stop) = Owned::event().map(Arc::new) else { return };
-        let hub = Arc::new(Hub::new(NotSetUp { problem: kept() }));
+        let hub = Arc::new(Hub::new(Device::new(Box::new(open))));
         let _ = STOP.set((hub.clone(), stop.clone()));
         let Ok(handle) = (unsafe { RegisterServiceCtrlHandlerExW(PCWSTR(name.as_ptr()), Some(handler), None) }) else { return };
         STATUS.store(handle.0, Ordering::SeqCst);
         report(SERVICE_RUNNING);
+        // Ein Abruf kann noch laufen, wenn der Dienst endet: Gespeichert wird immer ganz oder gar nicht
+        let h = hub.clone();
+        std::thread::spawn(move || h.engine.watch());
         pipe::run(hub, stop);
         report(SERVICE_STOPPED);
     }

@@ -15,29 +15,10 @@ const RECENT: usize = 20;
 pub trait Engine: Send + Sync {
     fn rules(&self) -> Rules;
     fn status(&self) -> Value;
+    /// Den Zugang einrichten, erneuern, nachsehen. Dauert so lange, wie der Server braucht, und hält das Schalten nicht auf.
+    fn access(&self, order: &Order) -> Result<(), &'static str>;
     /// `ended`: Ein Trennen kam dazwischen, oder der Dienst hält an: Das Verbinden soll aufhören.
-    fn run(&self, order: Order, ended: &dyn Fn() -> bool) -> Result<(), &'static str>;
-}
-
-/// Solange nichts eingerichtet ist.
-#[derive(Default)]
-pub struct NotSetUp {
-    /// Warum der Dienst sich nichts merken kann: `folder` (der geschützte Ordner), `store` (die Datei darin)
-    pub problem: Option<&'static str>,
-}
-impl Engine for NotSetUp {
-    fn rules(&self) -> Rules {
-        Rules::default()
-    }
-    fn status(&self) -> Value {
-        match self.problem {
-            None => json!({ "state": "not_set_up" }),
-            Some(p) => json!({ "state": "not_set_up", "problem": p }),
-        }
-    }
-    fn run(&self, _: Order, _: &dyn Fn() -> bool) -> Result<(), &'static str> {
-        Err("not_set_up")
-    }
+    fn run(&self, order: &Order, ended: &dyn Fn() -> bool) -> Result<(), &'static str>;
 }
 
 struct Switched {
@@ -61,7 +42,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct Hub<E> {
-    engine: E,
+    pub engine: E,
     pub limits: Limits,
     queue: Queue,
     disconnects: AtomicU64,
@@ -120,8 +101,10 @@ impl<E: Engine> Hub<E> {
             Pace::Later => std::thread::sleep(self.pause),
             Pace::No => return Err(refuse("too_many")),
         }
+        let status = order == Ok(Order::Status);
         Ok(match order.and_then(|o| self.carry_out(o, caller, again)) {
-            Ok(None) => self.status(caller),
+            Ok(None) if status => self.status(caller),
+            Ok(None) => json!({ "ok": true }),
             Ok(Some(n)) => json!({ "ok": true, "n": n }),
             Err(code) => refuse(code),
         })
@@ -129,12 +112,15 @@ impl<E: Engine> Hub<E> {
 
     /// → die Nummer des Schaltvorgangs; None: nichts zu schalten
     fn carry_out(&self, order: Order, caller: &Caller, again: &dyn Fn() -> Option<Caller>) -> Result<Option<u64>, &'static str> {
-        rules::may(order, caller, self.engine.rules())?;
-        if !order.switches() {
+        rules::may(&order, caller, self.engine.rules())?;
+        if order == Order::Status {
             return Ok(None);
         }
-        if order != Order::Disconnect && !self.limits.switch(&caller.account, Instant::now()) {
+        if !matches!(order, Order::Disconnect | Order::Look) && !self.limits.switch(&caller.account, Instant::now()) {
             return Err("too_many");
+        }
+        if !order.switches() {
+            return self.engine.access(&order).map(|()| None);
         }
         // mehr als eines nacheinander bringt nichts und hielte die anderen auf
         if order == Order::Connect && !lock(&self.waiting).insert(caller.account.clone()) {
@@ -171,7 +157,7 @@ impl<E: Engine> Hub<E> {
             _ => Err("account"),
         };
         let done =
-            now.and_then(|c| rules::may(order, &c, self.engine.rules())).and_then(|()| if ended() { Err("ended") } else { self.engine.run(order, &ended) });
+            now.and_then(|c| rules::may(&order, &c, self.engine.rules())).and_then(|()| if ended() { Err("ended") } else { self.engine.run(&order, &ended) });
         let done = done.map(|()| {
             let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let mut r = lock(&self.recent);
@@ -216,6 +202,7 @@ mod tests {
         rules: Mutex<Rules>,
         /// Verbinden dauert, bis jemand trennt
         slow: bool,
+        fails: bool,
         began: Mutex<Option<mpsc::Sender<()>>>,
     }
     impl Engine for Fake {
@@ -225,12 +212,19 @@ mod tests {
         fn status(&self) -> Value {
             json!({ "state": "x" })
         }
-        fn run(&self, o: Order, ended: &dyn Fn() -> bool) -> Result<(), &'static str> {
+        fn access(&self, o: &Order) -> Result<(), &'static str> {
+            lock(&self.log).push(o.name().into());
+            Ok(())
+        }
+        fn run(&self, o: &Order, ended: &dyn Fn() -> bool) -> Result<(), &'static str> {
+            if self.fails {
+                return Err("not_set_up");
+            }
             lock(&self.log).push(format!("{}…", o.name()));
             if let Some(b) = lock(&self.began).take() {
                 b.send(()).unwrap();
             }
-            if o == Order::Connect && self.slow {
+            if *o == Order::Connect && self.slow {
                 let t = Instant::now();
                 while !ended() {
                     assert!(t.elapsed() < Duration::from_secs(20));
@@ -303,18 +297,30 @@ mod tests {
     }
 
     #[test]
-    fn says_why_nothing_can_be_kept() {
-        assert_eq!(NotSetUp::default().status(), json!({ "state": "not_set_up" }));
-        assert_eq!(NotSetUp { problem: Some("folder") }.status(), json!({ "state": "not_set_up", "problem": "folder" }));
+    fn too_many_and_what_did_not_work() {
+        let hub = Hub::new(Fake { fails: true, ..Fake::default() });
+        let codes: Vec<_> = (0..12).map(|_| ask(&hub, CONNECT, "a")["code"].as_str().unwrap().to_string()).collect();
+        assert!(codes[..10].iter().all(|c| c == "not_set_up") && codes[10..].iter().all(|c| c == "too_many"));
+        assert_eq!(ask(&hub, STATUS, "a")["recent"], json!([]), "gemerkt wird nur, was geschaltet hat");
     }
 
     #[test]
-    fn too_many_and_not_set_up() {
-        let hub = Hub::new(NotSetUp::default());
-        let codes: Vec<_> = (0..12).map(|_| ask(&hub, CONNECT, "a")["code"].as_str().unwrap().to_string()).collect();
-        assert!(codes[..10].iter().all(|c| c == "not_set_up") && codes[10..].iter().all(|c| c == "too_many"));
-        let s = ask(&hub, STATUS, "a");
-        assert_eq!((&s["vpn"]["state"], &s["recent"]), (&json!("not_set_up"), &json!([])), "gemerkt wird nur, was geschaltet hat");
+    fn the_access_is_not_something_that_switches() {
+        let (tx, rx) = mpsc::channel();
+        let hub = Arc::new(Hub::new(Fake { slow: true, began: Mutex::new(Some(tx)), ..Fake::default() }));
+        let h = hub.clone();
+        let t = std::thread::spawn(move || ask(&h, CONNECT, "a"));
+        rx.recv().unwrap();
+        // es wartet nicht auf das Verbinden und steht nicht unter den Schaltvorgängen
+        assert_eq!(ask(&hub, br#"{"order":"look"}"#, "b"), json!({ "ok": true }));
+        assert_eq!(ask(&hub, br#"{"order":"renew","key":"k"}"#, "b"), json!({ "ok": true }));
+        assert_eq!(ask(&hub, br#"{"order":"setup","server":"s","key":"k"}"#, "b"), refuse("admin_needed"));
+        assert_eq!(ask(&hub, STATUS, "b")["recent"], json!([]));
+        assert_eq!(ask(&hub, DISCONNECT, "b")["ok"], true);
+        t.join().unwrap();
+        // erneuern ist wie Schalten begrenzt, nachsehen wie jede Nachricht
+        let codes = |line: &[u8]| (0..12).filter(|_| ask(&hub, line, "c")["ok"] == true).count();
+        assert_eq!((codes(br#"{"order":"renew","key":"k"}"#), codes(br#"{"order":"look"}"#)), (10, 12));
     }
 
     #[test]

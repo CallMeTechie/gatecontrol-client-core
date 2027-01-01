@@ -1,6 +1,8 @@
 //! Das Format: je Zeile ein JSON-Objekt, höchstens MAX Bytes. Was nicht genau passt, wird ohne Wirkung abgelehnt: unbekannte,
-//! fehlende und doppelte Felder ebenso wie andere Werte. Kein Auftrag enthält Pfade, Adressen oder Befehle.
+//! fehlende und doppelte Felder ebenso wie andere Werte. Kein Auftrag enthält Pfade oder Befehle; die Adresse des Servers nur
+//! `setup`, und das nur von einem Administrator.
 
+use crate::store::Secret;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use std::fmt;
 
@@ -10,25 +12,40 @@ pub const VERSION: u64 = 1;
 pub const OLDEST: u64 = 1;
 const FIELDS: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Order {
     Status,
     Connect,
     Disconnect,
     KillSwitch(bool),
+    /// Einen Zugang einrichten
+    SetUp {
+        server: String,
+        key: Secret,
+    },
+    /// Ein neuer Schlüssel für dasselbe Gerät
+    Renew {
+        key: Secret,
+    },
+    /// Jetzt nachsehen, ob sich am Server etwas geändert hat
+    Look,
 }
 
 impl Order {
-    pub fn switches(self) -> bool {
-        self != Order::Status
+    /// Schaltet das VPN oder die Sperre
+    pub fn switches(&self) -> bool {
+        matches!(self, Order::Connect | Order::Disconnect | Order::KillSwitch(_))
     }
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Order::Status => "status",
             Order::Connect => "connect",
             Order::Disconnect => "disconnect",
             Order::KillSwitch(true) => "killswitch_on",
             Order::KillSwitch(false) => "killswitch_off",
+            Order::SetUp { .. } => "setup",
+            Order::Renew { .. } => "renew",
+            Order::Look => "look",
         }
     }
 }
@@ -106,15 +123,20 @@ pub fn hello(line: &[u8]) -> Result<u64, &'static str> {
 /// Jede weitere Nachricht.
 pub fn order(line: &[u8]) -> Result<Order, &'static str> {
     let Flat(mut fields) = read(line)?;
-    fields.sort_by(|a, b| b.0.cmp(&a.0)); // „order“ vor „on“
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
     match fields.as_slice() {
         [(k, Scalar::Text(name))] if k == "order" => match name.as_str() {
             "status" => Ok(Order::Status),
             "connect" => Ok(Order::Connect),
             "disconnect" => Ok(Order::Disconnect),
+            "look" => Ok(Order::Look),
             _ => Err("invalid"),
         },
-        [(k, Scalar::Text(name)), (o, Scalar::Bool(on))] if k == "order" && name == "killswitch" && o == "on" => Ok(Order::KillSwitch(*on)),
+        [(o, Scalar::Bool(on)), (k, Scalar::Text(name))] if k == "order" && name == "killswitch" && o == "on" => Ok(Order::KillSwitch(*on)),
+        [(k, Scalar::Text(key)), (o, Scalar::Text(name))] if k == "key" && o == "order" && name == "renew" => Ok(Order::Renew { key: Secret(key.clone()) }),
+        [(k, Scalar::Text(key)), (o, Scalar::Text(name)), (s, Scalar::Text(server))] if k == "key" && o == "order" && s == "server" && name == "setup" => {
+            Ok(Order::SetUp { server: server.clone(), key: Secret(key.clone()) })
+        }
         _ => Err("invalid"),
     }
 }
@@ -154,6 +176,9 @@ mod tests {
             (r#"{"order":"disconnect"}"#, Order::Disconnect),
             (r#"{"order":"killswitch","on":true}"#, Order::KillSwitch(true)),
             (r#"{"on":false,"order":"killswitch"}"#, Order::KillSwitch(false)),
+            (r#"{"order":"look"}"#, Order::Look),
+            (r#"{"order":"renew","key":"k"}"#, Order::Renew { key: Secret("k".into()) }),
+            (r#"{"order":"setup","server":"s","key":"k"}"#, Order::SetUp { server: "s".into(), key: Secret("k".into()) }),
         ] {
             assert_eq!(order(line.as_bytes()), Ok(want), "{line}");
         }
@@ -181,6 +206,15 @@ mod tests {
             r#"{"order":"killswitch","on":"true"}"#,
             r#"{"order":"killswitch","on":true,"on":false}"#,
             r#"{"order":"killswitch","on":true,"allow":"x"}"#,
+            r#"{"order":"setup"}"#,
+            r#"{"order":"setup","key":"k"}"#,
+            r#"{"order":"setup","server":"s"}"#,
+            r#"{"order":"setup","server":"s","key":1}"#,
+            r#"{"order":"setup","server":"s","key":"k","config":"x"}"#,
+            r#"{"order":"renew"}"#,
+            r#"{"order":"renew","key":"k","server":"s"}"#,
+            r#"{"order":"renew","server":"s"}"#,
+            r#"{"order":"look","key":"k"}"#,
             r#"{"hello":1}"#,
             r#"{"order":"status"}{"order":"connect"}"#,
             r#"{"order":"status""#,
@@ -230,7 +264,31 @@ mod tests {
             x ^= x << 17;
             (x % n as u64) as usize
         };
-        let parts = ["{", "}", "\"", ":", ",", "order", "on", "true", "false", "status", "connect", "killswitch", "hello", "1", "\\u0000", "[", " ", "\u{fc}"];
+        let parts = [
+            "{",
+            "}",
+            "\"",
+            ":",
+            ",",
+            "order",
+            "on",
+            "true",
+            "false",
+            "status",
+            "connect",
+            "killswitch",
+            "hello",
+            "1",
+            "look",
+            "setup",
+            "renew",
+            "key",
+            "server",
+            "\\u0000",
+            "[",
+            " ",
+            "\u{fc}",
+        ];
         let good = [r#"{"order":"status"}"#, r#"{"order":"killswitch","on":true}"#, r#"{"hello":1}"#];
         for i in 0..200_000 {
             let mut line: Vec<u8> = match i % 3 {
@@ -245,7 +303,12 @@ mod tests {
             let _ = hello(&line);
             if let Ok(o) = order(&line) {
                 let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
-                assert_eq!(v.as_object().unwrap().len(), if matches!(o, Order::KillSwitch(_)) { 2 } else { 1 });
+                let fields = match o {
+                    Order::SetUp { .. } => 3,
+                    Order::KillSwitch(_) | Order::Renew { .. } => 2,
+                    _ => 1,
+                };
+                assert_eq!(v.as_object().unwrap().len(), fields);
             }
         }
     }

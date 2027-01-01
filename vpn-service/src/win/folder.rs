@@ -77,9 +77,7 @@ pub fn prepare(dir: &Path) -> Result<u32, Failed> {
         if create(dir)? || is_ours(dir) {
             return Ok(n);
         }
-        // ein Name, den es noch nicht gibt: Umbenennen ersetzt nichts
-        let aside =
-            (0..1000).map(|i| dir.with_extension(format!("fremd-{i}"))).find(|p| std::fs::symlink_metadata(p).is_err()).ok_or(Failed("folder_aside", 183))?;
+        let aside = dir.with_extension(format!("fremd-{}", crate::store::any_name()));
         std::fs::rename(dir, aside).map_err(|e| Failed("folder_aside", e.raw_os_error().unwrap_or(1) as u32))?;
     }
     Err(Failed("folder_taken", 183))

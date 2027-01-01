@@ -1,7 +1,8 @@
 # gc-vpn-service: Protokoll
 
 Ein Dienst für das VPN, der als System läuft. Die App braucht dann für Verbinden und Trennen keine Administratorrechte. Bisher
-gibt es nur das Gerüst: Der Dienst nimmt Aufträge an, prüft sie und antwortet `not_set_up`. Keine App liefert ihn aus.
+gibt es den Zugang: Der Dienst holt Konfiguration und Richtlinie selbst. Den Tunnel baut er noch nicht auf (`no_tunnel`). Keine App
+liefert ihn aus.
 
 ## Verbindung
 
@@ -26,9 +27,19 @@ und die vorige; sonst `{"ok":false,"code":"version","versions":[älteste, neuest
 | `{"order":"connect"}` | `{"ok":true,"n"}` |
 | `{"order":"disconnect"}` | `{"ok":true,"n"}`; beendet ein laufendes Verbinden (dort `ended`) |
 | `{"order":"killswitch","on":true}` oder `false` | `{"ok":true,"n"}` |
+| `{"order":"setup","server","key"}` | `{"ok":true}`: Zugang eingerichtet. Nur mit Administratorrechten |
+| `{"order":"renew","key"}` | `{"ok":true}`: neuer Schlüssel für dasselbe Gerät am eingerichteten Server |
+| `{"order":"look"}` | `{"ok":true}`: nachgesehen, ob sich am Server etwas geändert hat |
 
-`problem` fehlt, wenn alles stimmt. `folder`: Der geschützte Ordner ließ sich nicht anlegen. `store`: Was darin steht, ist nicht zu
-lesen; der Dienst lässt es, wie es ist.
+`state` ist `not_set_up` oder `ready`. `problem` fehlt, wenn alles stimmt:
+
+| `problem` | Bedeutung |
+|---|---|
+| `folder` | Der geschützte Ordner ließ sich nicht anlegen. Jedes Nachsehen und `setup` versuchen es noch einmal |
+| `store` | Was darin steht, ist nicht zu lesen. Es bleibt liegen, bis ein Administrator neu einrichtet |
+| `moved` | Der Ordner hatte einen anderen Besitzer oder andere Rechte und kam beiseite: Das VPN muss neu eingerichtet werden |
+| `network` | Windows gibt keine Verbindungen her |
+| sonst | woran der letzte Abruf scheiterte (`unreachable`, `certificate`, `refused`, `forbidden`, `off`, `answer`). Was vorher galt, gilt weiter |
 
 `recent` sind die letzten 20 Schaltvorgänge seit dem Start des Dienstes. `n` zählt sie und steht auch in der Antwort auf den
 Auftrag: So erkennt die App, ob sie selbst geschaltet hat. `you` heißt: dasselbe Konto. `program` ist nur ein Hinweis und bei
@@ -47,9 +58,18 @@ Ablehnung: `{"ok":false,"code"}`, nie mit Texten von Windows, Pfaden oder Adress
 | `waiting` | von diesem Konto wartet schon ein Verbinden | bleibt |
 | `session` | geschaltet wird nur aus einer Sitzung, die gerade benutzt wird | bleibt |
 | `policy` | eine Richtlinie schreibt es vor, auch für Administratoren | bleibt |
-| `admin_needed` | „Ausschalten nur mit Administratorrechten“ ist an | bleibt |
+| `admin_needed` | `setup`, oder „Ausschalten nur mit Administratorrechten“ ist an | bleibt |
+| `unreachable`, `certificate` | der Server antwortet nicht brauchbar; sein Zertifikat passt nicht | bleibt |
+| `refused`, `forbidden`, `off` | der Server kennt den Schlüssel nicht; lässt das Gerät nicht; hat es ausgeschaltet | bleibt |
+| `answer` | der Server hat keine gültige Konfiguration oder Richtlinie geschickt | bleibt |
+| `other_device` | `renew`: Der Schlüssel gehört zu einem anderen Gerät, oder es hat neue WireGuard-Schlüssel | bleibt |
+| `store` | es lässt sich nichts speichern | bleibt |
+| `no_tunnel` | eingerichtet, aber den Tunnel gibt es noch nicht | bleibt |
 | `ended` | ein Trennen kam dazwischen, oder der Dienst hält an | bleibt |
 | `not_set_up` | noch kein Zugang eingerichtet | bleibt |
+
+`setup` und `renew` zählen wie Schaltvorgänge. Alle drei Aufträge zum Zugang laufen neben der Reihe: Ein langsamer Server hält das Trennen
+nicht auf.
 
 Trennen wird nie wegen einer Zahl abgelehnt. Es zählt für sich; ab dem 31. in einer Minute wartet jedes weitere eine Sekunde.
 
@@ -62,8 +82,18 @@ er auch.
 
 `%ProgramData%\GateControlVpnService`, der Ort kommt von Windows. Der Ordner entsteht in einem Schritt mit seinen Rechten: nur System
 und Administratoren, nichts geerbt. Liegt dort schon etwas mit anderem Besitzer, anderen Rechten oder ein Verweis, kommt es daneben
-(`….fremd-0`) und wird nie übernommen. Darin steht `state.json`: Server, Zugangsschlüssel, die letzte gültige Konfiguration. Geschrieben
+(`….fremd-` und ein zufälliger Name) und wird nie übernommen. Darin steht `state.json`: Server, Zugangsschlüssel, die letzte gültige Konfiguration. Geschrieben
 wird erst vollständig daneben, dann umbenannt. Felder, die der Dienst nicht kennt, bleiben erhalten.
 
 Die Konfiguration (`src/conf.rs`) wird streng gelesen: nur bekannte Felder, jedes höchstens einmal, genau eine Gegenstelle, höchstens 16 KB.
 Befehle (`PostUp` und ähnliche) gibt es nicht.
+
+## Abrufen
+
+Nur `GET` mit dem Schlüssel des Dienstes (`gcs_…`), nur über https. Das Zertifikat prüft Windows ohne Ausnahme, Weiterleitungen werden nicht
+verfolgt, eine Antwort ist höchstens 256 KB groß und dauert höchstens 30 Sekunden. Gefragt wird beim Start, alle 5 Minuten (mit bis zu einer
+Minute Versatz) und auf `look`. Nach einem `look` mit Änderung fragt der Dienst nach 3½ Minuten noch einmal. Lehnt der Server den Schlüssel
+ab, wächst der Abstand bis auf eine Stunde.
+
+Ein neuer Schlüssel steht schon in `state.json`, bevor er zum ersten Mal benutzt wird: Mit der ersten Benutzung gilt am Server der alte nicht
+mehr. Endet der Dienst dazwischen, macht er damit weiter. Übernommen wird immer alles zusammen oder nichts.
