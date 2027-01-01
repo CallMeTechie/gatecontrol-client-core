@@ -253,7 +253,7 @@ describe('MediaService: a share\'s films, series and folders', () => {
       store,
       networkInterfaces: () => ({ Ethernet: [{ address: '192.168.1.37', family: 'IPv4', internal: false, cidr: '192.168.1.37/24' }] }),
       net,
-      lanRoute: { supported: false, removeHostRoutes: async () => {} },
+      system: { lanRoute: { state: async () => ({ ok: false, code: 'unsupported' }), clear: async () => ({ ok: true }) } },
       shares: { smb: (source) => new SmbShare({ source, wnet: { add: () => 0, cancel: () => 0 }, localRoot: dir }), webdav: () => null },
       openPath: async (p) => { opened.push(p); return ''; },
       log: null,

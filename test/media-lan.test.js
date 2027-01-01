@@ -8,7 +8,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const L = require('../src/utils/media-lan');
-const MediaLanRoute = require('../src/services/media-lan-route');
+const LanRoute = require('../src/system/lan-route');
 const { systemExe } = require('../src/utils/windows-paths');
 
 const ifaces = {
@@ -46,7 +46,7 @@ describe('media-lan', () => {
   });
 });
 
-describe('MediaLanRoute (Plan B: a host route for the NAS through the LAN)', () => {
+describe('LanRoute (Plan B: a host route for the NAS through the LAN)', () => {
   function fake() {
     const state = { route: false, calls: [] };
     const api = {
@@ -61,7 +61,7 @@ describe('MediaLanRoute (Plan B: a host route for the NAS through the LAN)', () 
       if (args[2] === 'delete') state.route = false;
       return { stdout: 'Ok.' };
     };
-    return { state, route: new MediaLanRoute({ api, run }) };
+    return { state, route: new LanRoute({ api, run }) };
   }
 
   it('the tunnel would carry the NAS: the route for its address alone, in memory only, removed again', async () => {
@@ -83,17 +83,17 @@ describe('MediaLanRoute (Plan B: a host route for the NAS through the LAN)', () 
   it('no route when the way is the LAN already; nothing but private IPv4; not on other systems', async () => {
     const api = { bestRoute: () => ({ error: 0, ifIndex: 12, nextHop: '0.0.0.0', metric: 25, source: '192.168.1.37' }) };
     const calls = [];
-    const route = new MediaLanRoute({ api, run: async (...a) => { calls.push(a); } });
+    const route = new LanRoute({ api, run: async (...a) => { calls.push(a); } });
     assert.deepEqual((await route.ensureHostRoute('192.168.1.20', '192.168.1.37')).added, false);
     assert.equal(calls.length, 0);
     assert.equal((await route.ensureHostRoute('8.8.8.8', '192.168.1.37')).code, 'invalid');
-    assert.equal((await new MediaLanRoute({ api: null }).ensureHostRoute('192.168.1.20', '192.168.1.37')).code, 'unsupported');
+    assert.equal((await new LanRoute({ api: null }).ensureHostRoute('192.168.1.20', '192.168.1.37')).code, 'unsupported');
   });
 
   it('SOCKADDR_INET of an IPv4 address', () => {
-    const b = MediaLanRoute.sockaddr('192.168.1.20');
+    const b = LanRoute.sockaddr('192.168.1.20');
     assert.equal(b.length, 28);
     assert.equal(b.readUInt16LE(0), 2);
-    assert.equal(MediaLanRoute.ipOf(b), '192.168.1.20');
+    assert.equal(LanRoute.ipOf(b), '192.168.1.20');
   });
 });

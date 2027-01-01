@@ -390,7 +390,7 @@ describe('MediaCastReceiver with MediaService and MediaStore', () => {
     const MediaService = require('../src/services/media');
     const protect = { available: () => true, encrypt: (b) => Buffer.from(b), decrypt: (b) => Buffer.from(b) };
     const store = new MediaStore({ store: createMemoryStore(), protect });
-    const media = new MediaService({ store, deviceName: () => 'BUERO-PC', networkInterfaces: () => ({}), lanRoute: { supported: false, removeHostRoutes: async () => {} } });
+    const media = new MediaService({ store, deviceName: () => 'BUERO-PC', networkInterfaces: () => ({}), system: { lanRoute: { state: async () => ({ ok: false, code: 'unsupported' }), clear: async () => ({ ok: true }) } } });
     const r = new MediaCastReceiver({ media, api: fakeApi(), now: () => NOW, timing: { openTimeoutMs: 10_000 } });
     const stops = [];
     r.on('command', (c) => stops.push(c.cmd));

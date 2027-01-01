@@ -12,7 +12,7 @@
  *      its on-link subnet, else its default gateway — whatever the tunnel claims.
  *   2. SMB goes through Windows' own redirector (UNC paths), no socket of ours to bind: a host route for the NAS's
  *      address alone through the LAN adapter (`<nas>/32`, metric 1, store=active) while Medien uses it
- *      (services/media-lan-route.js). The same is the fallback when the binding does not hold (weakhostsend on).
+ *      (system/lan-route.js). The same is the fallback when the binding does not hold (weakhostsend on).
  *
  * lanBinding(host, ifaces) → { localAddress, iface, prefix, network } when `host` is a private IPv4 address inside the
  * subnet of a real adapter (os.networkInterfaces(), never the VPN / virtual ones of utils/home-cache.js), else null.
@@ -76,7 +76,7 @@ function lanBinding(host, ifaces) {
 }
 
 /**
- * What the route diagnosis (services/media-lan-route.js, GetBestRoute2) found → the way:
+ * What the route diagnosis (system/lan-route.js, GetBestRoute2) found → the way:
  *   free: { ifIndex, source } — the route Windows takes on its own; bound: the same with the LAN address as source.
  * → { tunnel: the NAS goes through another adapter than the LAN on its own, bindingHolds: bound to the LAN address
  *   it takes the LAN adapter, hostRoute: SMB needs the host route (Plan B) }
