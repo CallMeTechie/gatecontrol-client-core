@@ -168,13 +168,6 @@ describe('connection flow', () => {
     const s = setup({ verify: () => false });
     assert.equal(await s.connect(), false);
     assert.deepEqual([s.says, s.world.tunnel], [['failed no_handshake'], false]);
-    // restoring does not ask: without a network there is no answer yet
-    let answers = true;
-    const t = setup({ verify: () => answers });
-    await t.connect();
-    answers = false;
-    assert.equal(await t.flow.reconnect(t.handlers), true);
-    assert.equal(t.world.tunnel, true);
   });
 
   it('restoring: tries again after errors, never after „aborted“; gives up after maxRetries', async () => {
@@ -236,6 +229,28 @@ describe('connection flow', () => {
     t.fails.push(new Error('a'));
     assert.equal(await t.flow.reconnect(t.handlers), true);
     assert.deepEqual([t.world.blocks, t.flow.up], [true, true]);
+  });
+
+  it('restoring: connected only when the server has answered; until then the tunnel stands, and is built anew less and less often', async () => {
+    let asked = 0;
+    let answers = true;
+    const s = setup({ verify: () => { asked += 1; return answers; } });
+    await s.connect();
+    s.says.length = 0; s.seen.length = 0; asked = 0; answers = false;
+    const restoring = s.flow.reconnect(s.handlers);
+    while (asked < 6) await turn(1);
+    assert.deepEqual([s.says, s.flow.up, s.flow.reconnecting], [[], false, true]);
+    assert.ok(s.seen.filter((x) => x === 'tunnel').length <= 3, '1 + 2 + 3 questions');
+    answers = true;
+    assert.equal(await restoring, true);
+    assert.deepEqual([s.says, s.flow.up, s.world.blocks], [['connected'], true, true]);
+
+    answers = false;
+    const again = s.flow.reconnect(s.handlers);
+    await turn(20); // more often than maxRetries: it does not give up
+    await s.disconnect();
+    assert.equal(await again, false);
+    assert.deepEqual([s.says.slice(1), s.flow.up, s.world.blocks], [['disconnected'], false, false]);
   });
 
   it('a connect that is still busy when the connection is lost: the log names the reason', async () => {

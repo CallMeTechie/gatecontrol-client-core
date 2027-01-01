@@ -13,7 +13,8 @@
  *   await flow.connect({ prepare, connected, failed, auto })    → is it connected? false is no error: failed() or a disconnect
  *                                            said why. A run under way is joined; while the connection is being restored,
  *                                            the next attempt begins at once (after the one that runs)
- *   await flow.reconnect({ started, connected, failed })  the connection was lost: up to maxRetries times, with pauses. Nothing
+ *   await flow.reconnect({ started, connected, failed })  the connection was lost: until the server answers; a tunnel that cannot
+ *                                            be made is tried maxRetries times, with pauses. Nothing
  *                                            happens when there is none any more (a check that was still under way says so late)
  *   await flow.restart(async () => …, { prepare, … })     disconnect, then connect – unless somebody disconnects meanwhile
  *   flow.up                                  the tunnel is there; a connect that fails before it touches the tunnel leaves it so
@@ -48,7 +49,7 @@ const aborted = (err) => !!err && (err.outdated === true || err.code === 'aborte
  * @param {object} o.log
  * @param {{ connect: () => Promise<void>, disconnect: () => Promise<void> }} o.tunnel
  * @param {{ wanted: () => boolean, enabled: () => boolean, enable: () => Promise<void> }} o.killSwitch
- * @param {(o: { auto: boolean }) => Promise<boolean>} [o.verify] - does the other end answer? (handshake); asked when connecting, not when restoring
+ * @param {(o: { auto: boolean }) => Promise<boolean>} [o.verify] - does the other end answer? (handshake)
  * @param {(attempt: number) => number} o.reconnectDelay
  * @param {number} [o.maxRetries=10]
  */
@@ -107,7 +108,7 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
     }) : undefined));
     try {
       await run.step(() => { isUp = false; return tunnel.connect(); }); // until here the tunnel before is still there
-      // Not when restoring: without a network there is no answer, and the tunnel comes back by itself once there is one.
+      // Restoring waits for the answer itself, with the tunnel standing: it comes back once there is a network (reconnect)
       if (verify && run.kind === 'connect' && !(await run.step(() => verify({ auto: run.auto })))) throw Object.assign(new Error('No WireGuard handshake'), { code: 'no_handshake' });
       await run.step(() => (killSwitch.wanted() && !killSwitch.enabled() ? block() : undefined));
       if (killSwitch.wanted() && !killSwitch.enabled()) throw Object.assign(new Error('The kill switch does not block'), { code: 'kill_switch' });
@@ -193,7 +194,8 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
       return start('reconnect', async (run) => {
         let last = null;
         started();
-        for (let i = 0; i < maxRetries; i++) {
+        let silent = 0; // tunnels the server has not answered through
+        for (let i = 0; i < maxRetries;) {
           await run.pause(reconnectDelay(i));
           log.info(`Reconnect attempt ${i + 1}/${maxRetries}...`);
           try {
@@ -204,9 +206,16 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
             if (aborted(err)) { failed(err, { aborted: true }); return false; }
             last = err;
             log.warn(`Reconnect attempt ${i + 1} failed: ${err.message}`);
+            i += 1;
             continue;
           }
-          return after(run, connected);
+          // The tunnel stands, and comes back by itself once there is a network. Connected it is when the server has answered.
+          // No answer is no error: built anew (the server may have another address by now), less and less often.
+          silent += 1;
+          for (let n = 0; n < Math.min(silent, 10); n++) {
+            if (!verify || await run.step(() => verify({ auto: true }))) return after(run, connected);
+          }
+          log.warn('The tunnel is back, the VPN server does not answer yet');
         }
         failed(last, { aborted: false });
         return false;
