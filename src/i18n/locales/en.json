@@ -569,8 +569,8 @@
       "pollClosedAuto": "Poll “{{question}}” closed – {{result}}",
       "eventCancelled": "{{name}} cancelled “{{title}}”",
       "arrived": "{{name}} has arrived: {{label}}",
-      "actionRun": "{{name}}: “{{label}}” done",
-      "actionRunAs": "{{name}}: “{{label}}” done (shared by {{as}})",
+      "actionRun": "{{name}}: “{{label}}” triggered",
+      "actionRunAs": "{{name}}: “{{label}}” triggered (shared by {{as}})",
       "actionDenied": "{{name}} declined “{{label}}”",
       "unknown": "Notice",
       "disOnNet": "Changed in {{network}}: messages disappear after {{time}}",
@@ -934,6 +934,7 @@
       "waiting": "Waiting for approval",
       "state": {
         "done": "Done",
+        "allowed": "Allowed",
         "denied": "Declined",
         "expired": "Expired"
       },
@@ -942,6 +943,7 @@
       "deny": "Decline",
       "confirm": "Really run “{{label}}”?",
       "doneToast": "Done",
+      "pendingToast": "Under way",
       "failedToast": "The action did not work.",
       "sendTitle": "Send home action",
       "label": "Text in the chat",

@@ -569,8 +569,8 @@
       "pollClosedAuto": "Abstimmung „{{question}}“ beendet – {{result}}",
       "eventCancelled": "{{name}} hat „{{title}}“ abgesagt",
       "arrived": "{{name}} ist angekommen: {{label}}",
-      "actionRun": "{{name}}: „{{label}}“ ausgeführt",
-      "actionRunAs": "{{name}}: „{{label}}“ ausgeführt (freigegeben von {{as}})",
+      "actionRun": "{{name}}: „{{label}}“ ausgelöst",
+      "actionRunAs": "{{name}}: „{{label}}“ ausgelöst (freigegeben von {{as}})",
       "actionDenied": "{{name}} hat „{{label}}“ abgelehnt",
       "unknown": "Hinweis",
       "disOnNet": "In {{network}} geändert: Nachrichten verschwinden nach {{time}}",
@@ -934,6 +934,7 @@
       "waiting": "Wartet auf Freigabe",
       "state": {
         "done": "Erledigt",
+        "allowed": "Erlaubt",
         "denied": "Abgelehnt",
         "expired": "Abgelaufen"
       },
@@ -942,6 +943,7 @@
       "deny": "Ablehnen",
       "confirm": "„{{label}}“ wirklich auslösen?",
       "doneToast": "Ausgeführt",
+      "pendingToast": "Unterwegs",
       "failedToast": "Die Aktion hat nicht geklappt.",
       "sendTitle": "Haus-Aktion senden",
       "label": "Text im Chat",

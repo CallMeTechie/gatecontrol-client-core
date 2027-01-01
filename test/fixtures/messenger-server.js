@@ -820,7 +820,7 @@ async function messengerServer({ me = 7, plugin = true, tab = true, people = nul
         if (d === 'approve') { ac.state = 'done'; ac.can = { run: false, approve: false, deny: false }; }
         ac.result = { ok: true, message: 'OK' };
         changed(msg);
-        return out({ result: { ok: true, message: 'OK', state: null, error: null } });
+        return out({ result: { ok: true, message: 'OK', state: null, error: null, ...(state.pendingRuns ? { pending: true } : {}) } });
       }
       if (c === 'card' && d === 'image') {
         const img = state.cardImages.get(msg.id);
