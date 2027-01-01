@@ -429,7 +429,9 @@ class VaultService extends EventEmitter {
     return typeof this.api.scope === 'function' ? this.api.scope() : '';
   }
 
-  _req(method, p, { body, params } = {}) {
+  _req(method, p, { body, params, restore = false } = {}) {
+    // the server does not know this account (status().gone): nothing of ours goes into another one
+    if (this._state.gone && method !== 'GET' && !restore) return Promise.reject(fail('account_gone'));
     return this.api._call(method, vault.API_BASE + p, { body, params });
   }
 
@@ -1072,41 +1074,61 @@ class VaultService extends EventEmitter {
       }
       return false;
     }
-    const same = account.userKeyPw === mine.userKeyPw && account.userKeyRk === mine.userKeyRk && account.privateKeyEnc === mine.privateKeyEnc;
+    const rec = (a) => JSON.stringify([a.kdf.alg, a.kdf.m, a.kdf.t, a.kdf.p, a.kdf.salt, a.userKeyPw, a.userKeyRk, a.privateKeyEnc]);
+    const same = rec(account) === rec(mine);
     this._setState({ ...s, account, known: true, gone: null, kept: same ? s.kept || null : s.kept || mine });
     if (s.gone) this._emit();
     return true;
   }
 
   /**
-   * The server has no account (a backup from before it was made): set up again from the copy — the same record, so the
-   * same master password and recovery key, and the personal vault; its entries follow (_catchUp()), shared vaults stay
-   * to be taken over. Nothing goes out that the server did not have before.
+   * The server has no account (a backup from before it was made): set up again from the copy — the record `password` opens
+   * (never an older one than the server's last), so this master password and the recovery key stay, and the personal vault with the key known here;
+   * its entries follow (_catchUp()), shared vaults stay to be taken over.
    */
-  async restoreAccount() {
+  async restoreAccount(password) {
     await this._ensureLoaded();
     const keys = this._needKeys();
     const { account: a, gone } = this._state;
     const p = this._state.vaults.find((v) => v.kind === 'personal');
     if (gone !== 'none' || !a || !p) throw fail('exists');
-    const own = this._state.kept || a;
+    if (typeof password !== 'string' || !password) throw fail('invalid');
+    await this._ready;
+    let own = null;
+    try { own = this._anyRecord(a, (x) => { vc.wipe(vc.unlock(x, password)); return x; }, { older: true }); } catch { throw fail(this._newerThanKept(password) ? 'password_changed' : 'wrong_password'); }
+    const k = this._writeKey(p);
+    if (!k || this._trust.hold) throw fail('locked');
+    const name = this._with(p, p.keyRev, (key) => vc.decryptName(key, p.id, p.nameEnc)) || t('vault.personalName');
     const body = {
       kdf: own.kdf, userKeyPw: own.userKeyPw, userKeyRk: own.userKeyRk, publicKey: own.publicKey, privateKeyEnc: own.privateKeyEnc,
-      personal: { id: p.id, nameEnc: p.nameEnc, sealedKey: p.sealedKey },
+      personal: { id: p.id, nameEnc: vc.encryptName(k.key, p.id, name), sealedKey: vc.sealKey(k.key, keys.publicKey) },
     };
     let account;
     try {
-      account = vault.parseAccount((await this._req('POST', 'account', { body })).account);
+      account = vault.parseAccount((await this._req('POST', 'account', { body, restore: true })).account);
     } catch (err) {
       if (err && err.code === 'exists') await this.refreshAccount().catch(() => {});
       throw err;
     }
     if (this._keys !== keys) throw fail('locked');
     if (!account || !this._takeAccount(account)) throw fail('invalid_answer');
-    this._setState({ ...this._state, seq: 0, back: this._state.vaults.map((v) => v.id) });
+    // what lies in the trash goes up like the rest and then back into it
+    const trashed = [];
+    const items = new Map(this._state.items);
+    for (const i of items.values()) if (i.vaultId === p.id && i.state === 'trash') { trashed.push(i.id); items.set(i.id, { ...i, state: 'live', trashedAt: null }); }
+    this._setState({ ...this._state, items, kept: null, seq: 0, back: this._state.vaults.map((v) => v.id) });
     this._emit();
     await this.sync().catch(() => {});
+    for (const id of trashed) if (this._confirmed(p.id, id)) await this._req('POST', `items/${this._seg(id)}/trash`).catch(() => {});
+    if (trashed.length) await this.sync().catch(() => {});
     return this.status();
+  }
+
+  /** Is the account on the server still ours? Before anything that changes or deletes it. */
+  async _ours() {
+    const a = vault.parseAccountAnswer(await this._req('GET', 'account'));
+    if (!a) throw fail('invalid_answer');
+    if (!this._takeAccount(a.account)) throw fail('account_gone');
   }
 
   /** "Kopie entfernen" while the server does not know this account: everything of it on this device goes. */
@@ -1184,6 +1206,24 @@ class VaultService extends EventEmitter {
     this._emit();
   }
 
+  /** fn() on the server's record, else on the one that last opened here; `older`: only when the server's is not newer. */
+  _anyRecord(account, fn, { older = false } = {}) {
+    try {
+      return fn(account);
+    } catch (err) {
+      const { kept } = this._state;
+      if (!kept || (older && account.rev > kept.rev)) throw err;
+      return fn(kept);
+    }
+  }
+
+  /** The password was right here before the server had a newer record: changed on another device, it seems. Opens nothing. */
+  _newerThanKept(password) {
+    const { account, kept } = this._state;
+    if (!account || !kept || account.rev <= kept.rev) return false;
+    try { vc.wipe(vc.unlock(kept, password)); return true; } catch { return false; }
+  }
+
   async _accountForUnlock() {
     await this._ensureLoaded();
     if (!this._state.account) await this.refreshAccount();
@@ -1215,11 +1255,11 @@ class VaultService extends EventEmitter {
     const before = account.rev;
     try { await this.refreshAccount(); } catch { /* offline: the copy decides */ }
     account = this._state.account;
-    if (!account || account.rev === before) throw fail('wrong_password');
+    if (!account || account.rev === before) throw fail(this._newerThanKept(password) ? 'password_changed' : 'wrong_password');
     try {
       this._opened(vc.unlock(account, password));
     } catch {
-      throw fail('wrong_password');
+      throw fail(this._newerThanKept(password) ? 'password_changed' : 'wrong_password');
     }
     return this.status();
   }
@@ -1239,7 +1279,7 @@ class VaultService extends EventEmitter {
     const userKey = Uint8Array.from(buf);
     buf.fill(0);
     try {
-      this._opened(vc.keysFrom(account, userKey));
+      this._opened(this._anyRecord(account, (a) => vc.keysFrom(a, userKey)));
     } catch {
       vc.wipe(userKey);
       await this.setSettings({ remember: false }).catch(() => {});
@@ -1484,7 +1524,7 @@ class VaultService extends EventEmitter {
     }
     let keys;
     try {
-      keys = vc.keysFrom(account, userKey);
+      keys = this._anyRecord(account, (a) => vc.keysFrom(a, userKey));
     } catch {
       vc.wipe(userKey);
       this.log.warn('Vault: Windows Hello key belongs to another account, turned off');
@@ -1499,7 +1539,7 @@ class VaultService extends EventEmitter {
   async recover({ recoveryKey } = {}) {
     const account = await this._accountForUnlock();
     try {
-      this._opened(vc.unlockWithRecovery(account, recoveryKey), { recovering: true });
+      this._opened(this._anyRecord(account, (a) => vc.unlockWithRecovery(a, recoveryKey), { older: true }), { recovering: true });
     } catch (err) {
       throw fail(err && err.code === 'recovery_key' ? 'recovery_key' : 'wrong_password');
     }
@@ -1540,6 +1580,7 @@ class VaultService extends EventEmitter {
 
   async _updateAccount(make) {
     for (let i = 0; i < 2; i++) {
+      await this._ours();
       const keys = this._needKeys();
       const account = this._state.account;
       if (!account) throw fail('no_account');
@@ -1554,7 +1595,7 @@ class VaultService extends EventEmitter {
         // another device changed it meanwhile: take theirs and do it again on top
         const cur = err && err.code === 'conflict' && err.body ? vault.parseAccount(err.body.account) : null;
         if (!cur) throw err;
-        if (!this._takeAccount(cur)) throw fail('no_account');
+        if (!this._takeAccount(cur)) throw fail('account_gone');
       }
     }
     throw fail('conflict');
@@ -1565,7 +1606,9 @@ class VaultService extends EventEmitter {
     await this._ensureLoaded();
     this._needKeys();
     if (confirm !== 'DELETE') throw fail('invalid');
-    await this._req('POST', 'account/delete', { body: { confirm: 'DELETE' } });
+    await this._ours();
+    const r = await this._req('POST', 'account/delete', { body: { confirm: 'DELETE' } });
+    if (!r || r.account !== null) throw fail('invalid_answer');
     await this._wipeCopy();
     this._emit();
     return this.status();
@@ -1677,6 +1720,13 @@ class VaultService extends EventEmitter {
       const page = vault.parseSync(raw);
       if (!page) throw fail('invalid_answer');
       if (page.account && !this._takeAccount(page.account)) return false;
+      // our personal vault is not among them: is it still our account?
+      const own = this._state.vaults.find((v) => v.kind === 'personal');
+      if (own && !page.vaults.some((v) => v.id === own.id)) {
+        const a = vault.parseAccountAnswer(await this._req('GET', 'account'));
+        if (!a) throw fail('invalid_answer');
+        if (!this._takeAccount(a.account)) return false;
+      }
       // an older state than before (a backup brought back): _catchUp(), once unlocked
       const gens = new Map(page.vaults.map((v) => [v.id, v.keyRev]));
       const back = (page.epoch && this._state.epoch && page.epoch !== this._state.epoch) || page.seq < this._state.seq || this._state.vaults.some((v) => v.kind === 'shared' && gens.get(v.id) < v.keyRev);
@@ -2329,7 +2379,8 @@ class VaultService extends EventEmitter {
     const v = this._vault(vaultId);
     if (!v) throw fail('not_found');
     if (v.kind === 'personal') throw fail('forbidden');
-    await this._req('DELETE', `vaults/${this._seg(vaultId)}`);
+    const r = await this._req('DELETE', `vaults/${this._seg(vaultId)}`);
+    if (!r || r.removed !== vaultId) throw fail('invalid_answer'); // (a page in between is no answer)
     this._dropVault(vaultId);
   }
 
@@ -2394,7 +2445,9 @@ class VaultService extends EventEmitter {
     this._needKeys();
     if (!Number.isSafeInteger(userId) || userId <= 0) throw fail('invalid');
     const r = await this._req('DELETE', `vaults/${this._seg(vaultId)}/members/${userId}`);
+    if (!r || typeof r !== 'object' || !Object.prototype.hasOwnProperty.call(r, 'vault')) throw fail('invalid_answer');
     const nv = r.vault ? vault.parseVault(r.vault) : null;
+    if (r.vault && !nv) throw fail('invalid_answer');
     let view = null;
     if (!nv || userId === this._myUserId()) this._dropVault(vaultId);
     else view = this._applyVault(nv);

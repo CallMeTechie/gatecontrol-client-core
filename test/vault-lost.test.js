@@ -96,9 +96,7 @@ async function lostFamily({ plugin = true } = {}) {
   await marc.sync();
   srv.offline = false;
   const restore = () => {
-    if (!plugin) srv.seq += 1000;
-    const seq = plugin ? backup.seq : srv.seq;
-    Object.assign(srv, structuredClone(backup), { seq }, plugin ? { epoch: 'b' } : {});
+    Object.assign(srv, structuredClone(backup), plugin ? { epoch: 'b' } : {});
   };
   return { srv, anna, marc, fam, item, restore };
 }
@@ -106,7 +104,7 @@ const ALL = ['Bank=Geheim-123!', 'Neu=Ungesendet-2', 'Router=Ungesendet-1'];
 
 describe('Vault: a vault the server does not list any more', () => {
   for (const plugin of [true, false]) {
-    it(`stays here to read, also after a restart (${plugin ? 'the server says what ended' : 'an earlier plugin, nothing else to tell'})`, async () => {
+    it(`stays here to read, also after a restart (${plugin ? 'the server says what ended' : 'an earlier plugin, its counter went back'})`, async () => {
       const { srv, marc, fam, item, restore } = await lostFamily({ plugin });
       restore();
       await marc.sync();
@@ -332,6 +330,16 @@ describe('Vault: a vault that ended for the person', () => {
     assert.equal((await view(marc, fam)).lost.ended, false);
   });
 
+  it('an earlier plugin that does not say: gone as before, only what was never sent stays', async () => {
+    const { srv, anna, marc, fam } = await lostFamily({ plugin: false });
+    const tablet = await open(device(srv, 3, 'tablet'));
+    await anna.removeMember(fam, 3);
+    await tablet.sync();
+    assert.equal(await view(tablet, fam), undefined);
+    await marc.sync();
+    assert.deepEqual([(await view(marc, fam)).lost, await passwords(marc, fam)], [{ ended: true, unsent: 2, taking: false }, ['Neu=Ungesendet-2', 'Router=Ungesendet-1']]);
+  });
+
   it('a vault left or deleted here asks nothing', async () => {
     const { anna, fam } = await lostFamily();
     await anna.deleteVault(fam);
@@ -375,13 +383,13 @@ describe('Vault: the server does not know the account any more', () => {
     drop();
     await marc.sync().catch(() => {});
     await marc.save({ vaultId: pid, data: login('Wartet', 'Eigen-3') });
-    await marc.restoreAccount();
+    await marc.restoreAccount(PW);
     for (let i = 0; i < 2; i++) await marc.sync();
     assert.deepEqual([marc.status().gone, marc.status().pending], [null, 0]);
     const other = await open(device(srv, 3, 'handy'));
     assert.deepEqual(await passwords(other, pid), ['Danach=Eigen-2', 'Eigenes=Eigen-1', 'Wartet=Eigen-3']);
     assert.ok((await view(marc, fam)).lost);
-    await assert.rejects(marc.restoreAccount(), code('exists'));
+    await assert.rejects(marc.restoreAccount(PW), code('exists'));
   });
 
   it('it is there again: everything goes on', async () => {
@@ -406,7 +414,7 @@ describe('Vault: the server does not know the account any more', () => {
     await tablet.sync();
     for (let i = 0; i < 2; i++) await marc.sync().catch(() => {});
     assert.equal(marc.status().gone, 'other');
-    await assert.rejects(marc.restoreAccount(), code('exists'));
+    await assert.rejects(marc.restoreAccount(PW), code('exists'));
     await marc.flush();
     marc.lock();
     const s = device(srv, 3, 'marc', marc.dir);
@@ -453,6 +461,45 @@ describe('Vault: the server does not know the account any more', () => {
     await s.unlock({ password: PW });
     assert.deepEqual(await titles(s, personal(s)), ['Eigenes']);
     await assert.rejects(s.unlock({ password: 'falsch-falsch-1' }), code('wrong_password'));
+  });
+
+  it('a refusal that is none of the plugin (a blocked address, a maintenance page) is a disturbance, nothing else', async () => {
+    for (const err of [{ status: 403, code: 'http_403' }, { status: 403, code: 'forbidden' }, { status: 403 }, { status: 503, code: 'http_503' }, { page: '<html>' }, { page: { ok: false } }, { page: {} }]) {
+      const { srv, marc, fam, item } = await lostFamily();
+      const pid = personal(marc);
+      const real = marc._req;
+      marc._req = async () => { if (err.page) return err.page; throw Object.assign(new Error('x'), err); };
+      for (const what of ['sync', 'refreshAccount', 'sync']) await marc[what]().catch(() => {});
+      await assert.rejects(marc.deleteAccount({ confirm: 'DELETE' }));
+      await assert.rejects(marc.deleteVault(fam));
+      await assert.rejects(marc.removeMember(fam, 3));
+      const s0 = marc.status();
+      assert.deepEqual([s0.account, s0.gone, s0.pending, (await view(marc, fam)).lost], ['ready', null, 2, null], JSON.stringify(err));
+      assert.deepEqual(await passwords(marc, fam), ALL);
+      marc._req = real;
+      for (let i = 0; i < 2; i++) await marc.sync();
+      assert.equal(marc.status().pending, 0);
+      assert.ok(srv.items.get(item).rev > 1);
+      assert.ok(await view(marc, pid));
+    }
+  });
+
+  it('a password changed on another device: the old one neither opens nor sets up again', async () => {
+    const { srv, marc, drop } = await lostAccount();
+    const tablet = await open(device(srv, 3, 'tablet'));
+    const NEW = 'Neues-Passwort-Kanu-3';
+    await tablet.changePassword({ current: PW, password: NEW });
+    await marc.sync();
+    drop();
+    await marc.sync().catch(() => {});
+    await assert.rejects(marc.restoreAccount(PW), code('password_changed'));
+    await marc.flush();
+    marc.lock();
+    await assert.rejects(marc.unlock({ password: PW }), code('password_changed'));
+    await assert.rejects(marc.unlock({ password: 'falsch-falsch-1' }), code('wrong_password'));
+    await marc.unlock({ password: NEW });
+    await marc.restoreAccount(NEW);
+    assert.equal(marc.status().gone, null);
   });
 
   it('the copy goes when the person says so', async () => {

@@ -44,7 +44,7 @@
  *   vault:removeMember     ({ vaultId, userId }) → { ok, vault }   (vault null after leaving)
  *   vault:keyCheck         ({ vaultId }) → { ok, check: null | 'key' | 'members', code, denied, members: [{ userId, name, safetyNumber, changed }] }
  *   vault:export:encrypted ({ password }) → { ok, path, count }   every entry as an encrypted file (Save dialog); vault:import:parse takes it with { password }
- *   vault:account:restore  () → { ok, status }   status().gone 'none': the account set up again from the copy (same password)
+ *   vault:account:restore  ({ password }) → { ok, status }   status().gone 'none': the account set up again from the copy, this master password stays
  *   vault:account:drop-copy ({ confirmed: true }) → { ok, status }   status().gone: the copy on this device goes
  *   vault:lost:take        ({ vaultId }) → { ok, vaultId }   a vault the server does not list any more (vaults()[].lost): its entries into a new one
  *   vault:lost:remove      ({ vaultId, confirmed: true }) → { ok }   its copy here goes
@@ -234,7 +234,7 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
   handle('vault:renameVault', wrap(async (a) => (vault.isId(a.id) && name(a.name) ? { vault: await s.renameVault(a.id, a.name) } : invalid())));
   handle('vault:deleteVault', wrap(async (a) => (vault.isId(a.id) ? s.deleteVault(a.id) : invalid())));
   handle('vault:export:encrypted', wrap(async (a) => (typeof a.password === 'string' && a.password && a.password.length <= 1024 ? s.exportEncrypted(a.password) : invalid())));
-  handle('vault:account:restore', wrap(async () => ({ status: await s.restoreAccount() })));
+  handle('vault:account:restore', wrap(async (a) => (typeof a.password === 'string' && a.password && a.password.length <= 1024 ? { status: await s.restoreAccount(a.password) } : invalid())));
   handle('vault:account:drop-copy', wrap(async (a) => (a.confirmed === true ? { status: await s.dropCopy({ confirm: true }) } : invalid())));
   handle('vault:lost:take', wrap(async (a) => (vault.isId(a.vaultId) ? s.takeLost(a.vaultId) : invalid())));
   handle('vault:lost:remove', wrap(async (a) => (vault.isId(a.vaultId) && a.confirmed === true ? s.removeLost(a.vaultId) : invalid())));

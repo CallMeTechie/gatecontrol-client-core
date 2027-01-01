@@ -309,9 +309,11 @@ function mergePage(state, page, nowMs) {
   // a vault the server does not list any more: what is here stays (`lost`), unless the server says that it ended — then
   // only what this device never sent, until the person has seen it
   const over = new Set((page.ended || []).map(vaultMark));
-  const isOver = (v) => !!v.created && sure.includes(vaultMark(v)) && over.has(vaultMark(v));
+  // a plugin before 1.8.2 does not say what ended: then a vault counts as missing only after a backup that shows (`back`)
+  const says = page.ended !== null && page.ended !== undefined ? true : page.vaults.some((v) => v.created);
+  const isOver = (v) => (says ? !!v.created && sure.includes(vaultMark(v)) && over.has(vaultMark(v)) : !(state.back || []).includes(v.id));
   const lost = (state.lost || []).filter((l) => !vaultIds.has(l.vault.id))
-    .map((l) => (isOver(l.vault) && !l.ended ? { ...l, items: [], ended: true } : l)).filter((l) => l.items.length || l.outbox.length);
+    .map((l) => (says && isOver(l.vault) && !l.ended ? { ...l, items: [], ended: true } : l)).filter((l) => l.items.length || l.outbox.length);
   for (const v of state.vaults) {
     if (vaultIds.has(v.id)) continue;
     const end = isOver(v);
