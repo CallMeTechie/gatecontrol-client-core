@@ -732,14 +732,22 @@ function searchChoice(v) {
   return { words: arr(o.words).map((g) => list(g, 8)).filter((g) => g.length).slice(0, 4), from: list(o.from, 8) };
 }
 
+// the plugin sends up to 420 characters, its own „…“ included: the end of a quote may be the „not“ in it
+const ANSWER_QUOTE_MAX = 450;
+/** One line of at most `max` characters; what had to be cut says so — never a sentence that only looks finished. */
+function said(v, max) {
+  const s = line(v, 5000);
+  return s && s.length > max ? `${s.slice(0, max - 2).replace(/[\uD800-\uDBFF]$/, '').trimEnd()} …` : s;
+}
+
 /**
  * POST search/answer → { answer: [{ text, source: message id, quote }] | null, dropped, sent, recipients }. Only mails that were
  * asked about count as a source.
  */
 function normalizeAnswer(v, ids) {
   const o = obj(v) || {};
-  const answer = arr(o.answer).map(obj).filter((x) => x && line(x.text, 500) && line(x.quote, 400) && ids.includes(posId(x.source))).slice(0, 6)
-    .map((x) => ({ text: line(x.text, 500), source: posId(x.source), quote: line(x.quote, 400) }));
+  const answer = arr(o.answer).map(obj).map((x) => x && { text: said(x.text, 500), source: posId(x.source), quote: said(x.quote, ANSWER_QUOTE_MAX) })
+    .filter((x) => x && x.text && x.quote && ids.includes(x.source)).slice(0, 6);
   return { answer: answer.length ? answer : null, dropped: count(o.dropped) || 0, sent: count(o.sent) || ids.length, recipients: aiRecipients(o.recipients) };
 }
 
