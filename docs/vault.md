@@ -558,7 +558,8 @@ Older keys stay known, so a save made before a key change goes out after a lock,
 before. Is the server's state older than the copy (`epoch` of the sync changed, or its counter or a key generation went
 back), `_catchUp()` takes the server's entries, sends entries it does not have and keeps different ones as a copy
 "(Konflikt)" — once, also with several devices. An unsent change of this device goes first, on top of the server's entry
-or as a new one.
+or as a new one. As long as a question about a vault's key is open (or the record is not readable), its entries here
+stay as they are and nothing of it is sent (`back` in the copy: the vaults still to be compared).
 
 Drive's vault folders and Tresor notebooks (`services/drive-vault.js` "known keys", DPAPI, prints of the keys only) follow
 the same rules: a wrap that follows the key before (`wrapNext`, `follows`), `keyCheck` / `confirmKey`, error

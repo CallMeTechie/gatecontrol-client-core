@@ -453,6 +453,52 @@ describe('Vault: older keys stay on the device', () => {
     });
   }
 
+  for (const why of ['the record is gone', 'the record is not readable for a while', 'a key not confirmed yet']) {
+    it(`a backup while ${why}: what is here stays until the question is answered`, async () => {
+      const { srv, anna, fam, item } = await family();
+      srv.epoch = 'a';
+      const first = anna._open(srv.vaults.get(fam).members.get(2).sealedKey);
+      const key = vc.newVaultKey();
+      if (why.startsWith('a key')) olderChange(srv, fam, key);
+      await anna.sync();
+      const backup = copyOf(srv);
+      const later = (k) => { // another device saves, this one reads it
+        const it = srv.items.get(item);
+        const was = vc.decryptItem(opens(k, it) ? k : first, it);
+        const data = { ...was, fields: { ...was.fields, password: 'Neuer-1' } };
+        srv.items.set(item, { ...it, rev: it.rev + 1, keyRev: srv.vaults.get(fam).pendingKeyRev || it.keyRev, blob: vc.encryptItem(k, { vaultId: fam, itemId: item, rev: it.rev + 1 }, data), seq: ++srv.seq });
+      };
+      later(why.startsWith('a key') ? key : first);
+      await anna.sync();
+      srv.offline = true;
+      const unsent = await anna.save({ vaultId: fam, data: login('Ungesendet', 'Neuer-2') });
+      await anna.flush();
+      anna.lock();
+      srv.offline = false;
+      Object.assign(srv, structuredClone(backup), { epoch: 'b' });
+      const file = path.join(anna.dir, fs.readdirSync(anna.dir).find((f) => f.startsWith('known-')));
+      const text = fs.readFileSync(file, 'utf8');
+      if (!why.startsWith('a key')) fs.rmSync(file);
+      if (why.includes('for a while')) fs.mkdirSync(file);
+      const s = await open(device(srv, 2, 'pc', anna.dir));
+      for (let i = 0; i < 3; i++) await s.sync();
+      assert.equal((await s.entry(item)).data.fields.password, 'Neuer-1');
+      if (why.includes('for a while')) {
+        await assert.rejects(s.createVault('Neu'), code('locked'));
+        fs.rmdirSync(file);
+        fs.writeFileSync(file, text);
+      } else {
+        await s.confirmKeys(fam, { code: (await s.keyCheck(fam)).code });
+      }
+      for (let i = 0; i < 3; i++) await s.sync();
+      const all = (await s.entries({ vaultId: fam })).entries;
+      const passwords = await Promise.all(all.map(async (e) => (await s.entry(e.id)).data.fields.password));
+      for (const p of ['Neuer-1', 'Neuer-2']) assert.ok(passwords.includes(p), p);
+      assert.ok(srv.items.has(unsent.id));
+      assert.equal(s.status().pending, 0);
+    });
+  }
+
   it('a change of an entry deleted elsewhere is not kept for ever', async () => {
     const { srv, anna, marc, fam, item } = await family();
     srv.offline = true;

@@ -289,8 +289,11 @@ function mergePage(state, page, nowMs) {
   const items = new Map();
   for (const [id, it] of state.items) if (vaultIds.has(it.vaultId)) items.set(id, it);
   const purged = new Set();
+  const back = (state.back || []).filter((id) => vaultIds.has(id));
   for (const i of page.items) {
     const cur = items.get(i.id);
+    // (still to be compared with an older server, _catchUp(): what is here stays as it is)
+    if (cur && back.includes(cur.vaultId)) continue;
     if (cur && (i.seq < cur.seq || (i.state !== 'purged' && i.rev < cur.rev))) continue;
     if (i.state === 'purged') {
       items.delete(i.id);
@@ -308,6 +311,7 @@ function mergePage(state, page, nowMs) {
     outbox: state.outbox.filter((o) => vaultIds.has(o.vaultId) && !purged.has(o.id)),
     lastSyncMs: nowMs,
     fresh,
+    back,
     epoch: page.epoch || state.epoch || null,
   };
 }
@@ -332,7 +336,7 @@ function stateToJson(state, owner) {
     items: [...state.items.values()],
     outbox: state.outbox,
     fresh: state.fresh || [],
-    back: state.back === true,
+    back: state.back || [],
     hadKeys: state.hadKeys === true,
     before: state.before || null,
     epoch: state.epoch || null,
@@ -353,7 +357,8 @@ function stateFromJson(o, owner) {
     outbox: Array.isArray(o.outbox) ? o.outbox.map(parseSaveItem).filter(Boolean) : [],
     lastSyncMs: long(o, 'lastSyncMs') || 0,
     fresh: Array.isArray(o.fresh) ? o.fresh.filter(isId) : [],
-    back: o.back === true,
+    // vaults whose entries are still to be compared with a server brought back from a backup
+    back: (Array.isArray(o.back) ? o.back : []).filter(isId),
     // known keys (vault-trust.js): made on this device before; `before`: the vaults as an earlier version left them
     hadKeys: o.hadKeys === true,
     before: o.hadKeys === true ? null : (Array.isArray(o.before) ? o.before : Array.isArray(o.vaults) ? o.vaults : []).map(parseVault).filter(Boolean),
