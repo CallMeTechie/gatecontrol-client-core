@@ -1090,6 +1090,11 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       yesterday:     (area) => ipcRenderer.invoke('notes:yesterday', { area: area || null }),
       // { action: 'done' | 'today' | 'move', to?, ids?, area? } — every task of the card (or `ids`) at once
       decideYesterday: (input) => ipcRenderer.invoke('notes:yesterday:decide', { ...(input || {}) }),
+      // changes the server did not take (made without a connection): kept until „Erneut senden“ or „Verwerfen“
+      refused:       () => ipcRenderer.invoke('notes:refused:list'),
+      retryRefused:  () => ipcRenderer.invoke('notes:refused:retry'),
+      discardRefused: () => ipcRenderer.invoke('notes:refused:discard'),
+      onRefused:     (cb) => subscribe('notes:refused', cb),
       // shopping lists of the hub (plugin 1.4.0, feature `shoppingLists`): every list with its items; operations
       // ({ op: 'item_check', id, checked } …, new rows get their id in the main process) are queued and sent in order
       shopping:      (opts) => ipcRenderer.invoke('notes:shopping', { full: !!(opts && opts.full) }),

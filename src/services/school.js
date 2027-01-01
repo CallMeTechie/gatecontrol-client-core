@@ -37,6 +37,7 @@ const { PLUGINS_PATH } = require('../utils/messenger');
 const school = require('../utils/school');
 const { savedOf } = require('../utils/drive');
 const { sharedCheck } = require('../utils/account-job');
+const Kind = require('../utils/answer-kind');
 
 const { MessengerError } = MessengerApi;
 
@@ -171,7 +172,7 @@ class SchoolService extends EventEmitter {
       if (err && err.status === 404) {
         this._retry = 0;
         this._setState({ state: 'unavailable', reason: 'unsupported', version: null, checkedAt: this.now() });
-      } else if (err && (err.status === 401 || err.status === 403)) {
+      } else if (Kind.isRefusal(err)) {
         this._setState({ state: 'unavailable', reason: err.status === 401 ? 'auth' : 'forbidden', version: null, checkedAt: this.now() });
       } else if (err && err.code === 'not_configured') {
         this._setState({ state: 'unavailable', reason: 'not_configured', version: null, checkedAt: this.now() });
@@ -179,7 +180,7 @@ class SchoolService extends EventEmitter {
         // Network / 5xx: keep "available" (the page stays, answers come from the cache).
         const keep = this._state.state === 'available';
         this._setState({ ...this._state, state: keep ? 'available' : 'error', reason: (err && err.code) || 'network', checkedAt: this.now() });
-        next = Math.min(this.timing.retryMaxMs, this.timing.retryMinMs * (2 ** this._retry));
+        next = Kind.retryMs(this.timing, this._retry, err);
         this._retry = Math.min(this._retry + 1, 10);
       }
     }

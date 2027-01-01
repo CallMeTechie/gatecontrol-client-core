@@ -43,7 +43,10 @@
  *   notes:job ({ id }) · notes:mstodo:links · notes:mstodo:unlink ({ id })
  *   notes:dsnote:pick · notes:dsnote:import ({ password?, area }) · notes:dsnote:cancel
  *
- * Events to the main window: notes:state, notes:changed, notes:vault, notes:vault-lock, notes:import.
+ *   notes:refused:list · notes:refused:retry · notes:refused:discard → { count, shop: [{ op, code, at }], events: [{ op, code, at }] }
+ *   (changes made without a connection that the server then did not take: kept until the person decides)
+ *
+ * Events to the main window: notes:state, notes:changed, notes:vault, notes:vault-lock, notes:import, notes:refused (the same).
  */
 
 const crypto = require('crypto');
@@ -56,6 +59,7 @@ const NOTES_EVENTS = {
   vault: 'notes:vault',
   vaultLock: 'notes:vault-lock',
   import: 'notes:import',
+  refused: 'notes:refused',
 };
 
 function fail(err) {
@@ -196,6 +200,9 @@ function registerNotesHandlers(handle, { notes: s, getMainWindow, log }) {
   on('notes:yesterday', async (a) => (a.area == null || N.areaOf(a.area) ? s.yesterday({ area: a.area || undefined }) : invalid('area')));
   on('notes:yesterday:decide', async (a) => { const b = N.yesterdayArg(a); return b ? s.decideYesterday(b) : invalid('action'); });
   // shopping lists (plugin 1.4.0): the ids of new lists and items are made here, never by the server
+  on('notes:refused:list', async () => ({ ok: true, ...s.refused() }));
+  on('notes:refused:retry', async () => s.retryRefused());
+  on('notes:refused:discard', async () => s.discardRefused());
   on('notes:shopping', async (a) => s.shopping({ full: a.full === true }));
   on('notes:shopping:ops', async (a) => { const ops = N.shopOps(a.ops, () => crypto.randomUUID()); return ops ? s.shoppingOps(ops) : invalid('ops'); });
   on('notes:shopping:family', async (a) => (N.shopIdOf(a.id) && typeof a.on === 'boolean' ? s.shoppingFamily(a.id, a.on) : invalid('id')));

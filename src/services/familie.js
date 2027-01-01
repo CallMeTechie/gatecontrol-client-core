@@ -43,6 +43,7 @@ const MessengerApi = require('./messenger-api');
 const { PLUGINS_PATH, posInt } = require('../utils/messenger');
 const familie = require('../utils/familie');
 const { sharedCheck } = require('../utils/account-job');
+const Kind = require('../utils/answer-kind');
 
 const { MessengerError } = MessengerApi;
 
@@ -179,7 +180,7 @@ class FamilieService extends EventEmitter {
         } catch (err) {
           if (err && err.code === 'server_changed') throw err;
           // Not in a family (403 not_member) or a plugin without the app API (404): no page, no error.
-          if (err && err.status === 403) refused = err.code === 'not_member' ? 'not_member' : 'forbidden';
+          if (Kind.isRefusal(err) && err.status === 403) refused = err.code === 'not_member' ? 'not_member' : 'forbidden';
           else if (err && err.status === 404) refused = 'unsupported';
           else throw err;
         }
@@ -193,7 +194,7 @@ class FamilieService extends EventEmitter {
       if (err && err.status === 404) {
         this._retry = 0;
         gone('unsupported');
-      } else if (err && (err.status === 401 || err.status === 403)) {
+      } else if (Kind.isRefusal(err)) {
         gone(err.status === 401 ? 'auth' : 'forbidden');
       } else if (err && err.code === 'not_configured') {
         gone('not_configured');
@@ -201,7 +202,7 @@ class FamilieService extends EventEmitter {
         // Network / 5xx: keep "available" (the page stays, answers come from the cache).
         const keep = this._state.state === 'available';
         this._setState({ ...this._state, state: keep ? 'available' : 'error', reason: (err && err.code) || 'network', checkedAt: this.now() });
-        next = Math.min(this.timing.retryMaxMs, this.timing.retryMinMs * (2 ** this._retry));
+        next = Kind.retryMs(this.timing, this._retry, err);
         this._retry = Math.min(this._retry + 1, 10);
       }
     }

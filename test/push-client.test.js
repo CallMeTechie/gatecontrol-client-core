@@ -277,15 +277,16 @@ describe('PushClient reconnect and errors', () => {
   });
 
   for (const [status, code] of [[401, 'unauthorized'], [403, 'token_required'], [403, 'scope_required'], [403, 'machine_mismatch']]) {
-    it(`${status} ${code} stops until restart()`, async () => {
+    it(`${status} ${code}: not again before an hour, or restart()`, async () => {
       let n0 = 0;
       const srv = await pushServer((req, res, n) => { n0 = n; return n === 0 ? json(res, status, { ok: false, error: code }) : sse(res, [ev('hello', HELLO)]); });
-      const { client } = makeClient(srv.url);
+      const { client } = makeClient(srv.url, { timing: { disabledRetryMs: 3600000 } });
       client.start();
       await waitFor(() => client.status().state === 'error');
       assert.equal(client.status().reason, 'auth');
       assert.equal(client.status().code, code);
-      assert.equal(client.status().retryAt, null);
+      const wait = Date.parse(client.status().retryAt) - Date.now();
+      assert.ok(wait > 3500000 && wait <= 3600000, String(wait));
       client.networkChanged();
       await sleep(150);
       assert.equal(srv.requests.length, 1);
@@ -294,6 +295,34 @@ describe('PushClient reconnect and errors', () => {
       assert.equal(n0, 1);
     });
   }
+
+  for (const [what, status, body, headers] of [
+    ['a page of text', 403, 'Forbidden', { 'Content-Type': 'text/plain' }], ['a sign-in page', 401, '<html>', { 'Content-Type': 'text/html' }],
+    ['JSON of somebody else', 403, '{"blocked":true}', { 'Content-Type': 'application/json' }],
+    ['the block of the address', 503, '{"ok":false,"error":"address_blocked","code":"address_blocked"}', { 'Content-Type': 'application/json', 'X-Gc-Block': '1' }],
+  ]) {
+    it(`${status}, ${what}: it passes, and the stream comes back by itself`, async () => {
+      const srv = await pushServer((req, res, n) => { if (n > 2) { sse(res, [ev('hello', HELLO)]); return; } res.writeHead(status, headers); res.end(body); });
+      const { client } = makeClient(srv.url, { timing: { blockedMinMs: 40 } });
+      client.start();
+      await waitFor(() => client.status().state === 'error');
+      assert.equal(client.status().reason, 'blocked');
+      await waitFor(() => client.status().state === 'connected');
+      assert.equal(srv.requests.length, 4);
+    });
+  }
+
+  it('a blocked address: not within the first minute, after Retry-After, and never later than an hour', async () => {
+    for (const [after, from, to] of [[null, 60, 90], ['300', 300, 330], ['86400', 3600, 3630], ['x', 60, 90]]) {
+      const srv = await pushServer((req, res) => json(res, 503, { ok: false, code: 'address_blocked', error: 'address_blocked' }, after ? { 'Retry-After': after } : {}));
+      const { client } = makeClient(srv.url, { timing: { blockedMinMs: 60000 } });
+      client.start();
+      await waitFor(() => client.status().state === 'error');
+      const s = (Date.parse(client.status().retryAt) - Date.now()) / 1000;
+      assert.ok(s > from - 2 && s <= to, `${after}: ${s}`);
+      client.stop();
+    }
+  });
 
   it('429 waits at least the rate-limit window (or Retry-After when longer)', async () => {
     const srv = await pushServer((req, res, n) => (n === 0 ? json(res, 429, { ok: false, error: 'rate_limited' }, { 'Retry-After': '1' }) : sse(res, [ev('hello', HELLO)])));

@@ -42,6 +42,7 @@ const EventEmitter = require('events');
 const MessengerApi = require('./messenger-api');
 const dns = require('../utils/dns-protect');
 const { sharedCheck } = require('../utils/account-job');
+const Kind = require('../utils/answer-kind');
 
 const { MessengerError } = MessengerApi;
 
@@ -254,14 +255,14 @@ class DnsProtectService extends EventEmitter {
     } catch (err) {
       if (err && err.code === 'server_changed') throw err;
       const e = err instanceof MessengerError ? err : MessengerApi.toMessengerError(err);
-      if (e.status === 401 || e.status === 403) none('auth');
+      if (Kind.isRefusal(e)) none('auth');
       else if (e.code === 'not_configured') none('not_configured');
       else if (e.status === 404) none('old_server');
       else {
         // Network / 5xx: keep what is shown (the card stays, with the last answer).
         const keep = this._avail.state === 'available';
         this._avail = { ...this._avail, state: keep ? 'available' : 'error', reason: e.code || 'network', checkedAt: at };
-        next = Math.min(this.timing.retryMaxMs, this.timing.retryMinMs * (2 ** this._retry));
+        next = Kind.retryMs(this.timing, this._retry, err);
         this._retry = Math.min(this._retry + 1, 10);
       }
     }

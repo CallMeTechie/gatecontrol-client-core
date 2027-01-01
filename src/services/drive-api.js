@@ -104,6 +104,7 @@ const path = require('path');
 const axios = require('axios');
 const MessengerApi = require('./messenger-api');
 const { knowInstallation } = require('../utils/account-job');
+const Kind = require('../utils/answer-kind');
 const GateDropApi = require('./gatedrop-api');
 const drive = require('../utils/drive');
 const OV = require('../utils/drive-overview');
@@ -358,7 +359,7 @@ class DriveApi {
    */
   async isPlace(id, was) {
     let n;
-    try { n = await this.node(id); } catch (err) { if (err && (err.status === 404 || err.status === 403)) return false; throw err; }
+    try { n = await this.node(id); } catch (err) { if (err && (err.status === 404 || Kind.isRefusal(err))) return false; throw err; }
     if (!n.isDir || n.deleted || n.encrypted || !was || !was.areaId || n.areaId !== was.areaId) return false;
     const a = (await this.areas()).areas.find((x) => x.id === n.areaId);
     if (!a) return false;
