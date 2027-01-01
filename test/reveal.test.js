@@ -84,6 +84,11 @@ describe('explorerShell: files, folders and links through the desktop of the per
     shell.showItemInFolder('C:\\a.txt');
     await new Promise((r) => setImmediate(r));
     assert.deepEqual([errors, electron.calls], [['no_desktop', 'no_desktop', 'no_desktop'], []]);
+    const done = [];
+    const fine = make({ open: async () => {}, onOpened: (f) => done.push(f) });
+    await fine.shell.openPath('C:\\a.txt');
+    await make({ open: async () => { throw new Error('x'); }, onOpened: (f) => done.push(f) }).shell.openPath('C:\\a.txt');
+    assert.deepEqual(done, ['C:\\a.txt'], 'only what was opened');
     const one = make({ open: async () => { throw Object.assign(new Error('x'), { code: 'failed' }); }, onError: (e) => errors.push(e.code) });
     errors.length = 0;
     await one.shell.openPath('C:\\a.txt');

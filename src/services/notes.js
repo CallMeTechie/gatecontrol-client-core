@@ -72,7 +72,7 @@ const Ev = require('../utils/notes-events');
 const { guessMime } = require('../utils/gatedrop');
 const { safeFileName } = require('../utils/messenger');
 const { unsafeToOpen, visibleName, openForeign, markInternet, markedStream, fileStream, closed } = require('../utils/foreign-file');
-const { OpenedCopies, vaultPlace } = require('../utils/opened-copies');
+const { OpenedCopies, vaultPlace, tempDirs } = require('../utils/opened-copies');
 const { clearOldCopies } = require('./notes-old-copies');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
@@ -80,6 +80,7 @@ const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 const { MessengerError: NotesError } = MessengerApi;
 const NV = NotesVault.crypto;
 const OLD_COPIES_KEY = 'notesOldCopiesDone';
+const ALL_DIRS = 2;
 
 const DEFAULT_TIMING = {
   recheckMs: 30 * 60 * 1000,
@@ -115,6 +116,7 @@ class NotesService extends EventEmitter {
    * @param {object} [opts.dialog] - Electron dialog (pick files and the .nsx export, "Speichern unter")
    * @param {() => object} [opts.getMainWindow]
    * @param {() => string} [opts.tempDir] - opened attachments and the import's uploads (%TEMP%\gatecontrol-notizen)
+   * @param {() => string[]} [opts.oldTempDirs] - where versions before had them
    * @param {(o: { make: boolean }) => string|null} [opts.vaultDir] - folder for those of a Tresor, only the app may change it
    *   (utils/admin-dir.js personDir); without one it is the temp folder
    * @param {() => string} [opts.getLang]
@@ -129,7 +131,7 @@ class NotesService extends EventEmitter {
    * @param {() => number} [opts.now]
    */
   constructor({
-    apiClient, log, api = null, store = null, protect = null, shell = null, dialog = null, getMainWindow = null, tempDir = null, vaultDir = null,
+    apiClient, log, api = null, store = null, protect = null, shell = null, dialog = null, getMainWindow = null, tempDir = null, oldTempDirs = null, vaultDir = null,
     getLang = null, deviceName = null, pushClient = null, notificationCenter = null, consent, powerMonitor = null, ocr = null,
     dialogPath = null, timing = {}, now = Date.now,
   } = {}) {
@@ -151,6 +153,7 @@ class NotesService extends EventEmitter {
 
     // the decrypted copies of a Tresor's attachments; the ordinary ones lie beside them and stay
     this.vaultDir = typeof vaultDir === 'function' ? vaultDir : null;
+    this.oldTempDirs = typeof oldTempDirs === 'function' ? oldTempDirs : null;
     this.vaultCopies = new OpenedCopies({ place: vaultPlace(this, 'notizen') });
     this._vaultLocks = 0; // how often they were locked: what was under way before ends
     this._oldCopies = null; // looking through what versions before left (_clearOldCopies)
@@ -1331,11 +1334,15 @@ class NotesService extends EventEmitter {
 
   /** Once: what versions before left of Tresor attachments (notes-old-copies.js), until every one of them was answered. */
   _clearOldCopies() {
-    if (!this.store || this.store.get(OLD_COPIES_KEY) === true) return Promise.resolve();
+    const dirs = tempDirs(this);
+    const done = this.store ? this.store.get(OLD_COPIES_KEY) : ALL_DIRS;
+    // true: only the folder of that time was looked through, which need not be the one with the old copies
+    if (done === ALL_DIRS || (done === true && dirs.length === 1)) return Promise.resolve();
     this._oldCopies = this._oldCopies || (async () => {
       const locks = this._vaultLocks;
-      const r = await clearOldCopies({
-        dir: this.tempDir(),
+      const r = { removed: 0, left: 0, open: 0, dir: null };
+      const look = (dir) => clearOldCopies({
+        dir,
         attachment: (id) => this.api.attachment(id),
         vaults: async () => {
           const out = [];
@@ -1347,10 +1354,15 @@ class NotesService extends EventEmitter {
         cipherSize: (size) => NV.cipherSize(size),
         fileName: (name) => safeFileName(name || 'Anhang', 'Anhang'),
       });
+      for (const dir of dirs) {
+        const one = await look(dir);
+        for (const k of ['removed', 'left', 'open']) r[k] += one[k];
+        if (one.left > 0) r.dir = r.dir || dir;
+      }
       if (r.removed + r.left + r.open > 0) this.log.info(`Notes, opened attachments of versions before: ${r.removed} removed, ${r.left} cannot be assigned, ${r.open} not answered yet`);
       if (r.open > 0) return;
-      this.store.set(OLD_COPIES_KEY, true);
-      if (r.left > 0) this.emit('oldCopies', { count: r.left, dir: this.tempDir() });
+      this.store.set(OLD_COPIES_KEY, dirs.length > 1 ? ALL_DIRS : true);
+      if (r.left > 0) this.emit('oldCopies', { count: r.left, dir: r.dir });
     })().finally(() => { this._oldCopies = null; });
     return this._oldCopies;
   }

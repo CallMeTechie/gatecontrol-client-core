@@ -13,6 +13,7 @@
  *   shell.showItemInFolder(file)      the Explorer with the file selected
  *   onError(err)                      for the app to say: a file could not be shown, a link not be opened, or the desktop does not
  *                                     answer (err.code no_desktop, timeout, busy)
+ *   onOpened(file)                    a file or folder was opened, for what the app has to say about it
  *   everything else                   Electron's own
  *
  * test/reveal.test.js keeps Electron's own shell out of the rest of the code.
@@ -65,14 +66,14 @@ async function revealItem(file, { open = openOnDesktop } = {}) {
 
 /**
  * @param {object} shell - Electron's shell
- * @param {{ platform?: string, log?: object, onError?: (err: Error) => void, open?: Function, io?: object }} [opts] - open, io: tests
+ * @param {{ platform?: string, log?: object, onError?: (err: Error) => void, onOpened?: (file: string) => void, open?: Function, io?: object }} [opts] - open, io: tests
  */
-function explorerShell(shell, { platform = process.platform, log = null, onError = null, open = openOnDesktop, io = fs } = {}) {
+function explorerShell(shell, { platform = process.platform, log = null, onError = null, onOpened = null, open = openOnDesktop, io = fs } = {}) {
   if (!shell || platform !== 'win32') return shell;
   const said = (what, err) => log?.warn(`${what}: ${err.code || 'error'} (${err.message})`);
   const own = {
     async openPath(file) {
-      try { await open(pathFor(file, io)); return ''; } catch (err) {
+      try { await open(pathFor(file, io)); onOpened?.(String(file)); return ''; } catch (err) {
         said('Opening a file', err);
         if (DESKTOP.has(err.code)) onError?.(err); // the caller only says that it did not open
         return err.message || 'failed';

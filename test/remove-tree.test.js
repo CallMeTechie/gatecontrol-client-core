@@ -126,6 +126,10 @@ describe('removeTree', () => {
     assert.ok(fs.existsSync(P('app', 'vault')), 'it is the place itself');
     removeOld({ vaultDir, tempDir }, ['vault', 'vault-dl']);
     assert.deepEqual(fs.readdirSync(P('app')), ['12-3']);
+    // opened files have another place now as well: the temp folder is searched all the same
+    file('app', 'vault', 'a', 'x.txt'); file('now', 'vault', 'a', 'x.txt');
+    removeOld({ vaultDir, tempDir: () => P('now'), oldTempDirs: () => [P('app')] }, ['vault']);
+    assert.deepEqual([fs.readdirSync(P('app')), fs.readdirSync(P('now'))], [['12-3'], []]);
     const copies = new OpenedCopies({ place: vaultPlace({ vaultDir: () => { throw new Error('no folder'); }, tempDir }, 'vault') });
     copies.removeAll();
     copies.stop();

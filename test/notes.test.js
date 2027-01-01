@@ -655,6 +655,20 @@ describe('NotesService: Tresor notebooks', () => {
     const asked = srv.state.requests.length;
     await svc._clearOldCopies();
     assert.equal(srv.state.requests.length, asked, 'once');
+
+    // opened files lie elsewhere since: the folder of before is searched too, also when the new one was done already
+    const now = tmpDir('notes-now-');
+    const forgotten = left(secret, 'Beleg.txt', 'GEHEIM');
+    svc.tempDir = () => now;
+    svc.oldTempDirs = () => [temp];
+    await svc._clearOldCopies();
+    assert.equal(fs.existsSync(forgotten), false);
+    assert.deepEqual(said.slice(1), [{ count: unclear.length, dir: temp }], 'where they are');
+    const then = srv.state.requests.length;
+    await svc._clearOldCopies();
+    svc.oldTempDirs = null;
+    await svc._clearOldCopies();
+    assert.equal(srv.state.requests.length, then, 'once');
   });
 
   it('without protected key storage there is no Tresor on this PC', async () => {
