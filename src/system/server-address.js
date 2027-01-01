@@ -8,6 +8,7 @@
  *                                  the one it last answered at. For the kill switch, which lets these through
  *   await server.choose(host)     → one of them, for the next connect; another one each time until the server has answered
  *   await server.answered()       it has, at the one chosen last (handshake)
+ *   server.onAnswered = (ip) => …  told so
  *   server.onlyOld                the name server did not answer: only addresses from before are known
  *
  * Only an address the server has answered at is kept, also over a restart (server-address.json), and only another such one
@@ -43,6 +44,7 @@ class ServerAddress {
   /** @param {{ log: object, lookup?: Function, file?: string|null, limitMs?: number }} o - lookup: like dns.promises.lookup; file: null keeps nothing */
   constructor({ log, lookup = (host, opts) => dns.lookup(host, opts), file, limitMs = LIMIT_MS }) {
     Object.assign(this, { log, lookup, file, limitMs });
+    this.onAnswered = null;  // (ip) => void
     this._good = undefined;  // { host, ip } the server has answered at; null: none yet
     this._said = null;       // { host, ips } what the name server said last, in this run
     this._tried = new Set(); // chosen since the server answered last
@@ -90,6 +92,7 @@ class ServerAddress {
     this._tried.clear();
     const same = this._good && this._good.host === now.host && this._good.ip === now.ip;
     this._good = now;
+    this.onAnswered?.(now.ip);
     const file = this._file();
     if (same || !file) return;
     try { await fs.writeFile(file, JSON.stringify(now)); } catch (err) { this.log.debug(`The address of the VPN server could not be kept: ${err.code || err.message}`); }

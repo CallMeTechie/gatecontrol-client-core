@@ -181,7 +181,7 @@ describe('connection flow', () => {
     const s = setup();
     s.fails.push(new Error('a'), new Error('b'));
     assert.equal(await s.lost(), true);
-    assert.deepEqual([s.says, s.seen.filter((x) => x === 'tunnel').length, s.seen.filter((x) => x === 'block').length], [['connected'], 3, 0]);
+    assert.deepEqual([s.says, s.seen.filter((x) => x === 'tunnel').length, s.seen.filter((x) => x === 'block').length], [['connected'], 3, 3]);
 
     const t = setup();
     t.fails.push(Object.assign(new Error('x'), { code: 'aborted' }));
@@ -223,6 +223,19 @@ describe('connection flow', () => {
     h.release();
     assert.deepEqual(await Promise.all([restoring, asked]), [true, true]);
     assert.deepEqual(waits, [0, 1, 2]);
+  });
+
+  it('restoring: the kill switch is looked at again each time (the server may have moved); it cannot be: on all the same', async () => {
+    const s = setup();
+    s.fails.push(new Error('a'), new Error('b'));
+    assert.equal(await s.lost(), true);
+    assert.deepEqual(s.seen.filter((x) => x === 'block' || x === 'tunnel'), ['block', 'tunnel', 'block', 'tunnel', 'block', 'tunnel']);
+    const t = setup();
+    await t.connect();
+    t.refuse(new Error('no name'));
+    t.fails.push(new Error('a'));
+    assert.equal(await t.flow.reconnect(t.handlers), true);
+    assert.deepEqual([t.world.blocks, t.flow.up], [true, true]);
   });
 
   it('a connect that is still busy when the connection is lost: the log names the reason', async () => {

@@ -207,6 +207,35 @@ class KillSwitch {
   }
 
   /**
+   * Der VPN-Server hat unter dieser Adresse geantwortet: Andere, die er auch hätte haben können, werden wieder gesperrt.
+   * Scheitert das, bleibt es beim bisherigen; das nächste Verbinden plant ohnehin neu.
+   */
+  narrow(ip) {
+    return this._serialize(async () => {
+      validateIp(ip);
+      if (this._blocked.size === 0) return;
+      let changed = false;
+      for (const short of ['WG_Endpoint', 'WG_Endpoint_In', 'API']) {
+        const name = `${this.rulePrefix}_Allow_${short}`;
+        const spec = this._applied.get(name);
+        const rule = spec ? JSON.parse(spec) : null;
+        const ips = rule ? String(rule.remoteip).split(',') : [];
+        if (ips.length < 2 || !ips.includes(ip)) continue;
+        // ändern statt löschen und neu anlegen: Der Tunnel steht schon
+        // Bis netsh fertig ist, gilt die Regel als unbekannt: Nach einem Fehler, auch einem nur gemeldeten, legt das nächste Verbinden sie neu an
+        this._applied.set(name, '');
+        await this._netsh(['advfirewall', 'firewall', 'set', 'rule', `name=${name}`, `dir=${rule.dir}`, 'new', `remoteip=${ip}`]);
+        this._applied.set(name, specOf({ ...rule, remoteip: ip }));
+        changed = true;
+      }
+      if (changed) {
+        await this._writeState({ blocking: true, complete: true });
+        this.log.info('Kill-switch: only the address the server has answered at is let through');
+      }
+    });
+  }
+
+  /**
    * Kill-Switch deaktivieren: gesicherte Policy wiederherstellen, alle
    * GateControl-Regeln löschen. Wirft, wenn etwas davon fehlschlägt —
    * der persistierte Zustand bleibt dann erhalten, damit ein späterer
