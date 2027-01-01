@@ -72,8 +72,8 @@ describe('service for the VPN (trial)', { skip }, () => {
   const password = `${crypto.randomBytes(12).toString('hex')}aA1!`;
 
   /** A connection out of this machine: 'open', or why not. */
-  const reach = () => new Promise((resolve) => {
-    const s = net.connect({ host: outside, port: 443 });
+  const reach = (host = outside, port = 443) => new Promise((resolve) => {
+    const s = net.connect({ host, port });
     s.setTimeout(4000, () => { s.destroy(); resolve('timeout'); });
     s.once('connect', () => { s.destroy(); resolve('open'); }).once('error', (e) => resolve(e.code));
   });
@@ -255,6 +255,26 @@ describe('service for the VPN (trial)', { skip }, () => {
     }
     assert.equal(await reach(), 'open');
     assert.equal(firewall(), was, 'settings and rules of the Windows firewall are untouched');
+  });
+
+  it('kill switch: the home network stays as it was', async () => {
+    // the router of this machine, and this machine at its own address in that network
+    const router = powershell('(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).NextHop').trim();
+    assert.match(router, /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/, 'this machine is in a private network');
+    const before = await reach(router, 9);
+    assert.notEqual(before, 'EACCES');
+    assert.equal(await start(), null);
+    try {
+      assert.ok(order({ order: 'killswitch', on: true }).ok);
+      result('router before, blocked', [before, await reach(router, 9)]);
+      assert.equal(await reach(router, 9), before, 'the router answers, or is silent, as before');
+      assert.equal(await reach(), 'EACCES', 'the internet is blocked');
+      const v6 = await reach('2001:db8::1');
+      result('an address of IPv6', v6);
+      assert.notEqual(v6, 'open');
+    } finally {
+      assert.ok(order({ order: 'killswitch', on: false }).ok);
+    }
   });
 
   it('crash: stays blocked, the service comes back with tunnel and kill switch', async () => {

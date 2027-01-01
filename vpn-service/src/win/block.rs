@@ -3,7 +3,7 @@
 //! Die Filter gelten weiter, wenn der Dienst endet oder abstürzt, und auch nach einem Neustart.
 
 use super::{check, failed, wide, Failed, SERVICE};
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{LocalFree, FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, HANDLE, HLOCAL};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
@@ -17,6 +17,12 @@ const FILTERS: u128 = 24;
 const AUTHN_WINNT: u32 = 10;
 const UDP: u8 = 17;
 const TCP: u8 = 6;
+const ICMP6: u8 = 58;
+/// Das Heimnetz bleibt erreichbar, wie bei der App: dieselben Netze wie in src/system/killswitch.js.
+const HOME: [(u32, u32); 3] = [(0x0a00_0000, 0xff00_0000), (0xac10_0000, 0xfff0_0000), (0xc0a8_0000, 0xffff_0000)];
+/// Nachbarsuche von IPv6 (Router und Geräte, Frage und Antwort); ohne sie kommt kein Paket zum Router. Windows vergleicht
+/// die Art einer ICMP-Nachricht im Feld des eigenen Ports.
+const NEIGHBOURS: [u16; 4] = [133, 134, 135, 136];
 
 /// Wer senden darf: ein Programm (wie Windows es nennt; der Kern heißt „System“) und, wenn genannt, nur als dieser Dienst.
 struct Who {
@@ -138,16 +144,11 @@ fn cond(field: GUID, kind: FWP_DATA_TYPE, value: FWP_CONDITION_VALUE0_0, how: FW
     FWPM_FILTER_CONDITION0 { fieldKey: field, matchType: how, conditionValue: FWP_CONDITION_VALUE0 { r#type: kind, Anonymous: value } }
 }
 
-/// Erlaubt bleiben: der PC selbst, der Tunnel, die Adresse vom Router (DHCP); die Gegenstelle des Tunnels nur für den Kern,
-/// der Server nur für diesen Dienst.
+/// Erlaubt bleiben: der PC selbst, der Tunnel, das Heimnetz, die Adresse vom Router (DHCP), die Nachbarsuche von IPv6; die
+/// Gegenstelle des Tunnels und der Server nur für diesen Dienst. Es fehlt noch: das eigene Netz mit öffentlichen Adressen.
 /// `trial`: Im Versuch liegt die Gegenstelle auf demselben Rechner. Verbindungen dieses PCs zu sich selbst sind dann nicht
 /// allgemein erlaubt, sonst käme jedes Programm zu ihr; genannt sind das Merkmal für den Treiber und das Programm der Gegenstelle.
-pub fn on(
-    tunnel: Option<u64>,
-    endpoint: Option<(Ipv4Addr, u16)>,
-    server: Option<(Ipv4Addr, u16)>,
-    trial: Option<(u8, std::path::PathBuf)>,
-) -> Result<(), Failed> {
+pub fn on(tunnel: Option<u64>, endpoint: Option<(IpAddr, u16)>, server: Option<(IpAddr, u16)>, trial: Option<(u8, std::path::PathBuf)>) -> Result<(), Failed> {
     let (mut kernel, mut service) = (Who::kernel(trial.as_ref().map_or(b's', |t| t.0))?, Who::service()?);
     let mut peer = trial.as_ref().filter(|t| t.1.is_absolute()).map(|t| Who::new(&t.1, None)).transpose()?;
     let e = Engine::open()?;
@@ -194,7 +195,7 @@ pub fn on(
             (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, false),
         ] {
             let loopback = FWP_CONDITION_VALUE0_0 { uint32: FWP_CONDITION_FLAG_IS_LOOPBACK };
-            let connects = layer == FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+            let connects = layer == FWPM_LAYER_ALE_AUTH_CONNECT_V4 || layer == FWPM_LAYER_ALE_AUTH_CONNECT_V6;
             if let (Some(p), true) = (&mut peer, connects) {
                 add(layer, true, &mut p.conditions())?;
             }
@@ -204,22 +205,35 @@ pub fn on(
             if let Some(mut luid) = tunnel {
                 add(layer, true, &mut [cond(FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_UINT64, FWP_CONDITION_VALUE0_0 { uint64: &mut luid }, FWP_MATCH_EQUAL)])?;
             }
+            let equal = |field, kind, value| cond(field, kind, value, FWP_MATCH_EQUAL);
+            let protocol = |p| equal(FWPM_CONDITION_IP_PROTOCOL, FWP_UINT8, FWP_CONDITION_VALUE0_0 { uint8: p });
+            let port = |field, p| equal(field, FWP_UINT16, FWP_CONDITION_VALUE0_0 { uint16: p });
+            // muss liegen bleiben, bis der Filter angelegt ist: die Bedingung zeigt darauf
+            let mut v6 = FWP_BYTE_ARRAY16::default();
+            for (to, transport, who, here) in [(endpoint, UDP, &mut kernel, true), (server, TCP, &mut service, connects)] {
+                let Some((ip, p)) = to.filter(|t| here && t.0.is_ipv4() == v4) else { continue };
+                let value = match ip {
+                    IpAddr::V4(a) => (FWP_UINT32, FWP_CONDITION_VALUE0_0 { uint32: a.into() }),
+                    IpAddr::V6(a) => {
+                        v6.byteArray16 = a.octets();
+                        (FWP_BYTE_ARRAY16_TYPE, FWP_CONDITION_VALUE0_0 { byteArray16: &mut v6 })
+                    }
+                };
+                let mut c = vec![protocol(transport), equal(FWPM_CONDITION_IP_REMOTE_ADDRESS, value.0, value.1), port(FWPM_CONDITION_IP_REMOTE_PORT, p)];
+                c.extend(who.conditions());
+                add(layer, true, &mut c)?;
+            }
+            // mehrere Werte zum selben Merkmal: einer davon genügt
             if v4 {
-                let protocol = |p| cond(FWPM_CONDITION_IP_PROTOCOL, FWP_UINT8, FWP_CONDITION_VALUE0_0 { uint8: p }, FWP_MATCH_EQUAL);
-                let udp = || protocol(UDP);
-                let port = |field, p| cond(field, FWP_UINT16, FWP_CONDITION_VALUE0_0 { uint16: p }, FWP_MATCH_EQUAL);
-                let to = |ip: Ipv4Addr| cond(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_UINT32, FWP_CONDITION_VALUE0_0 { uint32: ip.into() }, FWP_MATCH_EQUAL);
-                if let Some((ip, p)) = endpoint {
-                    let mut c = vec![udp(), to(ip), port(FWPM_CONDITION_IP_REMOTE_PORT, p)];
-                    c.extend(kernel.conditions());
-                    add(layer, true, &mut c)?;
-                }
-                if let (Some((ip, p)), true) = (server, connects) {
-                    let mut c = vec![protocol(TCP), to(ip), port(FWPM_CONDITION_IP_REMOTE_PORT, p)];
-                    c.extend(service.conditions());
-                    add(layer, true, &mut c)?;
-                }
-                add(layer, true, &mut [udp(), port(FWPM_CONDITION_IP_LOCAL_PORT, 68), port(FWPM_CONDITION_IP_REMOTE_PORT, 67)])?;
+                let mut nets = HOME.map(|(addr, mask)| FWP_V4_ADDR_AND_MASK { addr, mask });
+                let mut home: Vec<_> =
+                    nets.iter_mut().map(|n| equal(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_V4_ADDR_MASK, FWP_CONDITION_VALUE0_0 { v4AddrMask: n })).collect();
+                add(layer, true, &mut home)?;
+                add(layer, true, &mut [protocol(UDP), port(FWPM_CONDITION_IP_LOCAL_PORT, 68), port(FWPM_CONDITION_IP_REMOTE_PORT, 67)])?;
+            } else {
+                let mut c = vec![protocol(ICMP6)];
+                c.extend(NEIGHBOURS.map(|t| port(FWPM_CONDITION_IP_LOCAL_PORT, t)));
+                add(layer, true, &mut c)?;
             }
             add(layer, false, &mut [])?;
         }
