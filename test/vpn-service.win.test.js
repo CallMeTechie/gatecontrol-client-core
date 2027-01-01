@@ -255,7 +255,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.deepEqual([gone.vpn, gone.rules.always_on], [{ state: 'ready', problem: 'unreachable' }, true]);
 
       // a server that does not answer does not hold up the state or the end
-      const mute = net.createServer(() => {});
+      const mute = net.createServer((s) => { s.on('error', () => {}); }); // the service goes away in the middle of it
       await new Promise((r) => { mute.listen(0, '127.0.0.1', r); });
       const waiting = spawn(probe, ['ask', setup(at(mute), 'd')], { stdio: 'ignore' });
       await sleep(1500);
