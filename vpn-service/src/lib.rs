@@ -4,6 +4,7 @@ pub mod access;
 pub mod block;
 pub mod conf;
 pub mod device;
+pub mod dns;
 pub mod hub;
 pub mod limits;
 pub mod nets;
