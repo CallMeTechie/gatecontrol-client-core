@@ -618,3 +618,84 @@ describe('Updater: server policy (channel / minVersion / mandatory)', () => {
     assert.equal(u.getUpdatePolicy().channel, null);
   });
 });
+
+// The area update of src/system, and the app's side of it (services/update-control.js).
+describe('update through src/system', () => {
+  const { createSystem } = require('../src/system');
+  const UpdateControl = require('../src/services/update-control');
+
+  function make({ parts = {}, server = async () => ({ url: SERVER, key: 'secret-token' }), key = PUB_PEM } = {}) {
+    const area = createSystem({ edition: 'pro', publicKey: key, source: { server }, parts: { update: { downloadDir: tmp, spawn: fakeSpawn(), launchGraceMs: 30, ...parts } } }).update;
+    return { area, u: new UpdateControl(area) };
+  }
+  const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(f()); };
+
+  it('asked for, loaded, checked, started – as before', async () => {
+    const { u } = make();
+    assert.deepEqual([u.isUpdateReady(), u.getUpdateInfo(), u.isMandatory()], [false, null, false]);
+    const info = await u.check();
+    assert.deepEqual(info, { version: '1.1.0', releaseNotes: 'notes', mandatory: false, channel: null, minVersion: null });
+    assert.equal(calls[0].opts.headers['X-API-Token'], 'secret-token');
+    assert.deepEqual([u.isUpdateReady(), u.latestRelease.version, u.getUpdatePolicy().updateReady], [true, '1.1.0', true]);
+    assert.deepEqual(await u.prepareInstall(), { ok: true, version: '1.1.0' });
+    assert.deepEqual(await u.launchInstaller(), { ok: true, via: 'spawn' });
+    assert.deepEqual([spawned.length, spawned[0].file, spawned[0].args], [1, path.join(tmp, FILE), ['--updated']]);
+  });
+
+  it('news come without asking: ready each time one was found, the policy when it is another one', async () => {
+    const { area, u } = make();
+    const ready = [];
+    const policies = [];
+    u.start((r) => ready.push(r), { onPolicyChange: (p) => policies.push(p) });
+    checkResponse.mandatory = true;
+    checkResponse.channel = 'beta';
+    await area.check(); // by the timer of the area
+    await until(() => ready.length === 1);
+    assert.equal(ready[0].version, '1.1.0');
+    assert.equal('installerPath' in ready[0], false);
+    await until(() => u.isMandatory());
+    assert.equal(policies.at(-1).channel, 'beta');
+    await area.check();
+    await until(() => ready.length === 2);
+    u.stop();
+    await area.check();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ready.length, 2, 'not after stop()');
+  });
+
+  it('the server is asked for each time; none, or one that cannot be read: nothing is asked', async () => {
+    let now = null;
+    const { u } = make({ server: async () => { if (now === 'x') throw new Error('C:\\Users\\a'); return now; } });
+    assert.equal(await u.check(), null);
+    now = 'x';
+    assert.equal(await u.check(), null);
+    assert.equal(calls.length, 0);
+    now = { url: SERVER, key: 'k2' };
+    assert.equal((await u.check()).version, '1.1.0');
+    assert.equal(calls[0].opts.headers['X-API-Token'], 'k2');
+  });
+
+  it('the installer is gone: loaded once more; changed: refused; no key: no update', async () => {
+    const { u } = make();
+    await u.check();
+    fs.unlinkSync(path.join(tmp, FILE));
+    assert.deepEqual(await u.prepareInstall(), { ok: true, version: '1.1.0' });
+    fs.writeFileSync(path.join(tmp, FILE), 'other');
+    const r = await u.prepareInstall();
+    assert.deepEqual([r.ok, r.code, u.isUpdateReady()], [false, 'verify_failed', false]);
+    assert.equal(spawned.length, 0);
+    const without = make({ key: null }).u;
+    assert.equal(await without.check(), null);
+    assert.equal((await without.prepareInstall()).code, 'not_ready');
+  });
+
+  it('what Windows says about the start names no folder; an order takes nothing else', async () => {
+    const { area, u } = make({ parts: { spawn: () => { throw Object.assign(new Error('spawn C:\\Program Files\\GateControl Pro Update\\x.exe EACCES'), { code: 'EACCES' }); }, openPath: async () => 'no' } });
+    await u.check();
+    const r = await u.launchInstaller();
+    assert.equal(r.code, 'launch_failed');
+    assert.match(r.message, /x\.exe/);
+    assert.doesNotMatch(r.message, /Program Files/);
+    for (const [order, ask] of [['launch', { file: 'C:\\x.exe' }], ['check', { url: 'https://x' }], ['next', {}], ['watch', { on: 1 }]]) assert.deepEqual(await area[order](ask), { ok: false, code: 'invalid' }, order);
+  });
+});

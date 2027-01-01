@@ -11,9 +11,7 @@ const path = require('node:path');
 const SRC = path.join(__dirname, '..', 'src');
 
 // Not moved yet. Every step takes some away; none is added.
-const TO_MOVE = [
-  'services/updater.js',
-];
+const TO_MOVE = [];
 // Start programs, but change nothing for the whole PC.
 const STAYS = {
   'services/editions.js': 'reads: is the other edition installed, does it run',
@@ -30,7 +28,7 @@ const NAMES_ONLY = {
 
 // Exported as before until both apps use createSystem.
 const UNTIL_THE_APPS = ['index.js: ./system/gatedrop-firewall', 'services/dns-policy.js: ../system/dns-policy', 'services/killswitch.js: ../system/killswitch',
-  'services/rdp-allow.js: ../system/rdp-allow', 'services/rdp-session-firewall.js: ../system/rdp-session-firewall', 'services/windows-rdp-info.js: ../system/windows-rdp-info', 'services/wireguard-native.js: ../system/wireguard-native'];
+  'services/rdp-allow.js: ../system/rdp-allow', 'services/rdp-session-firewall.js: ../system/rdp-session-firewall', 'services/updater.js: ../system/updater', 'services/windows-rdp-info.js: ../system/windows-rdp-info', 'services/wireguard-native.js: ../system/wireguard-native'];
 
 const STARTS = /require\(\s*['"](?:node:)?child_process['"]\s*\)/;
 const CHANGES = /\b(?:advfirewall|netsh|schtasks)\b|Net(?:Firewall|Route|IPAddress)|DnsClient|CreateIpForward|SetIpForward|WireGuard(?:Create|Set|Open)|Fwpm/;
