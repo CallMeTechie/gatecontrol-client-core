@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { removeTree } = require('../src/utils/remove-tree');
+const { removeTree, removeBelow } = require('../src/utils/remove-tree');
 const { OpenedCopies, vaultPlace, removeOld } = require('../src/utils/opened-copies');
 
 const link = (to, at) => fs.symlinkSync(to, at, 'junction');
@@ -41,6 +41,27 @@ describe('removeTree', () => {
     assert.deepEqual(fs.readdirSync(P('app')), ['other.txt']);
     for (const bad of [[], [''], ['..'], ['app', '../x'], ['.']]) assert.equal(removeTree(temp, bad), false);
     assert.ok(fs.existsSync(P('app', 'other.txt')));
+  });
+
+  it('something in the folder of the app, or the folder itself; nothing outside of it', () => {
+    file('app', '12-3', 'x.txt'); file('app', 'other.txt');
+    assert.equal(removeBelow(P('app'), P('app', '12-3')), true);
+    assert.deepEqual(fs.readdirSync(P('app')), ['other.txt']);
+    assert.equal(removeBelow(P('app'), P('mine')), false);
+    assert.equal(removeBelow(P('app'), path.join(outside, 'sub')), false);
+    outsideStays();
+    assert.equal(removeBelow(P('app')), true);
+    assert.equal(fs.existsSync(P('app')), false);
+    link(outside, P('app'));
+    assert.equal(removeBelow(P('app'), P('app', 'sub')), true, 'the folder of the app is a link: that goes');
+    assert.equal(fs.existsSync(P('app')), false);
+    outsideStays();
+  });
+
+  it('nobody else in the core removes whole folders', () => {
+    const src = path.join(__dirname, '..', 'src');
+    const found = fs.readdirSync(src, { recursive: true }).map((f) => String(f).replaceAll('\\', '/')).filter((f) => f.endsWith('.js') && /\brm(?:Sync)?\([^;]*recursive: true/.test(fs.readFileSync(path.join(src, f), 'utf8')));
+    assert.deepEqual(found, ['utils/autostart-task.js'], 'its own folder in ProgramData, just made');
   });
 
   it('a link on any level goes itself', () => {

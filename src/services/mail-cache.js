@@ -27,6 +27,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { removeBelow } = require('../utils/remove-tree');
 
 const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 const MIN_ITEMS = 200;
@@ -520,7 +521,7 @@ class MailCache {
     this._photos.clear();
     this._dirtyPhotos.clear();
     const base = this.dir();
-    if (base) await fs.promises.rm(base, { recursive: true, force: true }).catch(() => {});
+    if (base) removeBelow(base);
   }
 }
 

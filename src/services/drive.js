@@ -176,7 +176,7 @@ const { shot: readShot, isMediaName } = require('../utils/taken-at');
 const { safeFileName } = require('../utils/messenger');
 const { unsafeToOpen, openForeign, stripHidden, markInternet, markedStream, closed, writeMarked } = require('../utils/foreign-file');
 const { OpenedCopies, vaultPlace, removeOld } = require('../utils/opened-copies');
-const { removeTree } = require('../utils/remove-tree');
+const { removeTree, removeBelow } = require('../utils/remove-tree');
 const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
@@ -1180,12 +1180,8 @@ class DriveService extends EventEmitter {
     for (const e of await this._cacheEntries()) {
       // a download running right now writes its .part there: that folder stays until it is done
       if (running && e.dir && (await fs.promises.readdir(e.path).catch(() => [])).some((n) => n.endsWith('.part'))) { kept++; continue; }
-      try {
-        await fs.promises.rm(e.path, { recursive: true, force: true, maxRetries: 1 });
-        removed++;
-      } catch {
-        kept++;
-      }
+      if (removeBelow(this.tempDir(), e.path)) removed++; else kept++;
+      await new Promise((r) => { setImmediate(r); }); // there may be many
     }
     return { ok: true, removed, kept };
   }
@@ -1891,7 +1887,7 @@ class DriveService extends EventEmitter {
         } catch (err) {
           this.log.warn(`Drive scan: pictures not loaded (${drive.errorCode(err)})`);
           pages = null;
-          await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+          removeBelow(this.tempDir(), dir);
           dir = null;
         }
       }
@@ -1956,7 +1952,7 @@ class DriveService extends EventEmitter {
     if (!sc) return { ok: true };
     this._scans.delete(scanId);
     clearTimeout(sc.timer);
-    if (sc.dir) fs.promises.rm(sc.dir, { recursive: true, force: true }).catch(() => {});
+    if (sc.dir) removeBelow(this.tempDir(), sc.dir);
     return { ok: true };
   }
 
@@ -2014,7 +2010,7 @@ class DriveService extends EventEmitter {
         const up = await this.api.upload({ path: file, size: doc.data.length, mime: doc.mime || guessMime(doc.name) }, {});
         saved = await this.api.scanSave({ mediaId: up.mediaId, folderId: doc.folderId || parentId, name: doc.name, text: doc.text || null, sourceId: sc.nodes[0].id, keepOriginal: keepOriginal !== false });
       } finally {
-        if (!sc.dir) fs.promises.rm(path.dirname(file), { recursive: true, force: true }).catch(() => {});
+        if (!sc.dir) removeBelow(this.tempDir(), path.dirname(file));
       }
       this.scanDiscard(scanId);
       if (keepOriginal === false) {
@@ -2725,7 +2721,7 @@ class DriveService extends EventEmitter {
       const dir = path.join(this.tempDir(), `${node.id}-${versionId ? `v${drive.posId(versionId)}` : node.rev}`);
       if (SC.isBlocked(node.scan)) {
         // blocked by the virus scan (maybe later, by the nightly check): a copy loaded before is not opened again
-        await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+        removeBelow(this.tempDir(), dir);
         refuseBlocked(node);
       }
       if (node.encrypted && node.vaultId) return this._openVaultFile(node, versionId);
@@ -2836,7 +2832,7 @@ class DriveService extends EventEmitter {
       const node = await this.api.node(nodeId);
       if (node.isDir || node.encrypted) throw new DriveError('not a document of the viewer', { code: 'invalid' });
       if (SC.isBlocked(node.scan)) {
-        await fs.promises.rm(path.join(this.tempDir(), `${node.id}-${node.rev}`), { recursive: true, force: true }).catch(() => {});
+        removeBelow(this.tempDir(), path.join(this.tempDir(), `${node.id}-${node.rev}`));
         refuseBlocked(node);
       }
       const name = drive.safeName(node.name) || 'Datei';

@@ -8,6 +8,7 @@ const { systemDll } = require('./windows-paths');
  * Removes a folder of the app, also where the person's other programs may write (%TEMP%), and nothing else: a link (also a
  * junction) goes itself, what it leads to is never touched. The app has more rights than those programs.
  *
+ *   removeBelow(tempDir(), folder)      the same for something in such a folder
  *   removeTree('C:\\…\\Temp', ['gatecontrol-drive', 'vault'])   → true: it is gone (or was not there)
  *
  * The folder given first is taken as it is; everything below it is looked at on each level. On Windows every single thing is
@@ -88,4 +89,10 @@ function removeTree(base, names) {
   return walk(path.join(at, names.at(-1)), 0);
 }
 
-module.exports = { removeTree };
+/** The same for something in the app's own folder `top`, whose parent is taken as it is: removeBelow(tempDir(), file). */
+function removeBelow(top, file = top) {
+  const inside = path.relative(top, file);
+  return removeTree(path.dirname(top), [path.basename(top), ...(inside ? inside.split(path.sep) : [])]);
+}
+
+module.exports = { removeTree, removeBelow };
