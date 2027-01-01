@@ -4,9 +4,11 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 
 const { createSystem } = require('../src/system');
 const { area, TEXT_MAX } = require('../src/system/area');
+const GateDropService = require('../src/services/gatedrop');
 const { systemExe } = require('../src/utils/windows-paths');
 
 describe('area: plain data in, plain data out', () => {
@@ -80,5 +82,67 @@ describe('lanRoute', () => {
     assert.deepEqual(await none.state(ask), { ok: false, code: 'unsupported' });
     assert.deepEqual(await none.ensure(ask), { ok: false, code: 'unsupported' });
     assert.equal((await setup({ add: Object.assign(new Error('x'), { code: 1, stdout: 'Access denied' }) }).route.ensure(ask)).code, 'failed');
+  });
+});
+
+describe('gatedrop', () => {
+  const EXE = 'C:\\Program Files\\GateControl Pro Client\\GateControl Pro Client.exe';
+  const sha = (text) => crypto.createHash('sha256').update(text).digest('hex').slice(0, 16);
+  const block = { id: '{b1}', name: 'GateControl Pro Client', enabled: 'True', action: 'Block', direction: 'Inbound', profile: 'Public', store: 'Local', protocol: 'TCP', localPort: 'Any' };
+  const state = (rules) => JSON.stringify({ ok: true, rules, named: [], profiles: [{ name: 'Public', enabled: 'True', allowInboundRules: 'True', defaultInbound: 'NotConfigured' }], nets: [{ alias: 'WLAN', category: 'Public' }] });
+  const allow = { ...block, id: '{a1}', name: 'GateControl Pro GateDrop', action: 'Allow', profile: 'Any', localPort: '47731' };
+
+  function setup(answers, edition = 'pro') {
+    const calls = [];
+    const execFile = (file, args, opts, done) => {
+      const script = Buffer.from(args.at(-1), 'base64').toString('utf16le');
+      const env = Object.fromEntries(Object.entries(opts.env).filter(([k]) => k.startsWith('GC_GD_')));
+      calls.push([file, args.slice(0, -1), sha(script), env, { timeout: opts.timeout, windowsHide: opts.windowsHide, maxBuffer: opts.maxBuffer }]);
+      const a = answers.shift();
+      done(a instanceof Error ? a : null, a instanceof Error ? '' : a, '');
+    };
+    return { calls, gatedrop: createSystem({ edition, exePath: EXE, parts: { gatedrop: { platform: 'win32', execFile } } }).gatedrop };
+  }
+
+  // The two scripts are held by their hash: whoever changes one on purpose puts the new hash here.
+  const INSPECT = 'c607654c967d14bb';
+  const REPAIR = 'e93770d92913b372';
+  const flags = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand'];
+  const opts = { timeout: 30000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 };
+
+  it('the same PowerShell calls as ever, in the same order', async () => {
+    for (const [edition, rule] of [['pro', 'GateControl Pro GateDrop'], ['community', 'GateControl Community GateDrop']]) {
+      const { calls, gatedrop } = setup([state([block]), '["removed","added"]', state([allow])], edition);
+      assert.deepEqual(await gatedrop.ensure(), { ok: true, checked: true, issues: [], repaired: ['removed', 'added'] });
+      const own = { GC_GD_EXE: EXE, GC_GD_RULE: rule };
+      assert.deepEqual(calls, [
+        [systemExe('powershell'), flags, INSPECT, own, opts],
+        [systemExe('powershell'), flags, REPAIR, { ...own, GC_GD_PORT: '47731', GC_GD_REMOVE: '{b1}', GC_GD_ADD: '1' }, opts],
+        [systemExe('powershell'), flags, INSPECT, own, opts],
+      ]);
+    }
+  });
+
+  it('nothing to repair: only looked at; no answer: unknown; elsewhere nothing', async () => {
+    const fine = setup([state([allow])]);
+    assert.deepEqual(await fine.gatedrop.ensure(), { ok: true, checked: true, issues: [], repaired: [] });
+    assert.equal(fine.calls.length, 1);
+    const none = await setup([Object.assign(new Error('x'), { code: 'ENOENT' })]).gatedrop.ensure();
+    assert.deepEqual(none.issues, [{ code: 'firewall_unknown', detail: 'ENOENT' }]);
+    assert.deepEqual(await createSystem({ parts: { gatedrop: { platform: 'linux' } } }).gatedrop.ensure(), { ok: true, checked: false, issues: [], repaired: [] });
+    assert.deepEqual(await fine.gatedrop.ensure({ exe: 'C:\\x.exe' }), { ok: false, code: 'invalid' });
+  });
+});
+
+describe('gatedrop: what GateDropService makes of the answer', () => {
+  const check = async (ensure) => {
+    const host = { firewall: { ensure }, _directChanged() {}, reportPresence: async () => {} };
+    return GateDropService.prototype.checkFirewall.call(host);
+  };
+
+  it('the answer as it is; a refusal or an error is „unknown“', async () => {
+    assert.deepEqual((await check(async () => ({ ok: true, checked: true, issues: [], repaired: [] }))).checked, true);
+    assert.deepEqual(await check(async () => ({ ok: false, code: 'failed' })), { checked: false, issues: [{ code: 'firewall_unknown', detail: 'failed' }] });
+    assert.deepEqual(await check(async () => { throw new Error('x'); }), { checked: false, issues: [{ code: 'firewall_unknown', detail: 'x' }] });
   });
 });

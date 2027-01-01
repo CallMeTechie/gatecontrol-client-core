@@ -129,7 +129,7 @@ class GateDropService extends EventEmitter {
    * @param {object} [opts.pushClient] - PushClient ('hello' → ask again, presence)
    * @param {object} [opts.api] - GateDropApi (tests)
    * @param {object|false} [opts.listener] - GateDropListener; false: no listener
-   * @param {object|null} [opts.firewall] - GateDropFirewall (Windows): checks / repairs the
+   * @param {object|null} [opts.firewall] - the area gatedrop of src/system (Windows): checks / repairs the
    *   inbound rule for the listener once it runs; null: not checked (tests, other platforms)
    * @param {() => string} [opts.downloadsDir] - default Downloads\GateControl of the person signed in
    *   (utils/user-folders.js); the folder chosen on the page (store `folderKey`) comes first
@@ -174,7 +174,7 @@ class GateDropService extends EventEmitter {
     // why not) reaches the window only through this event.
     if (this.listener && typeof this.listener.on === 'function') this.listener.on('state', () => this._directChanged());
     this.firewall = firewall && typeof firewall.ensure === 'function' ? firewall : null;
-    this._firewall = null;       // last GateDropFirewall result { checked, issues }
+    this._firewall = null;       // last answer of firewall.ensure() { checked, issues }
     this._firewallChecking = null;
     this._directKey = null;
     this.downloadsDir = typeof downloadsDir === 'function' ? downloadsDir : () => downloadsDir;
@@ -356,7 +356,8 @@ class GateDropService extends EventEmitter {
     if (this._firewallChecking) return this._firewallChecking;
     this._firewallChecking = (async () => {
       try {
-        this._firewall = await this.firewall.ensure();
+        const r = await this.firewall.ensure();
+        this._firewall = r.ok === false ? { checked: false, issues: [{ code: 'firewall_unknown', detail: r.code || null }] } : r;
       } catch (err) {
         this._firewall = { checked: false, issues: [{ code: 'firewall_unknown', detail: err.message }] };
       }
