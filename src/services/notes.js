@@ -76,7 +76,7 @@ const { OpenedCopies, vaultPlace, tempDirs } = require('../utils/opened-copies')
 const { clearOldCopies } = require('./notes-old-copies');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
-const { accountJob } = require('../utils/account-job');
+const { accountJob, accountChanged, sharedCheck } = require('../utils/account-job');
 
 const { MessengerError: NotesError } = MessengerApi;
 const NV = NotesVault.crypto;
@@ -284,9 +284,7 @@ class NotesService extends EventEmitter {
   }
 
   check() {
-    if (this._checking) return this._checking;
-    this._checking = this._check().finally(() => { this._checking = null; });
-    return this._checking;
+    return sharedCheck(this, () => this._scopeNow(), () => this._check());
   }
 
   async _check() {
@@ -318,6 +316,7 @@ class NotesService extends EventEmitter {
         }
       }
     } catch (err) {
+      if (err && err.code === 'server_changed') throw err;
       if (err && err.status === 404) gone('unsupported');
       else if (err && err.status === 401) gone('auth');
       else if (err && err.code === 'not_configured') gone('not_configured');
@@ -742,7 +741,7 @@ class NotesService extends EventEmitter {
   }
 
   _shopPut(list) {
-    if (list && !list.deleted && this._shop.loaded) this._shop.lists.set(list.id, list);
+    if (list && !list.deleted && this._shop.loaded && !accountChanged(this.api)) this._shop.lists.set(list.id, list);
   }
 
   // ── „Termin“: events of the calendar in Mail (plugin 1.9.0) ──
@@ -993,7 +992,7 @@ class NotesService extends EventEmitter {
         if (this._me && this._me.vaults === false) throw new NotesError('vaults are switched off', { code: 'forbidden' });
         if (!this.vault.supported()) throw new NotesError('no protected key storage', { code: 'vault_unsupported' });
         const r = await this.vault.create(a, name);
-        this._nbVault.set(r.notebook.id, r.vault.id);
+        if (!accountChanged(this.api)) this._nbVault.set(r.notebook.id, r.vault.id);
         this.vaultLock.touch();
         return { ok: true, notebook: { ...r.notebook, locked: false }, vault: r.vault, recoveryKey: r.recoveryKey };
       }

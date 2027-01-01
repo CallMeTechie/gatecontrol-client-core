@@ -18,7 +18,10 @@ const PrintService = require('../src/services/print');
 const DriveOps = require('../src/services/drive-ops');
 const DriveService = require('../src/services/drive');
 const MailService = require('../src/services/mail');
-const { accountJob } = require('../src/utils/account-job');
+const CamerasService = require('../src/services/cameras');
+const FamilieService = require('../src/services/familie');
+const SchoolService = require('../src/services/school');
+const { accountJob, sharedCheck } = require('../src/utils/account-job');
 const { messengerServer, API, FEATURES_14 } = require('./fixtures/messenger-server');
 const { driveServer } = require('./fixtures/drive-server');
 const { createMemoryStore } = require('./fixtures/memory-store');
@@ -47,12 +50,14 @@ describe('accountJob', () => {
     const { a, b, apiClient, change } = await two();
     const api = new MessengerApi({ apiClient, log });
     const began = gate();
+    let answered = false;
     const job = accountJob(api, async () => {
       await api.me();
+      answered = true;
       await began.open;
       await accountJob(api, () => api.me()); // a job in the job belongs to it
     });
-    await until(() => a.state.requests.length === 1);
+    await until(() => answered);
     change();
     await api.me(); // nobody's job: the access of now
     await accountJob({ http: api }, () => api.me(), { anew: true });
@@ -286,5 +291,102 @@ describe('a change of the account', () => {
     await until(() => !svc._pumping);
     assert.deepEqual([writes(a).length, writes(b)], [before, []]);
     assert.ok(!svc.transfers().some((t) => t.state === 'done'));
+  });
+});
+
+describe('answers after a change of the account', () => {
+  it('MessengerApi: reading ends with its account; a change that was made says so', async () => {
+    const { a, b, apiClient, change } = await two();
+    const api = new MessengerApi({ apiClient, log });
+    const { client } = apiClient;
+    const request = client.request.bind(client);
+    const g = gate();
+    let sent = 0;
+    client.request = async (...x) => { const r = await request(...x); sent += 1; await g.open; return r; };
+    const conv = a.addConv();
+    b.addConv();
+    const reading = assert.rejects(api.me(), (e) => changed(e) && !e.done && !e.transient);
+    const plain = api.send(conv, { kind: 'text', text: 'x', clientId: 'aaaaaaaa-1' });
+    const strict = new MessengerApi({ apiClient, log });
+    strict.strict = true;
+    const kept = assert.rejects(strict.send(conv, { kind: 'text', text: 'y', clientId: 'aaaaaaaa-2' }), (e) => changed(e) && e.done === true);
+    await until(() => sent === 3);
+    change();
+    g.go();
+    await reading;
+    await kept;
+    assert.ok((await plain).message.id, 'what was done is told');
+  });
+
+  it('Chats: a list that comes late is not kept, not even on the disk; the new account gets its own', async () => {
+    const { a, b, apiClient, change } = await two();
+    a.addConv({ kind: 'group', members: [7, 8, 9], title: 'A' });
+    b.addConv({ kind: 'group', members: [7, 8, 9], title: 'B' });
+    const store = createMemoryStore();
+    const m = new MessengerService({ apiClient, store, log });
+    cleanups.push(() => m.stop());
+    const { client } = apiClient;
+    const request = client.request.bind(client);
+    const g = gate();
+    let waits = false;
+    client.request = async (o) => { const r = await request(o); if (/conversations$/.test(o.url)) { waits = true; await g.open; } return r; };
+    m.start();
+    await until(() => waits);
+    change();
+    const fresh = m.check();
+    g.go();
+    await fresh;
+    await until(() => m.listConversations().length === 1);
+    m._persistNow();
+    assert.deepEqual([m.listConversations().map((c) => c.title), store.get(MessengerService.CACHE_KEY).convs.map((c) => c.title), m.status().state], [['B'], ['B'], 'available']);
+  });
+
+  it('a check under way is not shared with the new account, and begins anew by itself', async () => {
+    const svc = { status: () => 'status' };
+    let scope = 'a';
+    let gates = [gate(), gate()];
+    let n = 0;
+    const run = async () => { const mine = scope; await gates[n++].open; if (mine !== scope) throw Object.assign(new Error('x'), { code: 'server_changed' }); return mine; };
+    const check = () => sharedCheck(svc, () => scope, run);
+    const one = check();
+    assert.equal(check(), one);
+    scope = 'b';
+    const other = check();
+    assert.notEqual(other, one);
+    gates.forEach((g) => g.go());
+    assert.deepEqual([await one, await other, svc._checking, n], ['b', 'b', null, 2]);
+
+    // nobody asks for the new one
+    n = 0;
+    gates = [gate(), gate()];
+    const alone = check();
+    scope = 'c';
+    gates.forEach((g) => g.go());
+    assert.deepEqual([await alone, n, svc._checking], ['c', 2, null]);
+    await assert.rejects(sharedCheck(svc, () => scope, async () => { throw new Error('other'); }), /other/);
+    assert.equal(svc._checking, null);
+  });
+
+  it('Drucken, Kameras, Familie, Schule: a question under way is not shared with the new account', async () => {
+    for (const [Service, ask, left] of [
+      [PrintService, (s) => s.overview(), (s) => s._overviewRun], [CamerasService, (s) => s.list({ refresh: true }), (s) => s._inflight.size],
+      [FamilieService, (s) => s.internet(), (s) => s._inflight.size], [SchoolService, (s) => s.timetable({ from: '2026-11-02', to: '2026-11-06' }), (s) => s._inflight.size],
+    ]) {
+      const { apiClient, change } = await two();
+      const svc = new Service({ apiClient, log });
+      const gates = [];
+      svc.api._call = async () => { const g = gate(); gates.push(g); await g.open; throw Object.assign(new Error('x'), { code: 'failed' }); };
+      const before = ask(svc).catch((e) => e);
+      await until(() => gates.length === 1);
+      change();
+      const after = ask(svc).catch((e) => e);
+      await until(() => gates.length === 2);
+      gates[0].go();
+      await before;
+      assert.ok(left(svc), `${Service.name}: the new one is still known`);
+      gates[1].go();
+      await after;
+      assert.ok(!left(svc));
+    }
   });
 });

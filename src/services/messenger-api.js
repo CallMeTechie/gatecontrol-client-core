@@ -136,6 +136,8 @@ class MessengerApi {
     this.channels = false;
     // Messenger 1.21: … and knows persons (`chat_people`): one entry per human over several ways
     this.persons = false;
+    // the answers to changes belong to the account as well (a service that keeps them sets it)
+    this.strict = false;
   }
 
   /** The access every request uses: in a job (utils/account-job.js) its own, compared right before each request. */
@@ -145,6 +147,12 @@ class MessengerApi {
     const c = job ? job.client : this.apiClient && this.apiClient.client;
     if (!c) throw new MessengerError('not configured', { code: 'not_configured' });
     return c;
+  }
+
+  /** An answer for another account than the one of now counts for nothing. `done`: what was asked for has been done. */
+  _same(scope, done = false) {
+    if (scope === this.scope()) return;
+    throw Object.assign(this.changed(), done ? { done: true } : {});
   }
 
   changed() { return new MessengerError('another server or token is set up', { code: 'server_changed' }); }
@@ -158,14 +166,18 @@ class MessengerApi {
 
   async _call(method, path, { body, params, timeout = JSON_TIMEOUT_MS, headers = null } = {}) {
     const client = this._client();
+    const scope = this.scope();
+    const reads = method === 'GET' || this.strict;
     try {
       const res = await client.request({ method, url: path, data: body, params, timeout, ...(headers ? { headers } : {}) });
       const data = res.data;
+      if (reads) this._same(scope, method !== 'GET');
       if (data && typeof data === 'object' && data.ok === false) {
         throw new MessengerError(typeof data.error === 'string' ? data.error : 'refused', { status: res.status, code: data.code || 'failed', body: data });
       }
       return data && typeof data === 'object' ? data : {};
     } catch (err) {
+      if (reads && !(err instanceof MessengerError)) this._same(scope);
       throw toMessengerError(err);
     }
   }
@@ -601,11 +613,13 @@ class MessengerApi {
 
   async _binary(url, maxBytes, timeout) {
     const client = this._client();
+    const scope = this.scope();
     try {
       const res = await client.request({
         method: 'GET', url, responseType: 'arraybuffer', timeout, maxContentLength: maxBytes, maxBodyLength: maxBytes,
         headers: { Accept: '*/*' },
       });
+      this._same(scope);
       const data = Buffer.from(res.data);
       return { mime: baseMime(res.headers && res.headers['content-type']) || 'application/octet-stream', data };
     } catch (err) {

@@ -34,4 +34,32 @@ async function accountJob(api, fn, { scope = null, anew = false } = {}) {
   return outer ? work() : jobs.run(job, work);
 }
 
-module.exports = { accountJob, jobOf };
+/** In a job: is another access set up meanwhile? (For what is kept after an answer to a change.) */
+function accountChanged(api) {
+  const http = api && api.http ? api.http : api;
+  const job = http && http.apiClient ? jobOf(http.apiClient) : null;
+  return !!job && job.scope !== http.scope();
+}
+
+/**
+ * check() of a service: one at a time for the access of now (svc._checking). One that is under way for another access is not
+ * shared, and begins anew when nobody else has asked for the new one: run() ends with 'server_changed' then.
+ */
+function sharedCheck(svc, scopeNow, run) {
+  const now = scopeNow();
+  if (svc._checking && svc._checkingFor === now) return svc._checking;
+  svc._checkingFor = now;
+  const mine = (async () => {
+    for (;;) {
+      try { return await run(); } catch (err) {
+        if (!err || err.code !== 'server_changed') throw err;
+        if (svc._checking !== mine) return svc._checking || (typeof svc.status === 'function' ? svc.status() : null);
+        svc._checkingFor = scopeNow();
+      }
+    }
+  })().finally(() => { if (svc._checking === mine) svc._checking = null; });
+  svc._checking = mine;
+  return mine;
+}
+
+module.exports = { accountJob, accountChanged, sharedCheck, jobOf };

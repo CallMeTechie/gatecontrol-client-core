@@ -361,6 +361,7 @@ class MailService extends EventEmitter {
         }
       }
     } catch (err) {
+      if (err && err.code === 'server_changed') this._ensureScope(); // asks for the new one
       if (old()) return this.status();
       if (err && err.status === 404) {
         gone('unsupported');

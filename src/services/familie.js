@@ -42,6 +42,7 @@ const EventEmitter = require('events');
 const MessengerApi = require('./messenger-api');
 const { PLUGINS_PATH, posInt } = require('../utils/messenger');
 const familie = require('../utils/familie');
+const { sharedCheck } = require('../utils/account-job');
 
 const { MessengerError } = MessengerApi;
 
@@ -127,7 +128,7 @@ class FamilieService extends EventEmitter {
   resetForNewServer() {
     this._cache.clear();
     this._avatars.clear();
-    this._inflight.clear();
+    this._inflight = new Map();
     this._retry = 0;
     this._scope = this._scopeNow();
     this._setState({ state: 'unknown', reason: null, version: null, checkedAt: null }, null, NO_MODULES);
@@ -153,9 +154,7 @@ class FamilieService extends EventEmitter {
 
   /** Ask the plugin list and `me` now → status(). */
   check() {
-    if (this._checking) return this._checking;
-    this._checking = this._check().finally(() => { this._checking = null; });
-    return this._checking;
+    return sharedCheck(this, () => this._scopeNow(), () => this._check());
   }
 
   async _check() {
@@ -178,6 +177,7 @@ class FamilieService extends EventEmitter {
         try {
           mine = familie.normalizeMe(await this.api._call('GET', `${familie.API_BASE}me`));
         } catch (err) {
+          if (err && err.code === 'server_changed') throw err;
           // Not in a family (403 not_member) or a plugin without the app API (404): no page, no error.
           if (err && err.status === 403) refused = err.code === 'not_member' ? 'not_member' : 'forbidden';
           else if (err && err.status === 404) refused = 'unsupported';
@@ -189,6 +189,7 @@ class FamilieService extends EventEmitter {
         else this._setState({ state: 'available', reason: null, version, checkedAt: this.now() }, mine.me, mine.modules);
       }
     } catch (err) {
+      if (err && err.code === 'server_changed') throw err;
       if (err && err.status === 404) {
         this._retry = 0;
         gone('unsupported');
@@ -231,6 +232,7 @@ class FamilieService extends EventEmitter {
     this._scope = s;
     this._cache.clear();
     this._avatars.clear();
+    this._inflight = new Map();
   }
 
   // ── Internet zu Hause ────────────────────────────────────
@@ -382,7 +384,8 @@ class FamilieService extends EventEmitter {
     this._ensureScope();
     const hit = this._cache.get(key);
     if (!refresh && hit && this.now() - hit.at < this.timing.cacheTtlMs) return { ok: true, ...this._copy(hit.data), fetchedAt: hit.at, stale: false };
-    if (this._inflight.has(key)) return this._inflight.get(key);
+    const inflight = this._inflight;
+    if (inflight.has(key)) return inflight.get(key);
     const scope = this._scope;
     const run = (async () => {
       try {
@@ -399,10 +402,10 @@ class FamilieService extends EventEmitter {
         if (old && e.transient) return { ok: true, ...this._copy(old.data), fetchedAt: old.at, stale: true, error: e.code };
         throw e;
       } finally {
-        this._inflight.delete(key);
+        inflight.delete(key);
       }
     })();
-    this._inflight.set(key, run);
+    inflight.set(key, run);
     return run;
   }
 
@@ -416,13 +419,14 @@ class FamilieService extends EventEmitter {
     const hit = this._avatars.get(url);
     if (hit) return hit;
     const key = `avatar:${url}`;
-    if (this._inflight.has(key)) return this._inflight.get(key);
+    const inflight = this._inflight;
+    if (inflight.has(key)) return inflight.get(key);
     const run = this.api.avatar(url).then((r) => {
       this._avatars.set(url, r);
       while (this._avatars.size > this.timing.avatarCache) this._avatars.delete(this._avatars.keys().next().value);
       return r;
-    }).finally(() => this._inflight.delete(key));
-    this._inflight.set(key, run);
+    }).finally(() => inflight.delete(key));
+    inflight.set(key, run);
     return run;
   }
 
