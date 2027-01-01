@@ -80,6 +80,20 @@ describe('KillSwitch.parsePolicyOutput', () => {
   });
 });
 
+describe('KillSwitch.parseRules', () => {
+  const block = (name, on, labels = ['Regelname', 'Aktiviert']) => `\r\n${labels[0]}:                            ${name}\r\n----------------------------------------------------------------------\r\n${labels[1]}:                              ${on}\r\nRichtung:                             Ausgehend\r\nProfile:                              Domäne,Privat,Öffentlich\r\nRemoteIP:                             203.0.113.10/32\r\nAktion:                               Zulassen\r\n`;
+  const re = /^GateControl_Pro_KS_[A-Za-z0-9_]+$/;
+  it('own rules and whether they are on, in any language', () => {
+    const out = block('GateControl_Pro_KS_A', 'Ja') + block('GateControl_Pro_KS_B', 'Nein') + block('GateControl_Community_KS_A', 'Ja') + block('Etwas anderes', 'Nein')
+      + block('GateControl_Pro_KS_C', 'Yes', ['Rule Name', 'Enabled']) + block('GateControl_Pro_KS_D', 'No', ['Rule Name', 'Enabled']) + block('GateControl_Pro_KS_E', 'Нет', ['Имя правила', 'Включено']);
+    assert.deepEqual([...KillSwitch.parseRules(out, re)], [['GateControl_Pro_KS_A', true], ['GateControl_Pro_KS_B', false], ['GateControl_Pro_KS_C', true], ['GateControl_Pro_KS_D', false], ['GateControl_Pro_KS_E', false]]);
+  });
+  it('there twice, once off: off', () => {
+    assert.deepEqual([...KillSwitch.parseRules(block('GateControl_Pro_KS_A', 'Nein') + block('GateControl_Pro_KS_A', 'Ja'), re)], [['GateControl_Pro_KS_A', false]]);
+    assert.equal(KillSwitch.parseRules('', re).size, 0);
+  });
+});
+
 describe('KillSwitch enable/disable', () => {
   it('saves the per-profile policy, blocks outbound and restores exactly the saved policy', async () => {
     const fw = new FakeFirewall(USER_POLICY);

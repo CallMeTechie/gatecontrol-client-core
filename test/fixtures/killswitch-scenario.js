@@ -2,7 +2,8 @@
 
 // What the kill switch tells Windows from switching on to cleaning up after a crash. test/killswitch-system.test.js runs it
 // through src/system and compares with killswitch-calls.json. That file was written by running this scenario with the class
-// as it was before src/system; change it only when the commands are meant to change.
+// as it was before src/system; change it only when the commands are meant to change. Since then: „enable again“ looks
+// whether policy and rules are still as set.
 
 const { FakeFirewall } = require('./fake-firewall');
 

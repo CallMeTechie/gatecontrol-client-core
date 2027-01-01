@@ -67,6 +67,222 @@ describe('killSwitch through src/system', () => {
     assert.deepEqual(await ks.recover(), { ok: false, code: 'invalid' });
   });
 
+  const failing = (what) => { fw.failOn = (args) => (what(args) ? new Error('failed') : null); };
+  const blocks = () => Object.values(fw.policy).every((p) => p.endsWith(',blockoutbound'));
+
+  it('off, but one rule stays: not on any more, and on again really blocks', async () => {
+    const app = new KillSwitchControl(make());
+    await app.enable();
+    failing((a) => a[2] === 'delete' && a[4].endsWith('_Allow_API'));
+    await assert.rejects(app.disable(), (e) => e.code === 'firewall');
+    assert.deepEqual(fw.policy, POLICY, 'it is open');
+    assert.equal(app.enabled, false);
+    fw.failOn = null;
+    await app.enable();
+    assert.equal(app.enabled, true);
+    assert.ok(blocks());
+    assert.equal(fw.rules.filter((r) => r.name.endsWith('_Allow_API')).length, 1);
+    await app.disable();
+    assert.deepEqual([fw.policy, fw.rules], [POLICY, []]);
+  });
+
+  it('somebody else changed policy or rules: on sets them again; nothing changed: nothing is set', async () => {
+    const app = new KillSwitchControl(make());
+    await app.enable();
+    const count = fw.rules.length;
+    fw.calls.length = 0;
+    await app.enable();
+    assert.ok(fw.calls.length && fw.calls.every((c) => c.includes('show')), 'only looked');
+    for (const change of [() => { fw.policy.public = OPEN; }, () => { fw.policy = { ...POLICY }; }, () => { fw.rules.pop(); }]) {
+      change();
+      await app.enable();
+      assert.ok(blocks());
+      assert.equal(fw.rules.length, count);
+    }
+    await app.disable();
+    assert.deepEqual([fw.policy, fw.rules], [POLICY, []], 'the policy of before, not the block');
+  });
+
+  it('on fails and cannot be taken back: on, as it blocks, so the app cleans up when it ends', async () => {
+    const app = new KillSwitchControl(make());
+    let sets = 0;
+    failing((a) => a[1] === 'set' && ++sets > 2); // two profiles are blocked, the third and the way back fail
+    await assert.rejects(app.enable(), (e) => e.code === 'firewall' && /Rollback/.test(e.message));
+    assert.match(fw.policy.domain, /,blockoutbound$/);
+    assert.equal(app.enabled, true);
+    fw.failOn = null;
+    await app.disable();
+    assert.deepEqual([app.enabled, fw.policy, fw.rules], [false, POLICY, []]);
+  });
+
+  it('on fails before it blocks: off', async () => {
+    const app = new KillSwitchControl(make());
+    failing((a) => a[2] === 'add' && a[4].endsWith('_Allow_DHCP'));
+    await assert.rejects(app.enable());
+    assert.deepEqual([app.enabled, fw.policy, fw.rules], [false, POLICY, []]);
+  });
+
+  const wanted = () => fw.rules.map((r) => r.name).sort();
+
+  it('on was broken off and could not be taken back: on again makes it complete', async () => {
+    const app = new KillSwitchControl(make());
+    await app.enable();
+    const all = wanted();
+    await app.disable();
+    for (let n = 1; n <= 30; n++) {
+      let k = 0;
+      failing((a) => !a.includes('show') && ++k > n);
+      await app.enable().catch(() => {});
+      fw.failOn = null;
+      await app.enable();
+      assert.deepEqual(wanted(), all, `broken off after ${n} changes`);
+      assert.ok(blocks());
+      await app.disable();
+      assert.deepEqual([fw.policy, fw.rules], [POLICY, []]);
+    }
+  });
+
+  it('it blocks and on again fails: the block stays, the server can be reached, and it says so', async () => {
+    const app = new KillSwitchControl(make());
+    await app.enable();
+    const lost = () => { fw.rules = fw.rules.filter((r) => !/DHCP/.test(r.name)); };
+    lost();
+    const seen = [];
+    failing((a) => { seen.push(blocks() && fw.rules.some((r) => r.name.endsWith('_Allow_WG_Endpoint'))); return a[2] === 'add'; });
+    await assert.rejects(app.enable(), (e) => e.code === 'firewall');
+    assert.equal(app.enabled, true);
+    assert.ok(blocks() && seen.every(Boolean), 'never open');
+    fw.failOn = null;
+    fw.calls.length = 0;
+    await app.enable();
+    assert.deepEqual(fw.calls.filter((c) => !c.includes('show')).map((c) => c[2]), ['add', 'add'], 'only what is missing');
+  });
+
+  it('another server, a rule turned off, a network that is gone: put right, the server last', async () => {
+    let config = CONFIG.replace('vpn.example.com', '203.0.113.10');
+    let nets = parts.networkInterfaces();
+    const app = new KillSwitchControl(make({ config: async () => config, more: { networkInterfaces: () => nets } }));
+    await app.enable();
+    fw.calls.length = 0;
+    config = config.replace('203.0.113.10:51820', '203.0.113.99:443');
+    nets = {};
+    fw.rules.find((r) => r.name.endsWith('_Allow_Loopback')).off = true;
+    await app.enable();
+    const server = fw.rules.find((r) => r.name.endsWith('_Allow_WG_Endpoint')).args;
+    assert.ok(server.includes('remoteip=203.0.113.99') && server.includes('remoteport=443'));
+    assert.ok(!fw.rules.some((r) => r.off || /PhysNet/.test(r.name)));
+    const added = fw.calls.filter((c) => c[2] === 'add').map((c) => c[4].replace(/.*_Allow_/, ''));
+    assert.deepEqual(added, ['Loopback', 'WG_Endpoint', 'WG_Endpoint_In', 'API']);
+    assert.ok(!fw.calls.some((c) => c[1] === 'set'), 'the block is not touched');
+  });
+
+  it('the policy the person had changed meanwhile is the one that comes back', async () => {
+    const app = new KillSwitchControl(make());
+    await app.enable();
+    fw.policy = { ...fw.policy, private: 'allowinbound,allowoutbound' };
+    await app.enable();
+    assert.ok(blocks());
+    await app.disable();
+    assert.deepEqual(fw.policy, { ...POLICY, private: 'allowinbound,allowoutbound' });
+    // off failed at a rule only; then the person blocks a profile: it is hers, not ours
+    await app.enable();
+    failing((a) => a[2] === 'delete');
+    await assert.rejects(app.disable());
+    fw.failOn = null;
+    fw.policy = { ...POLICY, public: 'blockinbound,blockoutbound' };
+    await app.enable();
+    await app.disable();
+    assert.deepEqual([fw.policy, fw.rules], [{ ...POLICY, public: 'blockinbound,blockoutbound' }, []]);
+  });
+
+  it('the next start cannot clean up: on and off later still bring back what the person had', async () => {
+    const own = { ...POLICY, domain: 'allowinbound,allowoutbound', public: 'blockinbound,blockoutbound' };
+    for (const broken of [(a) => a[1] === 'set', () => true]) {
+      fw = new FakeFirewall(own);
+      await new KillSwitchControl(make()).enable();
+      const next = new KillSwitchControl(make());
+      failing(broken);
+      await assert.rejects(next.recoverStaleState({}));
+      assert.equal(next.enabled, true);
+      fw.failOn = null;
+      await next.enable();
+      assert.ok(blocks());
+      await next.disable();
+      assert.deepEqual([next.enabled, fw.policy, fw.rules], [false, own, []]);
+    }
+  });
+
+  it('netsh does not answer: counted as blocked, and not waited for at every rule', async () => {
+    const silent = (what, works = false) => async (args) => {
+      if (!what(args)) return fw.netsh(args);
+      if (works) await fw.netsh(args); else fw.calls.push(args);
+      throw Object.assign(new Error('no answer'), { killed: true });
+    };
+    // the block arrives, the answer does not; the way back fails as well
+    let sets = 0;
+    const late = new KillSwitchControl(make({ netsh: (args) => (args[1] === 'set' && ++sets > 1 ? silent(() => true)(args) : silent((a) => a[1] === 'set', true)(args)) }));
+    await assert.rejects(late.enable());
+    assert.match(fw.policy.domain, /,blockoutbound$/);
+    assert.equal(late.enabled, true);
+
+    fw = new FakeFirewall(POLICY);
+    fs.rmSync(path.join(dir, 'pro.json'), { force: true });
+    let stuck = false;
+    const app = new KillSwitchControl(make({ netsh: (args) => silent((a) => stuck && a[2] === 'delete')(args) }));
+    await app.enable();
+    stuck = true;
+    fw.calls.length = 0;
+    await assert.rejects(app.disable());
+    assert.equal(fw.calls.filter((c) => c[2] === 'delete').length, 1);
+    stuck = false;
+    await app.enable();
+    await app.disable();
+    assert.deepEqual([fw.policy, fw.rules], [POLICY, []]);
+  });
+
+  it('the addresses of the server in another order: nothing to do', async () => {
+    let ips = ['203.0.113.11', '203.0.113.10'];
+    const app = new KillSwitchControl(make({ more: { dnsLookup: async () => ips.map((address) => ({ address, family: 4 })) } }));
+    await app.enable();
+    ips = [...ips].reverse();
+    fw.calls.length = 0;
+    await app.enable();
+    assert.ok(fw.calls.every((c) => c.includes('show')));
+  });
+
+  it('taken over at the start only when everything still holds', async () => {
+    for (const change of [() => { fw.rules.pop(); }, () => { fw.policy.public = OPEN; }, () => { fw.rules[0].off = true; }]) {
+      await new KillSwitchControl(make()).enable();
+      change();
+      const next = new KillSwitchControl(make());
+      assert.equal(await next.recoverStaleState({ keepActive: true }), 'cleaned');
+      assert.deepEqual([next.enabled, fw.policy, fw.rules], [false, POLICY, []]);
+    }
+  });
+
+  it('on is asked with a configuration that is no good, and the block is gone: not on', async () => {
+    let config = CONFIG;
+    const app = new KillSwitchControl(make({ config: async () => config }));
+    await app.enable();
+    fw.policy = { ...POLICY };
+    config = 'x';
+    await assert.rejects(app.enable(), (e) => e.code === 'bad_config');
+    assert.equal(app.enabled, false);
+  });
+
+  it('a source that throws: a code of its own, without its text', async () => {
+    const lines = [];
+    const ks = createSystem({
+      edition: 'pro', log: { info() {}, debug() {}, warn: (l) => lines.push(l), error: (l) => lines.push(l) },
+      source: { config: async () => { throw Object.assign(new Error("EACCES: open 'C:\\Users\\a\\x.conf'"), { code: 'EACCES' }); } },
+      parts: { killSwitch: { ...parts, netsh: fw.netsh, stateFile: null } },
+    }).killSwitch;
+    const a = await ks.enable();
+    assert.deepEqual([a.ok, a.code, a.enabled], [false, 'source', false]);
+    assert.doesNotMatch(JSON.stringify([a, lines]), /Users/);
+    assert.match(lines.join(), /EACCES/);
+  });
+
   it('the app: enabled without asking, errors as before, cleaning up at the start', async () => {
     const app = new KillSwitchControl(make());
     assert.equal(app.enabled, false);
