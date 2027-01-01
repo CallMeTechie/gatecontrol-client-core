@@ -129,6 +129,7 @@ const DEFAULT_TIMING = {
   retryMinMs: 60 * 1000,
   retryMaxMs: 15 * 60 * 1000,
   emitMs: 250,
+  statfsMs: 3000,             // a drive that does not say how much is free
   saveEvery: 200,             // the state file is written every 200 actions (and at the end)
   watch: true,
 };
@@ -751,8 +752,8 @@ class DriveSync extends EventEmitter {
   // ── The queue ────────────────────────────────────────────
 
   /** Runs every folder (full: also scans the PC). */
-  syncAll({ full = true } = {}) {
-    for (const f of this._cfg.folders) this.sync(f.id, { full });
+  syncAll({ full = true, byHand = false } = {}) {
+    for (const f of this._cfg.folders) this.sync(f.id, { full, byHand });
     return { ok: true };
   }
 
@@ -760,9 +761,10 @@ class DriveSync extends EventEmitter {
     for (const f of this._cfg.folders) if (f.mode === 'sync') this.sync(f.id, { full: false, remote });
   }
 
-  /** Queues a run of the folder `id` → { ok }. Runs one folder after the other. */
-  sync(id, { full = true, remote = false } = {}) {
+  /** Queues a run of the folder `id` → { ok }. Runs one folder after the other. byHand: also what waits for space is tried. */
+  sync(id, { full = true, remote = false, byHand = false } = {}) {
     if (!this._folder(id)) return { ok: false, code: 'not_found' };
+    if (byHand) Object.assign(this._runtime(id), { full: null, probe: null });
     const q = this._queue.get(id) || { full: false, remote: true };
     q.full = q.full || full;
     q.remote = q.remote && remote;
@@ -1309,18 +1311,18 @@ class DriveSync extends EventEmitter {
       this._check(f);
       const loads = a.op === 'download' || a.op === 'merge';
       if (loads && ctx.full) { rt.done++; continue; }
+      const room = loads ? await this._room(ctx, a) : null;
+      if (room === 'no') { this._waits(ctx); continue; }
       try {
-        if (loads && !(await this._fits(ctx, a))) throw new DriveError('no space left on this PC', { code: 'disk_full' });
         await this._do(ctx, a);
+        if (room === 'try') rt.hintWrong = true; // the drive names less than there is
         if (loads) rt.full = null;
       } catch (err) {
         if (err instanceof SyncStop || isNetwork(err) || isLocked(err)) throw err;
         if (loads && isFull(err)) {
           // what goes to Drive still does
-          await this._noRoom(ctx, a);
-          rt.done++;
-          rt.current = null;
-          this._emit();
+          await this._noRoom(ctx, room);
+          this._waits(ctx);
           continue;
         }
         if (SC.isRefusal(err.code)) {
@@ -1342,36 +1344,54 @@ class DriveSync extends EventEmitter {
     if (reassert && !rt.failed) st.reassert = false;
   }
 
-  /** Bytes free where the folder lies, or null (unknown). */
+  /** Bytes free where the folder lies, or null (unknown, or a drive that does not answer). */
   async _free(ctx) {
+    let timer;
     try {
-      const s = await this.statfs(ctx.root);
-      const n = Number(s.bavail) * Number(s.bsize);
+      const late = new Promise((r) => { timer = setTimeout(() => r(null), this.timing.statfsMs); });
+      const s = await Promise.race([this.statfs(ctx.root), late]);
+      const n = s ? Number(s.bavail) * Number(s.bsize) : NaN;
       return Number.isFinite(n) ? n : null;
-    } catch { return null; }
+    } catch { return null; } finally { clearTimeout(timer); }
   }
 
   /**
-   * Is there room for a file that is to be loaded? Asked before, so a full disk costs no data. After a write that failed for
-   * want of space (a quota of the person is not seen in the free bytes) nothing is tried until there is more of it, or a while
-   * has passed.
+   * Is there room for a file that is to be loaded? 'yes' | 'no' | 'try'. Asked before, so a full disk costs no data. The free
+   * bytes are a hint only: some network and cloud drives name 0 or too little. So where they say no, one file per pause is tried
+   * all the same ('try'); if that works, the hint is not asked for this folder any more.
+   * After a write that failed although there seemed to be room (a quota) nothing is loaded until there is more, or the pause is
+   * over. „Jetzt abgleichen“ ends both pauses.
    */
-  async _fits(ctx, a) {
+  async _room(ctx, a) {
+    const { rt } = ctx;
     const free = await this._free(ctx);
-    const was = ctx.rt.full;
-    if (was && this.now() < was.until && (free === null || was.free === null || free <= was.free)) { ctx.full = true; return false; }
-    return free === null || !Number.isFinite(a.size) || a.size <= free;
+    if (rt.full && this.now() < rt.full.until && (free === null || rt.full.free === null || free <= rt.full.free)) { ctx.full = true; return 'no'; }
+    if (rt.hintWrong || free === null || !Number.isFinite(a.size) || a.size <= free) return 'yes';
+    if (rt.probe && this.now() < rt.probe.until) return 'no';
+    rt.probe = this._pause(rt.probe);
+    return 'try';
   }
 
-  async _noRoom(ctx, a) {
-    const { rt } = ctx;
+  _pause(before) {
+    const times = before ? before.times + 1 : 1;
+    return { times, until: this.now() + Math.min(FULL_MAX_MS, FULL_MIN_MS * 2 ** (times - 1)) };
+  }
+
+  /** Writing failed for want of space. With 'try' the hint was right, smaller files may still fit. */
+  async _noRoom(ctx, room) {
+    if (room === 'try') return;
+    ctx.full = true;
+    ctx.rt.hintWrong = false;
+    ctx.rt.full = { ...this._pause(ctx.rt.full), free: await this._free(ctx) };
+  }
+
+  /** A file from Drive waits for space. */
+  _waits(ctx) {
     if (!ctx.noRoom) this.log.warn('Drive sync: no space left on this PC — files from Drive wait');
     ctx.noRoom = true;
-    const free = await this._free(ctx);
-    if (ctx.full || (free !== null && Number.isFinite(a.size) && a.size > free)) return; // not tried: smaller ones may fit
-    ctx.full = true;
-    const times = rt.full ? rt.full.times + 1 : 1;
-    rt.full = { free, times, until: this.now() + Math.min(FULL_MAX_MS, FULL_MIN_MS * 2 ** (times - 1)) };
+    ctx.rt.done++;
+    ctx.rt.current = null;
+    this._emit();
   }
 
   /**

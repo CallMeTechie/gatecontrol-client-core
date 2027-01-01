@@ -570,8 +570,8 @@ function registerDriveHandlers(handle, { drive: s, sync = null, maps = null, str
     }));
     handle('drive:sync:home', wrap(async (a) => (typeof a.on === 'boolean' ? sync.setHome(a.on) : invalid())));
     handle('drive:sync:run', wrap(async (a) => {
-      if (a.id === undefined || a.id === null) return sync.syncAll({ full: true });
-      return isFolderId(a.id) ? sync.sync(a.id, { full: true }) : invalid();
+      if (a.id === undefined || a.id === null) return sync.syncAll({ full: true, byHand: true });
+      return isFolderId(a.id) ? sync.sync(a.id, { full: true, byHand: true }) : invalid();
     }));
     handle('drive:sync:deletes', wrap(async (a) => (isFolderId(a.id) && (a.decision === 'apply' || a.decision === 'restore') ? sync.confirmDeletes(a.id, a.decision) : invalid())));
     handle('drive:sync:open', wrap(async (a) => (isFolderId(a.id) ? sync.openFolder(a.id) : invalid())));
