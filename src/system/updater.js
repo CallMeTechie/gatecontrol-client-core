@@ -78,6 +78,9 @@ const CHANNELS = ['stable', 'beta'];
 const INSTALLER_ARGS = Object.freeze(['--updated']);
 // So lange wird der gestartete Installer beobachtet, bevor die App sich beendet.
 const LAUNCH_GRACE_MS = 1500;
+// Ein Virenscanner oder die Suche hat eine Datei, die eben geschrieben wurde, manchmal kurz offen.
+const HOLD_MS = 8000;
+const HOLD_AGAIN_MS = 200;
 
 /**
  * PEM → Ed25519-KeyObject, sonst null (Platzhalter, leer, anderer Typ, kaputt).
@@ -239,6 +242,7 @@ class Updater {
     this.problem = null; // warum ein angebotenes Update nicht geladen werden kann: 'no_folder'
     this._ownDir = false; // downloadDir gehört nur dem Updater
     this._hold = hold;
+    this._holdMs = HOLD_MS;
     this._folder = adminDir;
     this._spawn = spawn || childProcess.spawn;
     this._openPath = openPath || ((p) => shell.openPath(p));
@@ -719,7 +723,8 @@ class Updater {
       });
       stream.on('error', finish);
       writer.on('error', finish);
-      writer.on('finish', () => finish());
+      // erst wenn die Datei zu ist: Solange sie hier zum Schreiben offen ist, lässt sie sich nicht festhalten
+      writer.on('close', () => finish(writer.writableFinished ? null : new Error('Download nicht zu Ende geschrieben')));
       stream.pipe(writer);
     });
   }
@@ -781,6 +786,27 @@ class Updater {
   }
 
   /**
+   * Die geladene Datei festhalten, sodass niemand sie ändert. Hat sie gerade jemand offen, wird es einige Sekunden lang wieder versucht.
+   * @returns {Promise<{ file: string, release: () => void } | { err: Error } | null>} null: Es ist keine da
+   */
+  async _holdInstaller() {
+    const end = Date.now() + this._holdMs;
+    for (let n = 1; ; n++) {
+      if (this._dl) await this._dl.promise.catch(() => {});
+      if (!this.isUpdateReady()) return null;
+      const file = this.downloadPath;
+      try {
+        const release = this._hold(file);
+        if (n > 1) this.log.info(`Installer festgehalten, beim ${n}. Versuch`);
+        return { file, release };
+      } catch (err) {
+        if (err.code !== 'EBUSY' || Date.now() >= end) return { err };
+      }
+      await new Promise((r) => { setTimeout(r, HOLD_AGAIN_MS); });
+    }
+  }
+
+  /**
    * Schritt 2: Installer starten (erneut gehasht) und kurz beobachten.
    * @returns {Promise<{ok: true, via: 'spawn'|'shell'} | {ok: false, code: string, message: string}>}
    */
@@ -791,16 +817,16 @@ class Updater {
     let held = false;
     try {
       // Von der Prüfung bis zum Start festhalten: Gestartet wird genau die geprüfte Datei.
-      if (this._dl) await this._dl.promise.catch(() => {});
-      if (this.isUpdateReady()) {
-        try { release = this._hold(this.downloadPath); held = true; } catch (err) {
-          this.log.error(`Installer lässt sich nicht festhalten: ${err.message}`);
-          return { ok: false, code: 'verify_failed', message: 'Installer ist gerade in Benutzung' };
-        }
+      const mine = await this._holdInstaller();
+      if (mine?.err) {
+        this.log.error(`Installer lässt sich nicht festhalten: ${mine.err.message}`);
+        return { ok: false, code: 'verify_failed', message: 'Installer ist gerade in Benutzung' };
       }
+      if (mine) { release = mine.release; held = true; }
       const v = await this._verifyInstaller();
       if (!v.ok) return v;
       const file = this.downloadPath;
+      if (mine && mine.file !== file) return { ok: false, code: 'busy', message: 'Inzwischen wurde eine andere Version geladen' };
       this.log.info(`Starte Installer: "${file}" ${INSTALLER_ARGS.join(' ')} (SHA-256 ${v.sha256})`);
 
       let direct = await this._spawnInstaller(file);

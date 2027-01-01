@@ -52,10 +52,11 @@ describe('Updater on Windows', { skip: process.platform !== 'win32' }, () => {
       ? { data: { ok: true, available: true, version: '99.0.0', downloadUrl: `https://example.com/${FILE}`, fileName: FILE, fileSize: body.length, manifest, signature: crypto.sign(null, Buffer.from(manifest), privateKey).toString('base64') } }
       : { data: Readable.from([body]) });
   });
+  const allOver = () => Promise.all(children.map((c) => (c.exitCode === null && c.signalCode === null ? new Promise((ok) => { c.ref(); c.once('exit', ok); c.kill(); }) : null)));
   after(async () => {
     axios.get = realGet;
     // the updater lets go of the program it started (unref), so that the app can end; here its end is waited for
-    await Promise.all(children.map((c) => (c.exitCode === null ? new Promise((ok) => { c.ref(); c.once('exit', ok); c.kill(); }) : null)));
+    await allOver();
     if (folder) fs.rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
@@ -89,5 +90,31 @@ describe('Updater on Windows', { skip: process.platform !== 'win32' }, () => {
     assert.equal(args, '--updated');
     t.diagnostic(`UPDATER-RESULT started ${starts}x while held: ${starts === 1}`);
     assert.equal(starts, 1, warn.join('\n'));
+  });
+
+  /** Another process has the file open for writing, as long as it is told. */
+  async function somebodyHas(file, ms) {
+    const c = spawn(systemExe('powershell'), ['-NoProfile', '-NonInteractive', '-Command', `${PS_MODULES}$f = [IO.File]::Open($env:GC_FILE, 'Open', 'ReadWrite', 'ReadWrite'); [Console]::Out.WriteLine('open'); Start-Sleep -Milliseconds ${ms}; $f.Close()`],
+      { env: { ...powershellEnv(), GC_FILE: file }, stdio: ['ignore', 'pipe', 'inherit'] });
+    children.push(c);
+    await new Promise((ok, no) => { c.stdout.once('data', ok); c.once('exit', (code) => no(new Error(`exit ${code}`))); });
+    return c;
+  }
+
+  it('another program has it open: for a moment it is waited for, for good nothing is started', async () => {
+    await allOver(); // Windows lets nobody write to a program that runs
+    const warn = [];
+    let starts = 0;
+    const u = updater(warn, (file, args, o) => { starts++; const c = spawn(file, args, o); children.push(c); return c; });
+    assert.equal((await u.check()).version, '99.0.0');
+    const c = await somebodyHas(u.downloadPath, 60000);
+    u._holdMs = 1000;
+    assert.equal((await u.launchInstaller()).code, 'verify_failed');
+    assert.equal(starts, 0);
+    await new Promise((ok) => { c.once('exit', ok); c.kill(); });
+    u._holdMs = 8000;
+    await somebodyHas(u.downloadPath, 1500);
+    assert.deepEqual(await u.launchInstaller(), { ok: true, via: 'spawn' }, warn.join('\n'));
+    assert.equal(starts, 1);
   });
 });
