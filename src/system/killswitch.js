@@ -177,7 +177,8 @@ class KillSwitch {
    * Kill-Switch deaktivieren: gesicherte Policy wiederherstellen, alle
    * GateControl-Regeln löschen. Wirft, wenn etwas davon fehlschlägt —
    * der persistierte Zustand bleibt dann erhalten, damit ein späterer
-   * Aufruf (oder der nächste App-Start) es erneut versucht.
+   * Aufruf (oder der nächste App-Start) es erneut versucht. `enabled` sagt
+   * danach, ob die Firewall noch sperrt.
    */
   disable() {
     return this._serialize(() => this._disable());
@@ -247,8 +248,12 @@ class KillSwitch {
 
   async _enable(from) {
     if (this.enabled) {
-      this.log.debug('Kill-switch already active');
-      return;
+      if (await this._intact()) {
+        this.log.debug('Kill-switch already active');
+        return;
+      }
+      this.log.warn('Kill-switch counted as active, but firewall policy or rules are not as set — setting them again');
+      this.enabled = await this._stillBlocks(this._savedPolicy);
     }
 
     this.log.info('Enabling kill-switch...');
@@ -295,12 +300,21 @@ class KillSwitch {
     }
     const endpointRemote = endpointIps.join(',');
 
-    // Gesicherte Policy bestimmen. Liegt noch ein Zustand aus einer
-    // abgestürzten Sitzung vor, ist die aktuelle Policy bereits
-    // "blockoutbound" — dann gilt die damals gesicherte Policy.
+    // Gesicherte Policy bestimmen. Liegt noch ein Zustand vor (Absturz,
+    // gescheitertes Ausschalten) und sperrt die aktuelle Policy, ist das
+    // unsere Sperre — dann gilt die damals gesicherte Policy.
     const staleState = await this._loadState();
-    let savedPolicy = staleState && staleState.savedPolicy;
-    if (!savedPolicy) {
+    const earlier = (staleState && staleState.savedPolicy) || this._savedPolicy;
+    let savedPolicy;
+    if (earlier) {
+      savedPolicy = earlier;
+      try {
+        const current = await this._getCurrentPolicy();
+        if (!PROFILES.some(p => current[p].endsWith(',blockoutbound'))) savedPolicy = current;
+      } catch (err) {
+        this.log.warn('Kill-switch: current firewall policy could not be read, using the saved one:', err.message);
+      }
+    } else {
       savedPolicy = await this._getCurrentPolicy();
       savedPolicy = await this._repairPolicyIfLeftover(savedPolicy);
     }
@@ -455,6 +469,7 @@ class KillSwitch {
 
     this.log.info('Disabling kill-switch...');
     const errors = [];
+    let policyRestored = false;
 
     try {
       if (savedPolicy) {
@@ -471,6 +486,7 @@ class KillSwitch {
           this.log.warn('Firewall policy repaired without saved state (outbound set to allow)');
         }
       }
+      policyRestored = true;
     } catch (err) {
       errors.push(err);
     }
@@ -484,6 +500,8 @@ class KillSwitch {
     if (errors.length > 0) {
       const msg = errors.map(e => e.message).join('; ');
       this.log.error('Kill-switch could not be fully disabled:', msg);
+      // „An“ heißt: Die Firewall sperrt noch wegen uns. Bleibt nur eine Regel stehen, ist sie schon offen.
+      this.enabled = policyRestored ? false : await this._stillBlocks(savedPolicy);
       throw new Error(`Kill-Switch konnte nicht vollständig deaktiviert werden: ${msg}`);
     }
 
@@ -493,6 +511,29 @@ class KillSwitch {
     this._createdRules = [];
     this._localSubnetRuleNames = [];
     this.log.info('Kill-switch disabled');
+  }
+
+  /** Gilt alles noch, was _enable gesetzt hat? Im Zweifel nein, dann wird es neu gesetzt. */
+  async _intact() {
+    try {
+      const policy = await this._getCurrentPolicy();
+      if (!PROFILES.every(p => policy[p].endsWith(',blockoutbound'))) return false;
+      const there = new Set(await this._listRuleNames());
+      return this._createdRules.length > 0 && this._createdRules.every(n => there.has(n));
+    } catch (err) {
+      this.log.warn('Kill-switch: state of the firewall could not be read:', err.message);
+      return false;
+    }
+  }
+
+  /** Sperrt ein Profil, das vor dem Einschalten nicht gesperrt hat? Im Zweifel ja, dann wird weiter aufgeräumt. */
+  async _stillBlocks(savedPolicy) {
+    try {
+      const policy = await this._getCurrentPolicy();
+      return PROFILES.some(p => policy[p].endsWith(',blockoutbound') && !(savedPolicy && savedPolicy[p].endsWith(',blockoutbound')));
+    } catch {
+      return true;
+    }
   }
 
   async _resolveEndpoint(endpoint) {

@@ -67,6 +67,84 @@ describe('killSwitch through src/system', () => {
     assert.deepEqual(await ks.recover(), { ok: false, code: 'invalid' });
   });
 
+  const failing = (what) => { fw.failOn = (args) => (what(args) ? new Error('failed') : null); };
+  const blocks = () => Object.values(fw.policy).every((p) => p.endsWith(',blockoutbound'));
+
+  it('off, but one rule stays: not on any more, and on again really blocks', async () => {
+    const app = new KillSwitchControl(make());
+    await app.enable();
+    failing((a) => a[2] === 'delete' && a[4].endsWith('_Allow_API'));
+    await assert.rejects(app.disable(), (e) => e.code === 'firewall');
+    assert.deepEqual(fw.policy, POLICY, 'it is open');
+    assert.equal(app.enabled, false);
+    fw.failOn = null;
+    await app.enable();
+    assert.equal(app.enabled, true);
+    assert.ok(blocks());
+    assert.equal(fw.rules.filter((r) => r.name.endsWith('_Allow_API')).length, 1);
+    await app.disable();
+    assert.deepEqual([fw.policy, fw.rules], [POLICY, []]);
+  });
+
+  it('somebody else changed policy or rules: on sets them again; nothing changed: nothing is set', async () => {
+    const app = new KillSwitchControl(make());
+    await app.enable();
+    const count = fw.rules.length;
+    fw.calls.length = 0;
+    await app.enable();
+    assert.ok(fw.calls.length && fw.calls.every((c) => c.includes('show')), 'only looked');
+    for (const change of [() => { fw.policy.public = OPEN; }, () => { fw.policy = { ...POLICY }; }, () => { fw.rules.pop(); }]) {
+      change();
+      await app.enable();
+      assert.ok(blocks());
+      assert.equal(fw.rules.length, count);
+    }
+    await app.disable();
+    assert.deepEqual([fw.policy, fw.rules], [POLICY, []], 'the policy of before, not the block');
+  });
+
+  it('on fails and cannot be taken back: on, as it blocks, so the app cleans up when it ends', async () => {
+    const app = new KillSwitchControl(make());
+    let sets = 0;
+    failing((a) => a[1] === 'set' && ++sets > 2); // two profiles are blocked, the third and the way back fail
+    await assert.rejects(app.enable(), (e) => e.code === 'firewall' && /Rollback/.test(e.message));
+    assert.match(fw.policy.domain, /,blockoutbound$/);
+    assert.equal(app.enabled, true);
+    fw.failOn = null;
+    await app.disable();
+    assert.deepEqual([app.enabled, fw.policy, fw.rules], [false, POLICY, []]);
+  });
+
+  it('on fails before it blocks: off', async () => {
+    const app = new KillSwitchControl(make());
+    failing((a) => a[2] === 'add' && a[4].endsWith('_Allow_DHCP'));
+    await assert.rejects(app.enable());
+    assert.deepEqual([app.enabled, fw.policy, fw.rules], [false, POLICY, []]);
+  });
+
+  it('on is asked with a configuration that is no good, and the block is gone: not on', async () => {
+    let config = CONFIG;
+    const app = new KillSwitchControl(make({ config: async () => config }));
+    await app.enable();
+    fw.policy = { ...POLICY };
+    config = 'x';
+    await assert.rejects(app.enable(), (e) => e.code === 'bad_config');
+    assert.equal(app.enabled, false);
+  });
+
+  it('a source that throws: a code of its own, without its text', async () => {
+    const lines = [];
+    const ks = createSystem({
+      edition: 'pro', log: { info() {}, debug() {}, warn: (l) => lines.push(l), error: (l) => lines.push(l) },
+      source: { config: async () => { throw Object.assign(new Error("EACCES: open 'C:\\Users\\a\\x.conf'"), { code: 'EACCES' }); } },
+      parts: { killSwitch: { ...parts, netsh: fw.netsh, stateFile: null } },
+    }).killSwitch;
+    const a = await ks.enable();
+    assert.deepEqual([a.ok, a.code, a.enabled], [false, 'source', false]);
+    assert.doesNotMatch(JSON.stringify([a, lines]), /Users/);
+    assert.match(lines.join(), /EACCES/);
+  });
+
   it('the app: enabled without asking, errors as before, cleaning up at the start', async () => {
     const app = new KillSwitchControl(make());
     assert.equal(app.enabled, false);

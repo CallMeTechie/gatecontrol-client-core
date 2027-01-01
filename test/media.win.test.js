@@ -22,7 +22,7 @@ const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 
-const { createSystem } = require('../src/system');
+const { createLanRoute } = require('../src/system');
 const LanRoute = require('../src/system/lan-route');
 const MediaNet = require('../src/services/media-net');
 const { SmbShare, loadWnet } = require('../src/services/media-share');
@@ -162,7 +162,7 @@ describe('Medien on Windows: the spike — LAN binding while the tunnel carries 
     // 192.168.250.0/24 into the tunnel; the LAN has no such network: the bound way is the LAN's default gateway
     const nas = '192.168.250.20';
     await run('netsh', ['interface', 'ip', 'add', 'route', '192.168.250.0/24', `interface=${tunIndex}`, `nexthop=${TUN_IP}`, 'metric=5', 'store=active']);
-    const route = createSystem().lanRoute;
+    const route = createLanRoute();
     const ask = { nas, lanAddress: lan };
     try {
       await sleep(1000);

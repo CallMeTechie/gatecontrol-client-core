@@ -22,7 +22,7 @@
  *   system.names      the names inside the VPN through its own name server (NRPT); dns-policy.js
  *     update({ force })             → { ok, zones: ['.zone'] }   the rules become what source.names() says; zones: with a rule now
  *     clear()                       → { ok }
- *     codes: off (the source has nothing) · failed
+ *     codes: off (the source has nothing) · source · failed
  *
  *   system.killSwitch   nothing but the tunnel and the home network gets out; killswitch.js
  *     enable()                      → { ok, enabled }
@@ -30,19 +30,36 @@
  *     recover({ keep })             → { ok, enabled, result: 'none' | 'kept' | 'cleaned' }   what an earlier run left behind;
  *                                     keep: take it over instead (the setting is on and the tunnel is up)
  *     state()                       → { ok, enabled, active }   active: also left from an earlier run
- *     codes: off (no configuration) · bad_config · endpoint (its name cannot be resolved) · firewall; with `detail`, a text
+ *     codes: off (no configuration) · source · bad_config · endpoint (its name cannot be resolved) · firewall; with `detail`, a text
+ *     enabled: the firewall blocks because of it, also after an order that failed.
  *     The app uses it through services/killswitch-control.js.
  *
- * `source` is where an area gets what an order must not carry (addresses, names, configurations):
+ * `source` is where an area gets what an order must not carry (addresses, names, configurations). One that throws: code
+ * 'source', its own text stays out.
  *   names() → { internalDns, wgConfig } | null   (as utils/dns-rules.js rulesFor takes it; null: not connected)
  *   config() → the text of the WireGuard configuration | null
  */
 
 const { rulesFor } = require('../utils/dns-rules');
+const editions = require('../services/editions');
 const { area } = require('./area');
 const DnsPolicy = require('./dns-policy');
 const GateDropFirewall = require('./gatedrop-firewall');
 const LanRoute = require('./lan-route');
+
+/**
+ * What the source says; null when it has nothing. An error of it gets a code of its own; its text (it may name a path) goes
+ * neither into the answer nor into the log.
+ */
+async function ask(source, what, log) {
+  if (!source[what]) return null;
+  try {
+    return await source[what]();
+  } catch (err) {
+    log?.warn(`source.${what} failed (${(err && err.code) || (err && err.name) || 'error'})`);
+    throw Object.assign(new Error('Die Angaben der App konnten nicht gelesen werden'), { reason: 'source' });
+  }
+}
 
 function lanRoute(log, parts) {
   const route = new LanRoute({ log, ...parts });
@@ -79,9 +96,10 @@ function names(log, source, parts) {
     orders: {
       update: {
         takes: { force: 'flag' },
-        codes: ['off'],
+        codes: ['off', 'source'],
         async run({ force }) {
-          const now = source.names ? await source.names() : null;
+          let now;
+          try { now = await ask(source, 'names', log); } catch (err) { return { ok: false, code: err.reason, detail: err.message }; }
           return now ? { ok: true, zones: await policy.sync(rulesFor(now), { force }) } : { ok: false, code: 'off' };
         },
       },
@@ -100,11 +118,11 @@ function killSwitch(log, edition, source, parts) {
     }
     return made;
   };
-  const codes = ['off', 'bad_config', 'endpoint', 'firewall'];
-  const answer = (run) => async (ask) => {
+  const codes = ['off', 'source', 'bad_config', 'endpoint', 'firewall'];
+  const answer = (run) => async (order) => {
     const ks = service();
     try {
-      const more = await run(ks, ask);
+      const more = await run(ks, order);
       return { ok: true, enabled: ks.enabled, ...more };
     } catch (err) {
       return { ok: false, code: err.reason || 'firewall', detail: err.message, enabled: ks.enabled };
@@ -114,7 +132,7 @@ function killSwitch(log, edition, source, parts) {
     log,
     name: 'killSwitch',
     orders: {
-      enable: { codes, run: answer((ks) => ks.enable(async () => (source.config ? source.config() : null))) },
+      enable: { codes, run: answer((ks) => ks.enable(() => ask(source, 'config', log))) },
       disable: { codes, run: answer((ks) => ks.disable()) },
       recover: { takes: { keep: 'flag' }, codes, run: answer(async (ks, { keep }) => ({ result: await ks.recoverStaleState({ keepActive: keep }) })) },
       state: { codes, run: answer(async (ks) => ({ active: await ks.isActive() })) },
@@ -123,14 +141,15 @@ function killSwitch(log, edition, source, parts) {
 }
 
 /**
- * @param {object} [o]
+ * @param {object} o
  * @param {object} [o.log]
- * @param {'pro'|'community'} [o.edition] - whose rules (services/editions.js)
+ * @param {'pro'|'community'} o.edition - whose rules (services/editions.js); without it this throws
  * @param {string} [o.exePath] - the exe the rules are for (the app's own)
  * @param {object} [o.source] - see above
  * @param {object} [o.parts] - tests: what an area gets instead of Windows, e.g. { lanRoute: { api, run } }
  */
-function createSystem({ log = null, edition = 'pro', exePath = process.execPath, source = {}, parts = {} } = {}) {
+function createSystem({ log = null, edition, exePath = process.execPath, source = {}, parts = {} } = {}) {
+  editions.getEdition(edition);
   return Object.freeze({
     lanRoute: lanRoute(log, parts.lanRoute),
     gatedrop: gatedrop(log, edition, exePath, parts.gatedrop),
@@ -139,4 +158,7 @@ function createSystem({ log = null, edition = 'pro', exePath = process.execPath,
   });
 }
 
-module.exports = { createSystem };
+/** The area lanRoute alone: it has nothing of an edition (Medien without createSystem). */
+const createLanRoute = ({ log = null, parts } = {}) => lanRoute(log, parts);
+
+module.exports = { createSystem, createLanRoute };

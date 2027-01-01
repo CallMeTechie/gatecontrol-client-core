@@ -57,7 +57,7 @@ const MC = require('../utils/media-convert');
 const { normalizeFingerprint, localAddresses } = require('../utils/home-cache');
 const MediaNet = require('./media-net');
 const MediaDiscovery = require('./media-discovery');
-const { createSystem } = require('../system');
+const { createLanRoute } = require('../system');
 const MediaStreamService = require('./media-stream');
 const { JellyfinClient, JellyfinLibrary, JellyfinSignIn, idOk } = require('./media-jellyfin');
 const { SmbShare, WebDavShare } = require('./media-share');
@@ -113,7 +113,7 @@ class MediaService extends EventEmitter {
     this.log = log || noopLog();
     this.net = net || new MediaNet({ log: this.log });
     this.discovery = discovery || new MediaDiscovery({ networkInterfaces, log: this.log });
-    this.lanRoute = (system || createSystem({ log: this.log })).lanRoute;
+    this.lanRoute = system ? system.lanRoute : createLanRoute({ log: this.log });
     this.shareFactory = shares || {
       smb: (source) => new SmbShare({ source, log: this.log }),
       webdav: (source, way) => new WebDavShare({ source, net: this.net, way, log: this.log }),
