@@ -6,6 +6,7 @@ pub mod folder;
 pub mod http;
 pub mod log;
 pub mod pipe;
+pub mod rescue;
 pub mod tunnel;
 
 use windows::core::PCWSTR;

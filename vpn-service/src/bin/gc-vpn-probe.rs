@@ -14,6 +14,7 @@
 //!   create             selbst eine Instanz der Pipe anlegen → Fehlercode
 //!   occupy <ms>        den Namen belegen, solange der Dienst nicht läuft
 //!   plant <ordner>     einen Ordner mit einer Datei anlegen → Fehlercode
+//!   rescue             die Sperre aufheben, wie der Notausgang → läuft der Dienst wieder?
 //!   meddle <ordner>    hineinsehen, hineinschreiben, umbenennen, löschen → Fehlercodes
 
 #[cfg(not(windows))]
@@ -39,6 +40,7 @@ fn main() {
         "occupy" => win::occupy(ms(0)),
         "plant" => win::plant(&rest[0]),
         "meddle" => win::meddle(&rest[0]),
+        "rescue" => win::rescue(),
         _ => std::process::exit(2),
     }
 }
@@ -71,6 +73,13 @@ mod win {
             "{}",
             code(std::fs::create_dir(dir).and_then(|()| std::fs::write(format!(r"{dir}\state.json"), r#"{"server":"https://somebody.example.com"}"#)))
         );
+    }
+
+    pub fn rescue() {
+        match gc_vpn::win::rescue::run() {
+            Ok(runs) => println!("{}", json!({ "open": true, "runs": runs })),
+            Err(f) => println!("{}", json!({ "open": false, "step": f.0, "code": f.1 })),
+        }
     }
 
     pub fn meddle(dir: &str) {
