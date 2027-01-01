@@ -14,7 +14,7 @@
  *   POST   …/api/accounts { provider, email, password, … }           (the server checks IMAP and SMTP first)
  *   POST   …/api/accounts/microsoft { code, codeVerifier, redirectUri, name?, color?, kind? }
  *   PATCH  …/api/accounts/<id> · POST accounts/<id>/microsoft · DELETE accounts/<id>
- *   GET    …/api/folders · GET messages?box&folder&tab&unread&flagged&attachments&before&limit · GET search?q&…
+ *   GET    …/api/folders · GET messages?box&folder&tab&unread&flagged&attachments&before&limit · POST search { q, … } (GET search?q&… before Mail 1.25)
  *   GET    …/api/threads/<id> · GET messages/<id> · POST messages/<id>/images { allow }
  *   POST   …/api/messages/flags | move | archive | delete | junk | tab { ids, …, threads? }
  *          (Mail 1.13: copy too; the app's selection of ≤ 2000 in parts of 500; answers with count, ids, undo, purged)
@@ -226,10 +226,15 @@ class MailApi {
     return mail.normalizeList(await this.api('GET', 'messages', { params }));
   }
 
-  async search(query) {
+  /**
+   * `post` (feature `searchPost`): the words, the filters and the sender in the body. An address stands in the access log of the
+   * server and is judged by a firewall in front of it; older plugins know only that way.
+   */
+  async search(query, { post = false } = {}) {
     const params = mail.searchQuery(query);
     if (!params) throw new MailError('invalid search', { code: 'invalid' });
-    return mail.normalizeList(await this.api('GET', 'search', { params, timeout: params.stage && params.stage !== 'far' ? JSON_TIMEOUT_MS : 60000 }));
+    const timeout = params.stage && params.stage !== 'far' ? JSON_TIMEOUT_MS : 60000;
+    return mail.normalizeList(await (post ? this.api('POST', 'search', { body: mail.searchBody(params), timeout }) : this.api('GET', 'search', { params, timeout })));
   }
 
   /** „Mit KI“ (feature `aiSearch`): a sentence → filters. Only the sentence and the day go along. */

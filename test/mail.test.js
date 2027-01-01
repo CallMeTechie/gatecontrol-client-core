@@ -310,6 +310,29 @@ describe('MailService', () => {
     assert.deepEqual(s.items.map((m) => m.id), [101]);
   });
 
+  it('searchPost: what is looked for stands in the body, never in an address or the log; an older plugin is asked as before', async () => {
+    const lines = [];
+    const { svc, srv } = await setup({ features: ['mail', 'searchLive', 'aiSearch', 'searchPost'] });
+    const log = svc.api.http._client();
+    log.interceptors.request.use((c) => { lines.push(`${c.method} ${c.url} ${JSON.stringify(c.params || {})}`); return c; });
+    const searches = () => srv.state.requests.filter((x) => x.path.endsWith('/api/search'));
+    const r = await svc.search({ q: 'rechnung', from: 'stadtwerke.de', box: 1, unread: true, stage: 'quick', sid: 'w1' });
+    assert.deepEqual([r.ok, r.items.map((m) => m.id)], [true, [101]]);
+    await svc.search({ f: { words: [['Rechnung', 'Abrechnung']], from: ['Strom'] }, attachments: true, stage: 'quick', sid: 'w1' });
+    const [a, b] = searches();
+    assert.deepEqual([a.method, a.body], ['POST', { q: 'rechnung', box: '1', from: 'stadtwerke.de', unread: true, stage: 'quick', sid: 'w1' }]);
+    assert.deepEqual([b.method, b.body], ['POST', { f: { words: [['Rechnung', 'Abrechnung']], from: ['Strom'] }, attachments: true, stage: 'quick', sid: 'w1' }]);
+    for (const x of searches()) assert.deepEqual(Object.keys(x.query).filter((k) => k !== 'lang'), []);
+    assert.ok(lines.length >= 2);
+    assert.doesNotMatch(lines.join('\n'), /rechnung|strom|stadtwerke/i);
+    // another plugin version: the same search as before, once its features are known
+    srv.state.features = ['mail', 'searchLive'];
+    await assert.rejects(svc.search({ q: 'rechnung', stage: 'quick', sid: 'w1' }), (e) => e.status === 404);
+    assert.equal((await svc.search({ q: 'rechnung', stage: 'quick', sid: 'w1' })).ok, true);
+    const last = searches().pop();
+    assert.deepEqual([last.method, last.query.q], ['GET', 'rechnung']);
+  });
+
   it('the live search: the stages and the window reach the server, a newer search is told as superseded', async () => {
     const { svc, srv } = await setup({ features: ['mail', 'searchLive'] });
     // the page turns the live search on by it: it has to get through

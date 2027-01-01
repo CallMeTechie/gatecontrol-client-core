@@ -362,7 +362,12 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
       state.requests[state.requests.length - 1].body = body;
       return u.code ? json(res, 409, { error: { code: u.code, ...(u.reason ? { reason: u.reason } : {}) } }) : json(res, 200, u);
     }
-    if (req.method === 'GET' && route === 'search') {
+    // Mail 1.25 (`searchPost`): the same with the fields in the body, an older one does not know it
+    if (route === 'search' && (req.method === 'GET' || (req.method === 'POST' && state.features.includes('searchPost')))) {
+      if (req.method === 'POST') {
+        state.requests[state.requests.length - 1].body = body;
+        for (const [k, v] of Object.entries(body)) url.searchParams.set(k, typeof v === 'object' ? JSON.stringify(v) : v === true ? '1' : String(v));
+      }
       const q = String(url.searchParams.get('q') || '').toLowerCase();
       // from: part of the sender's address (as the plugin's LIKE); box: one account; cursor <date>.<id>; pages of `limit` (50)
       const from = String(url.searchParams.get('from') || '').toLowerCase();
