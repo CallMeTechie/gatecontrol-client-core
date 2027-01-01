@@ -675,10 +675,14 @@ describe('update through src/system', () => {
     assert.equal(calls[0].opts.headers['X-API-Token'], 'k2');
   });
 
-  it('the installer is gone: loaded once more; changed: refused; no key: no update', async () => {
+  it('the installer is gone: said, nothing is loaded in silence; changed: refused; no key: no update', async () => {
     const { u } = make();
     await u.check();
     fs.unlinkSync(path.join(tmp, FILE));
+    const loads = downloads().length;
+    assert.equal((await u.prepareInstall()).code, 'not_ready');
+    assert.deepEqual([downloads().length, u.isUpdateReady()], [loads, false]);
+    assert.equal(await u.ensureUpdate(), true);
     assert.deepEqual(await u.prepareInstall(), { ok: true, version: '1.1.0' });
     fs.writeFileSync(path.join(tmp, FILE), 'other');
     const r = await u.prepareInstall();

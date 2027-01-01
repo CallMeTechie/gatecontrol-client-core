@@ -96,6 +96,14 @@ describe('createUpdateInstaller', () => {
     assert.deepEqual(h.events, ['prepare', 'ensure', 'prepare', 'disconnect', 'firewall', 'launch', 'quit']);
   });
 
+  it('the installer is gone: „wird geladen“ is said, then it goes on', async () => {
+    const h = harness({ ensure: 'ok', prepare: [{ ok: false, code: 'not_ready' }, { ok: true, version: '1.2.0' }] });
+    assert.deepEqual(await h.install(), { ok: true, via: 'spawn' });
+    await settle();
+    assert.deepEqual(h.events, ['prepare', 'ensure', 'prepare', 'disconnect', 'firewall', 'launch', 'quit']);
+    assert.equal(h.status.length, 1);
+  });
+
   it('a broken installer keeps the VPN and is downloaded again', async () => {
     const h = harness({ prepare: { ok: false, code: 'verify_failed', message: 'changed' } });
     const r = await h.install();

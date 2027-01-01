@@ -22,7 +22,7 @@
  * was dropped as changed): the click waits for the running download or
  * checks and downloads now (updater.ensureUpdate()), reports that through
  * onStatus('downloading') and then installs. A file that fails the re-hash
- * is downloaded once more and checked again. Before, such a click only
+ * or is gone is downloaded once more (the same status) and checked again. Before, such a click only
  * logged "kein geprüftes Update bereit" and did nothing.
  *
  * Result: { ok: true, via } | { ok: false, code, message?, vpnRestored? }
@@ -69,6 +69,9 @@ function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, recon
     }
   }
 
+  /** The file is broken, or it is not there any more. */
+  const again = (r) => !r.ok && (r.code === 'verify_failed' || r.code === 'not_ready');
+
   // The verified file is gone or broken: fetch it again in the background.
   const redownload = (updater) => {
     Promise.resolve().then(() => updater.check()).catch((err) => L.warn(`Update erneut laden fehlgeschlagen: ${err && err.message}`));
@@ -83,14 +86,14 @@ function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, recon
     L.info('Update-Installation gestartet ...');
 
     let prep = await updater.prepareInstall();
-    if (!prep.ok && prep.code === 'verify_failed' && typeof updater.ensureUpdate === 'function') {
-      // The file no longer matches the signed manifest (dropped): fetch it once more.
-      L.warn('Installer passte nicht zum Manifest – lade das Update neu und prüfe erneut');
+    if (again(prep) && typeof updater.ensureUpdate === 'function') {
+      // The file no longer matches the signed manifest (dropped), or it is gone: fetch it once more, and say so.
+      L.warn(`Installer ${prep.code === 'not_ready' ? 'ist nicht mehr da' : 'passte nicht zum Manifest'} – lade das Update neu und prüfe erneut`);
       if (await ensureReady(updater, { force: true })) prep = await updater.prepareInstall();
     }
     if (!prep.ok) {
       L.error(`Update-Installation abgebrochen (${prep.code}): ${prep.message || ''} – VPN bleibt verbunden`);
-      if (prep.code === 'verify_failed') redownload(updater);
+      if (again(prep)) redownload(updater);
       return prep;
     }
 
@@ -111,7 +114,7 @@ function createUpdateInstaller({ getUpdater, log, isConnected, disconnect, recon
     const launched = await updater.launchInstaller();
     if (!launched.ok) {
       L.error(`Installer nicht gestartet (${launched.code}): ${launched.message || ''}`);
-      if (launched.code === 'verify_failed') redownload(updater);
+      if (again(launched)) redownload(updater);
       const result = { ...launched };
       if (wasConnected) {
         try {
