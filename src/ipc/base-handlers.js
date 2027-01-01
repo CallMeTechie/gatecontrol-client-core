@@ -131,6 +131,7 @@ const NOTIFY_EVENTS = {
  * @param {Electron.App} ctx.app
  * @param {Electron.Dialog} ctx.dialog
  * @param {Function} ctx.getMainWindow - Returns the BrowserWindow or null
+ * @param {Function} [ctx.onServerChanged] - the device was set up at a server (again): the app's own part
  * @param {object} ctx.store - electron-store instance
  * @param {object} ctx.wgService - WireGuardNative instance
  * @param {object} ctx.apiClient - ApiClient instance
@@ -303,6 +304,10 @@ function registerBaseHandlers(electronIpc, ctx) {
   }
 
   function resetForNewServer() {
+    // the app's own part: a tunnel that is up or being built belongs to the old server
+    if (typeof ctx.onServerChanged === 'function') {
+      Promise.resolve().then(() => ctx.onServerChanged()).catch((err) => log.warn(`Server change: ${err.message}`));
+    }
     if (clientPolicy) {
       clientPolicy.reset();
       Promise.resolve(clientPolicy.refresh()).catch(() => {});
