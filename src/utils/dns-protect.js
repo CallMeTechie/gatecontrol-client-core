@@ -223,6 +223,12 @@ function normalizeCheck(raw) {
   return domain ? { domain, blocked: p.blocked === true, danger: p.danger === true, alwaysBlocked: p.alwaysBlocked === true, list: listOf(p.list), can: PAGE_CAN.includes(p.can) ? p.can : 'no', device: pageDevice(p.device) } : null;
 }
 
+/** 'https://me@Shop.example:8443/x?code=1' → 'Shop.example': a pasted address may carry secrets, only the host leaves the PC. */
+function hostOf(v) {
+  const m = typeof v === 'string' && v.length <= 2000 ? /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^/?#\s]*@)?([^/:?#@\s]+)/i.exec(v.trim()) : null;
+  return m ? m[1] : '';
+}
+
 /** What the person typed or picked → the body of pages/<op>, or null. Nothing but the known fields goes out. */
 function pageBody(op, args) {
   const a = args && typeof args === 'object' ? args : {};
@@ -234,8 +240,8 @@ function pageBody(op, args) {
     if (a.for !== undefined && !PAGE_FOR.includes(a.for)) return null;
     return { id: posInt(a.id), allow: a.allow, ...(a.allow && a.for !== undefined ? { for: a.for } : {}) };
   }
-  const domain = typeof a.domain === 'string' ? a.domain.trim() : '';
-  if (!domain || domain.length > 2000) return null;
+  const domain = hostOf(a.domain);
+  if (!domain) return null;
   if (op === 'check' || op === 'ask') return { domain, ...peer };
   if (op !== 'allow') return null;
   if (a.danger === true) return { domain, ...peer, danger: true };

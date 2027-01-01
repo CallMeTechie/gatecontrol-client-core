@@ -541,7 +541,8 @@ describe('one page for a while (plugin 1.3.0)', () => {
   });
 
   it('bodies: only the known fields, nothing half', () => {
-    assert.deepEqual(dns.pageBody('allow', { domain: ' https://shop.example/x ', for: 60, x: 1 }), { domain: 'https://shop.example/x', for: 60 });
+    assert.deepEqual(dns.pageBody('allow', { domain: ' https://shop.example/x ', for: 60, x: 1 }), { domain: 'shop.example', for: 60 });
+    for (const x of ['https://me:geheim@shop.example:8443/reset?code=geheim#geheim', 'shop.example?code=geheim', ' shop.example/geheim ']) assert.deepEqual(dns.pageBody('check', { domain: x }), { domain: 'shop.example' }, x);
     assert.deepEqual(dns.pageBody('allow', { domain: 'a.example', peerId: 30, danger: true, for: 60 }), { domain: 'a.example', peerId: 30, danger: true });
     assert.deepEqual(dns.pageBody('answer', { id: 3, allow: false, for: 15 }), { id: 3, allow: false });
     assert.deepEqual(dns.pageBody('answer', { id: 3, allow: true, for: 'morning' }), { id: 3, allow: true, for: 'morning' });
@@ -571,6 +572,10 @@ describe('one page for a while (plugin 1.3.0)', () => {
     const a = await s.changePage('allow', { domain: 'shop.example', for: 60 });
     assert.deepEqual([a.stronger, a.snapshot.data.pages.running.length], [true, 1]);
     assert.deepEqual(api.calls.at(-1).slice(0, 3), ['POST', 'pages/allow', { domain: 'shop.example', for: 60 }]);
+    s._started = true;
+    s._data.pages.running[0].until = s._data.serverTime + 30000;
+    s._schedulePoll();
+    assert.ok(s._pollTimer._idleTimeout <= 32000, 'asked shortly after the page ends, not after 5 min');
     assert.equal((await s.changePage('end', { id: 7 })).snapshot.data.pages.running.length, 0);
     await assert.rejects(s.changePage('answer', { id: 3, allow: true }), (e) => e.code === 'ask_answered' && /Ben/.test(e.message));
     for (const op of ['recent', 'check', '../pause', undefined]) await assert.rejects(s.changePage(op, { domain: 'a.example', for: 60 }), (e) => e.code === 'invalid');

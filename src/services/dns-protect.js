@@ -354,10 +354,12 @@ class DnsProtectService extends EventEmitter {
     this._pollTimer = null;
     if (!this._started || !this.available()) return;
     let ms = (this._watched ? this.timing.pollMs : this.timing.idleMs) * (2 ** this._slow);
-    // A running pause — or "Internet pausiert" of the family plugin — ends: ask shortly after.
+    // A running pause — or "Internet pausiert" of the family plugin, or an opened page — ends: ask shortly after.
     if (!this._stale) {
       const at = dns.serverNow(this.snapshot(), this.now());
-      for (const end of [this._data && this._data.pause && this._data.pause.until, this._data && this._data.internet && this._data.internet.until]) {
+      const p = this._data && this._data.pages;
+      const grants = p ? [...p.running, ...p.children.flatMap((k) => k.running)].map((g) => g.until) : [];
+      for (const end of [...grants, this._data && this._data.pause && this._data.pause.until, this._data && this._data.internet && this._data.internet.until]) {
         if (end) ms = Math.min(ms, Math.max(0, end - at) + this.timing.afterPauseMs);
       }
     }
