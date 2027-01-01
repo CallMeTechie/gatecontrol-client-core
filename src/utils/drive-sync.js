@@ -108,11 +108,17 @@ function excluded(rel, { dir = false, size = 0 } = {}, settings = DEFAULT_SETTIN
     const last = i === parts.length - 1;
     if (settings.skipDev && DEV_DIRS.has(p.toLowerCase()) && (!last || dir)) return 'dev';
     if (last && !dir && isTempName(p)) return 'temp';
-    // A name Drive or Windows does not take (forbidden characters, a dot or space at the end, a device) cannot go there.
-    if (drive.safeName(p) !== p || DEVICE_NAME_RE.test(p)) return 'name';
+    // A name Drive does not take (forbidden characters, a dot or space at the end) cannot go there.
+    if (drive.safeName(p) !== p) return 'name';
   }
   if (!dir && settings.maxFileBytes > 0 && Number(size) > settings.maxFileBytes) return 'too_large';
   return null;
+}
+
+/** The folders and the file in `rel` with a name Windows keeps for a device → their paths ('a/nul/con.txt' → ['a/nul', 'a/nul/con.txt']). */
+function devicePaths(rel) {
+  const parts = String(rel || '').split('/');
+  return parts.flatMap((p, i) => (DEVICE_NAME_RE.test(p) ? [parts.slice(0, i + 1).join('/')] : []));
 }
 
 // ── Names ──────────────────────────────────────────────────
@@ -681,6 +687,7 @@ module.exports = {
   under,
   isInside,
   isTempName,
+  devicePaths,
   excluded,
   conflictName,
   freeName,

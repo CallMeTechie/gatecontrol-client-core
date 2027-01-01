@@ -145,8 +145,8 @@ const isNetwork = (err) => !!err && (err.code === 'network' || err.code === 'tim
   || err.status === 502 || err.status === 503 || err.status === 504 || err.status === 429);
 // no space left on this PC: nothing more is loaded in this run
 const isFull = (err) => !!err && (err.code === 'disk_full' || err.code === 'ENOSPC' || err.code === 'EDQUOT');
-/** The code of an error for the page; a file of this PC that could not be read or written: 'file_access'. */
-const codeOf = (err) => (isFull(err) ? 'disk_full' : err && typeof err.code === 'string' && /^E[A-Z]+$/.test(err.code) ? 'file_access' : drive.errorCode(err));
+/** The code of an error for the page; of Node's own the one messenger-api.js gives them (disk_full, file_access, network …). */
+const codeOf = (err) => drive.errorCode(err && typeof err.code === 'string' && /^E[A-Z]+$/.test(err.code) ? MessengerApi.toMessengerError(err) : err);
 const isLoad = (a) => a.op === 'download' || a.op === 'merge';
 // Drive 1.6 'guard': Drive stopped this device – the run ends at once
 const isLocked = (err) => !!err && err.status === 423 && err.code === 'device_locked';
@@ -1339,12 +1339,20 @@ class DriveSync extends EventEmitter {
     const named = new Map(unread.named);
     let more = 0;
     const remote = new Map();
+    const sync = f.mode === 'sync';
+    const was = new Map(sync ? Object.entries(st.base).map(([k, e]) => [e.nodeId, k]) : []);
+    const outDirs = new Set(); // folders of Drive that are left out, with all that is in them
+    // a device's name does not come to this PC; what both sides have already goes on as it was
+    const device = (rel) => S.devicePaths(rel).some((p) => !local.has(S.keyOf(p)) && !st.base[S.keyOf(p)]);
     for (const [k, r] of all) {
-      const why = S.excluded(r.path, { dir: r.dir, size: r.size }, settings);
+      const above = outDirs.has(S.parentOf(k));
+      const why = above ? 'above' : S.excluded(r.path, { dir: r.dir, size: r.size }, settings) || (sync && device(r.path) ? 'name' : null);
       if (why || (!r.dir && !r.size && !ctx.emptyOk)) {
-        if (f.mode === 'sync' && st.base[k]) big.add(k);
-        // what is in such a folder goes with it
-        if (f.mode === 'sync' && why === 'name' && !named.has(k) && S.excluded(S.parentOf(r.path) || 'x', { dir: true }, settings) !== 'name') { named.set(k, r.path); more++; }
+        if (r.dir) outDirs.add(k);
+        if (sync && st.base[k]) big.add(k);
+        // it has such a name only since it was renamed in Drive: the PC keeps it under the old one
+        if (sync && was.has(r.nodeId) && !all.has(was.get(r.nodeId))) big.add(was.get(r.nodeId));
+        if (sync && why === 'name' && !named.has(k)) { named.set(k, r.path); more++; }
         continue;
       }
       if (!out(k)) remote.set(k, r);
