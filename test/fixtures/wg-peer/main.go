@@ -24,7 +24,7 @@ import (
 
 type setup struct {
 	PrivateKey, ClientPublicKey, PresharedKey, Address, ClientAddress string
-	// Says on stdout what arrives, and why something is thrown away
+	// Says on stderr what arrives, and why something is thrown away
 	Verbose bool
 }
 
@@ -52,11 +52,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	level := device.LogLevelError
+	// not on stdout: that is for the port
+	say := log.New(os.Stderr, "", log.Ltime|log.Lmicroseconds)
+	logger := &device.Logger{Verbosef: device.DiscardLogf, Errorf: say.Printf}
 	if s.Verbose {
-		level = device.LogLevelVerbose
+		logger.Verbosef = say.Printf
 	}
-	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(level, "peer: "))
+	dev := device.NewDevice(tun, conn.NewDefaultBind(), logger)
 	if err := dev.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=%d\npublic_key=%s\npreshared_key=%s\nallowed_ip=%s/32\n",
 		s.PrivateKey, port, s.ClientPublicKey, s.PresharedKey, s.ClientAddress)); err != nil {
 		log.Fatal(err)

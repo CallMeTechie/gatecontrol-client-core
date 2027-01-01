@@ -162,7 +162,7 @@ async function otherEnd() {
   const peerExe = path.join(BIN, 'wg-peer.exe');
   const built = spawnSync('go', ['build', '-o', peerExe, '.'], { cwd: path.join(__dirname, 'fixtures', 'wg-peer'), encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr);
-  const peer = spawn(peerExe, { stdio: ['pipe', 'pipe', 'inherit'] });
+  const peer = spawn(peerExe, { stdio: ['pipe', 'pipe', 'pipe'] });
   const port = await new Promise((resolve, reject) => {
     peer.once('exit', (c) => reject(new Error(`the other end is over: ${c}`)));
     peer.stdout.once('data', (d) => resolve(JSON.parse(String(d)).port));
@@ -172,7 +172,7 @@ async function otherEnd() {
     '[Peer]', `PublicKey = ${far.open.toString('base64')}`, `PresharedKey = ${psk.toString('base64')}`, `AllowedIPs = ${allowed}`, `Endpoint = ${endpoint}`, ''].join('\n');
   // what it says about each packet, the last of it
   const heard = [];
-  peer.stdout.on('data', (d) => { heard.push(...String(d).trim().split(/\r?\n/)); heard.splice(0, heard.length - 60); });
+  peer.stderr.on('data', (d) => { heard.push(...String(d).trim().split(/\r?\n/)); heard.splice(0, heard.length - 60); });
   return { peer, peerExe, wg, heard };
 }
 
