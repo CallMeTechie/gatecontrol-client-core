@@ -9,6 +9,7 @@
 const { describe, it, before, beforeEach, after } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const dgram = require('node:dgram');
 const dns = require('node:dns').promises;
 const fs = require('node:fs');
 const http = require('node:http');
@@ -19,7 +20,7 @@ const { execFileSync, spawn, spawnSync } = require('node:child_process');
 
 const skip = process.platform !== 'win32' ? 'Windows only' : process.env.GC_VPN_SERVICE !== '1' ? 'set GC_VPN_SERVICE=1 (elevated)' : false;
 const SERVICE = 'GcVpnVersuch';
-const PIPE = '\\\\.\\pipe\\GateControl VPN Versuch';
+const PIPE = '\\\\.\\pipe\\ProtectedPrefix\\Administrators\\GateControl VPN Versuch';
 const HOME = 'C:\\Program Files\\GateControl VPN Versuch';
 const EXE = path.join(HOME, 'gc-vpn-service.exe');
 const CLIENT = path.join(HOME, 'gc-vpn-client.exe');
@@ -351,6 +352,92 @@ describe('service for the VPN (trial)', { skip }, () => {
     const n = JSON.parse(run(CLIENT, ['network'], { input: `${PERSON}\n${password}\n` }));
     assert.equal(n.error, ACCESS_DENIED, `signed in from the network: ${JSON.stringify(n)}`);
     await stop();
+  });
+
+  // ── Before step 3 is built: what its design relies on ──
+
+  it('kill switch: the other end only for the tunnel, the server only for the service', async () => {
+    const server = `${outside}:443`;
+    const byHand = () => Number(run(EXE, ['--reach', server]).trim());
+    const port = () => Number(/^Endpoint = 127\.0\.0\.1:(\d+)$/m.exec(fs.readFileSync(path.join(DATA, 'tunnel.conf'), 'utf8'))[1]);
+    /** A datagram of this program to the other end: null, or why not. */
+    const datagram = () => new Promise((resolve) => {
+      const u = dgram.createSocket('udp4');
+      u.once('error', (e) => resolve(e.code));
+      u.send('x', port(), '127.0.0.1', (e) => { u.close(); resolve(e ? e.code : null); });
+    });
+    assert.equal(sc('sidtype', SERVICE, 'unrestricted').status, 0);
+    fs.writeFileSync(path.join(DATA, 'server'), server);
+    fs.writeFileSync(path.join(DATA, 'no-own'), ''); // the other end is on this machine: without this every program may reach it
+    try {
+      assert.equal(await start(), null);
+      assert.equal(order({ order: 'reach' }).reach, 0, 'the service, before');
+      assert.equal(byHand(), 0, 'the same file by hand, before');
+      assert.equal(await datagram(), null, 'a datagram, before');
+      const k = order({ order: 'killswitch', on: true });
+      assert.ok(k.ok, JSON.stringify(k));
+      // blocked first, then connected: the handshake itself has to get out
+      const c = order({ order: 'connect' });
+      assert.ok(c.ok, JSON.stringify(c));
+      const through = await echoes(tunnelAddress);
+      result('handshake with the rule for the kernel alone', through);
+      assert.equal(through, true);
+      assert.equal(await datagram(), 'EACCES', 'another program to the same port');
+      const r = order({ order: 'reach' });
+      result('the service to the server', r.reach);
+      assert.equal(r.reach, 0);
+      assert.equal(await reach(), 'EACCES', 'another program to the server');
+      const hand = byHand();
+      result('the file of the service, started by hand', hand);
+      assert.equal(hand, 10013);
+      const person = Number(asPerson(EXE, `--reach ${server}`));
+      result('… by the person', person);
+      assert.equal(person, 10013);
+    } finally {
+      order({ order: 'killswitch', on: false });
+      for (const f of ['server', 'no-own']) fs.rmSync(path.join(DATA, f), { force: true });
+      await stop();
+    }
+  });
+
+  it('the name of the pipe: not for a normal account, also while the service is not there', async () => {
+    await stop();
+    const a = JSON.parse(asPerson(CLIENT, `attempts "${HOME}"`));
+    result('the person makes the pipe first', a.second_pipe);
+    assert.equal(a.second_pipe, ACCESS_DENIED);
+    assert.equal(await start(), null);
+    assert.ok('ok' in orderAsPerson({ order: 'status' }), 'and may use it');
+  });
+
+  it('the folder: one of somebody else is never taken over', async () => {
+    const dir = path.join(process.env.ProgramData, `GateControlVersuch${crypto.randomBytes(4).toString('hex')}`);
+    const cmd = path.join(process.env.SystemRoot, 'System32', 'cmd.exe');
+    const prepare = () => run(EXE, ['--folder', dir]).trim();
+    const canWrite = () => { asPerson(cmd, `/d /c "echo x> "${path.join(dir, 'x.txt')}" & exit 0"`); return fs.existsSync(path.join(dir, 'x.txt')); };
+    const rights = () => powershell('(Get-Acl -LiteralPath $env:GC_DIR).Sddl', { GC_DIR: dir }).trim();
+    try {
+      asPerson(cmd, `/d /c "mkdir "${dir}" & exit 0"`);
+      assert.ok(fs.existsSync(dir), 'the person made it');
+      assert.equal(canWrite(), true);
+      assert.equal(prepare(), '1', 'put aside');
+      result('rights of the folder', rights());
+      assert.equal(fs.existsSync(path.join(dir, 'x.txt')), false, 'an empty one');
+      assert.equal(canWrite(), false);
+      asPerson(cmd, `/d /c "rmdir /s /q "${dir}" & ren "${dir}" weg & exit 0"`);
+      assert.ok(fs.existsSync(dir), 'the person can neither remove nor rename it');
+      assert.equal(prepare(), '0', 'the own one stays');
+      // a link instead of a folder
+      fs.rmSync(dir, { recursive: true });
+      asPerson(cmd, `/d /c "mklink /j "${dir}" "%TEMP%" & exit 0"`);
+      assert.ok(fs.lstatSync(dir).isSymbolicLink(), 'the person made a link');
+      assert.equal(prepare(), '1');
+      assert.equal(fs.lstatSync(dir).isSymbolicLink(), false);
+    } finally {
+      for (const f of fs.readdirSync(path.dirname(dir)).filter((n) => n.startsWith(path.basename(dir)))) {
+        const full = path.join(path.dirname(dir), f);
+        if (fs.lstatSync(full).isSymbolicLink()) fs.rmdirSync(full); else fs.rmSync(full, { recursive: true, force: true });
+      }
+    }
   });
 
   it('what of today’s app works without administrator rights', async () => {

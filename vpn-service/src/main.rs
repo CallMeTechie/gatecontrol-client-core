@@ -12,7 +12,16 @@ fn main() {
         }
         return;
     }
-    service::dispatch();
+    // nur im Versuch: dasselbe Programm, aber nicht als Dienst
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--reach", to] => println!("{}", gc_vpn::win::control::connect(to.parse().expect("Adresse")).err().map_or(0, |f| f.1)),
+        ["--folder", dir] => match gc_vpn::win::folder::prepare(dir.as_ref()) {
+            Ok(n) => println!("{n}"),
+            Err(f) => println!("{} {}", f.0, f.1),
+        },
+        _ => service::dispatch(),
+    }
 }
 
 #[cfg(windows)]

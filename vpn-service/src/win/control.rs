@@ -6,6 +6,25 @@ use crate::conf::{self, Conf};
 use crate::orders::Order;
 use serde_json::{json, Value};
 
+/// Die Adresse des Servers im Ordner des Dienstes („192.0.2.1:443“).
+fn server() -> Option<(std::net::Ipv4Addr, u16)> {
+    let a: std::net::SocketAddrV4 = std::fs::read_to_string(data().join("server")).ok()?.trim().parse().ok()?;
+    Some((*a.ip(), a.port()))
+}
+
+/// Kommt dieses Programm zum Server?
+pub fn reach() -> Result<(), Failed> {
+    let (ip, port) = server().ok_or(Failed("server", 2))?;
+    connect(std::net::SocketAddrV4::new(ip, port))
+}
+
+pub fn connect(to: std::net::SocketAddrV4) -> Result<(), Failed> {
+    match std::net::TcpStream::connect_timeout(&to.into(), std::time::Duration::from_secs(4)) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(Failed("reach", e.raw_os_error().unwrap_or(1) as u32)),
+    }
+}
+
 pub struct Control {
     dll: Result<Dll, Failed>,
     tunnel: Option<Tunnel>,
@@ -40,7 +59,8 @@ impl Control {
         if !self.block {
             return Ok(());
         }
-        block::on(self.tunnel.as_ref().map(|t| t.luid), Self::conf().ok().map(|c| c.endpoint))
+        let own = !data().join("no-own").exists();
+        block::on(self.tunnel.as_ref().map(|t| t.luid), Self::conf().ok().map(|c| c.endpoint), server(), own)
     }
 
     fn connect(&mut self) -> Result<(), Failed> {
@@ -53,6 +73,7 @@ impl Control {
     fn run(&mut self, order: Order) -> Result<(), Failed> {
         match order {
             Order::Status => Ok(()),
+            Order::Reach => reach(),
             Order::Connect => {
                 self.connect()?;
                 self.want = true;
@@ -78,6 +99,9 @@ impl Control {
     }
 
     pub fn answer(&mut self, order: Order) -> Value {
+        if order == Order::Reach {
+            return json!({ "ok": true, "reach": reach().err().map_or(0, |f| f.1) });
+        }
         if order.changes() {
             if let Ok(mut l) = LOG.lock() {
                 l.clear();

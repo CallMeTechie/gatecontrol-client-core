@@ -10,11 +10,13 @@ pub enum Order {
     Connect,
     Disconnect,
     KillSwitch(bool),
+    /// Nur im Versuch: eine Verbindung des Dienstes selbst zu der Adresse in seinem Ordner.
+    Reach,
 }
 
 impl Order {
     pub fn changes(self) -> bool {
-        self != Order::Status
+        !matches!(self, Order::Status | Order::Reach)
     }
 }
 
@@ -29,6 +31,7 @@ pub fn parse(line: &[u8]) -> Result<Order, &'static str> {
     let fields = map.len();
     match (map.get("order").and_then(Value::as_str), map.get("on")) {
         (Some("status"), None) if fields == 1 => Ok(Order::Status),
+        (Some("reach"), None) if fields == 1 => Ok(Order::Reach),
         (Some("connect"), None) if fields == 1 => Ok(Order::Connect),
         (Some("disconnect"), None) if fields == 1 => Ok(Order::Disconnect),
         (Some("killswitch"), Some(Value::Bool(on))) if fields == 2 => Ok(Order::KillSwitch(*on)),

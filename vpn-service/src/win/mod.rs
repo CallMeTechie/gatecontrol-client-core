@@ -2,13 +2,15 @@
 
 pub mod block;
 pub mod control;
+pub mod folder;
 pub mod pipe;
 pub mod tunnel;
 
 use std::path::{Path, PathBuf};
 
 pub const SERVICE: &str = "GcVpnVersuch";
-pub const PIPE: &str = r"\\.\pipe\GateControl VPN Versuch";
+/// Unter diesem Anfang dürfen nur Administratoren eine Pipe anlegen.
+pub const PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\GateControl VPN Versuch";
 
 /// Ein Schritt, der nicht ging, mit dem Fehlercode von Windows.
 #[derive(Clone, Debug)]
