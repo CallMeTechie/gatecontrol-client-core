@@ -36,6 +36,8 @@ pub struct Candidate {
 #[serde(default)]
 pub struct Policy {
     pub always_on: bool,
+    /// Verbindet von selbst, wenn der Dienst beginnt; trennen darf man
+    pub boot: bool,
     pub kill_switch: bool,
 }
 
@@ -113,6 +115,12 @@ pub struct Memory {
     /// Die Person will die Sperre
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub kill_switch: bool,
+    /// Nicht von selbst verbinden, wenn der Dienst beginnt
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_boot: bool,
+    /// „Ausschalten nur mit Administratorrechten“
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub admin_only: bool,
     /// Der Notausgang hat sie ausgesetzt
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub suspended: bool,

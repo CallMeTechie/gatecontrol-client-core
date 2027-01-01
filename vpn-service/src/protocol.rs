@@ -29,6 +29,14 @@ pub enum Order {
     },
     /// Jetzt nachsehen, ob sich am Server etwas geändert hat
     Look,
+    /// Was für den ganzen PC gilt. None: bleibt, wie es ist.
+    Set(Settings),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub boot: Option<bool>,
+    pub admin_only: Option<bool>,
 }
 
 impl Order {
@@ -46,6 +54,7 @@ impl Order {
             Order::SetUp { .. } => "setup",
             Order::Renew { .. } => "renew",
             Order::Look => "look",
+            Order::Set(_) => "set",
         }
     }
 }
@@ -137,8 +146,22 @@ pub fn order(line: &[u8]) -> Result<Order, &'static str> {
         [(k, Scalar::Text(key)), (o, Scalar::Text(name)), (s, Scalar::Text(server))] if k == "key" && o == "order" && s == "server" && name == "setup" => {
             Ok(Order::SetUp { server: server.clone(), key: Secret(key.clone()) })
         }
-        _ => Err("invalid"),
+        all => settings(all).map(Order::Set).ok_or("invalid"),
     }
+}
+
+/// `{"order":"set"}` und mindestens ein Schalter
+fn settings(fields: &[(String, Scalar)]) -> Option<Settings> {
+    let (mut s, mut named) = (Settings::default(), false);
+    for (k, v) in fields {
+        match (k.as_str(), v) {
+            ("order", Scalar::Text(t)) if t == "set" => named = true,
+            ("boot", Scalar::Bool(b)) => s.boot = Some(*b),
+            ("admin_only", Scalar::Bool(b)) => s.admin_only = Some(*b),
+            _ => return None,
+        }
+    }
+    (named && s != Settings::default()).then_some(s)
 }
 
 /// Zeilen aus dem, was in Stücken ankommt.
@@ -177,6 +200,8 @@ mod tests {
             (r#"{"order":"killswitch","on":true}"#, Order::KillSwitch(true)),
             (r#"{"on":false,"order":"killswitch"}"#, Order::KillSwitch(false)),
             (r#"{"order":"look"}"#, Order::Look),
+            (r#"{"order":"set","boot":false}"#, Order::Set(Settings { boot: Some(false), admin_only: None })),
+            (r#"{"admin_only":true,"order":"set","boot":true}"#, Order::Set(Settings { boot: Some(true), admin_only: Some(true) })),
             (r#"{"order":"renew","key":"k"}"#, Order::Renew { key: Secret("k".into()) }),
             (r#"{"order":"setup","server":"s","key":"k"}"#, Order::SetUp { server: "s".into(), key: Secret("k".into()) }),
         ] {
@@ -197,6 +222,10 @@ mod tests {
             r#"{"order":{"order":"status"}}"#,
             r#"{"order":null}"#,
             r#"{"order":"status","on":true}"#,
+            r#"{"order":"set"}"#,
+            r#"{"order":"set","boot":1}"#,
+            r#"{"order":"set","boot":true,"kill_switch":true}"#,
+            r#"{"boot":true}"#,
             r#"{"order":"connect","config":"x"}"#,
             r#"{"order":"connect","order":"connect"}"#,
             r#"{"order":"connect","order":"disconnect"}"#,
