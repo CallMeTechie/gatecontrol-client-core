@@ -63,7 +63,7 @@ describe('createBridgeApi', () => {
       'chat:suggest', 'chat:suggestion:answer', 'chat:suggestions', 'chat:to-calendar', 'chat:to-drive', 'chat:to-list', 'chat:typing', 'chat:update', 'chat:update-hint:dismiss', 'chat:view',
       'config:get', 'config:getAll', 'config:import-file',
       'config:import-qr', 'config:set', 'dns:leak-test',
-      'dnsprotect:check', 'dnsprotect:pause', 'dnsprotect:refresh', 'dnsprotect:resume', 'dnsprotect:status', 'dnsprotect:watch',
+      'dnsprotect:check', 'dnsprotect:pages-change', 'dnsprotect:pages-check', 'dnsprotect:pages-recent', 'dnsprotect:pause', 'dnsprotect:refresh', 'dnsprotect:resume', 'dnsprotect:status', 'dnsprotect:watch',
       'drive:album', 'drive:album:create', 'drive:album:delete', 'drive:album:items', 'drive:album:update', 'drive:albums',
       'drive:area:calendar', 'drive:area:docai', 'drive:areas', 'drive:ask', 'drive:cache', 'drive:cache:clear', 'drive:check', 'drive:deadline:calendar', 'drive:deadline:calendars', 'drive:deadline:remind', 'drive:deadline:target', 'drive:deadline:targets', 'drive:deadlines', 'drive:doc-view', 'drive:face:move', 'drive:folder', 'drive:frame:photos', 'drive:frame:set', 'drive:guard', 'drive:guard:decide', 'drive:hello-settings', 'drive:import', 'drive:insight', 'drive:insight:apply', 'drive:insight:run', 'drive:last-folder', 'drive:last-folder:set', 'drive:link:create', 'drive:link:end',
       'drive:links', 'drive:map:tile', 'drive:me', 'drive:memories', 'drive:memories:photos', 'drive:mkdir', 'drive:move', 'drive:office', 'drive:offline', 'drive:offline:set', 'drive:open', 'drive:ops:cancel', 'drive:ops:check', 'drive:ops:start', 'drive:ops:undo', 'drive:overview',
@@ -140,7 +140,7 @@ describe('createBridgeApi', () => {
       'drive:changed', 'drive:guard', 'drive:op', 'drive:remote', 'drive:state', 'drive:sync', 'drive:transfers', 'drive:vault', 'drive:vault-lock', 'drive:vault-move',
       'familie:push', 'familie:state',
       'gatedrop:changed', 'gatedrop:compose', 'gatedrop:navigate', 'gatedrop:progress', 'gatedrop:received', 'gatedrop:state',
-      'locale:changed', 'mail:calendar', 'mail:changed', 'mail:contacts', 'mail:loading', 'mail:outbox', 'mail:resources', 'mail:state', 'navigate', 'notes:changed', 'notes:import', 'notes:state', 'notes:vault', 'notes:vault-lock', 'notify:fallback', 'notify:navigate', 'notify:new', 'notify:status', 'notify:update',
+      'locale:changed', 'mail:calendar', 'mail:changed', 'mail:contacts', 'mail:loading', 'mail:outbox', 'mail:progress', 'mail:resources', 'mail:state', 'navigate', 'notes:changed', 'notes:import', 'notes:state', 'notes:vault', 'notes:vault-lock', 'notify:fallback', 'notify:navigate', 'notify:new', 'notify:status', 'notify:update',
       'peer-expiry', 'places:changed', 'places:state', 'policy:changed', 'portal-url', 'print:job', 'print:push', 'print:state', 'print:transfers', 'school:push', 'school:state', 'tunnel-state', 'update-ready', 'update:policy',
       'vault:push', 'vault:state',
     ]);

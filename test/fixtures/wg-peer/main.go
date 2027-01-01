@@ -9,6 +9,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,6 +17,8 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"syscall"
+	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
@@ -36,6 +39,26 @@ func freePort() (int, error) {
 	return c.LocalAddr().(*net.UDPAddr).Port, nil
 }
 
+// Windows tells a UDP socket that a packet it has sent found a closed port (WSAECONNRESET), and wireguard-go takes that for
+// the end of the socket: when the other side of the tunnel has been away for a while, this one would never hear it again.
+type bind struct{ conn.Bind }
+
+func (b bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
+	all, port, err := b.Bind.Open(port)
+	for i, receive := range all {
+		all[i] = func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+			for {
+				n, err := receive(packets, sizes, eps)
+				if !errors.Is(err, syscall.Errno(10054)) {
+					return n, err
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+	}
+	return all, port, err
+}
+
 func main() {
 	var s setup
 	in := json.NewDecoder(os.Stdin)
@@ -50,7 +73,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "peer: "))
+	dev := device.NewDevice(tun, bind{conn.NewDefaultBind()}, device.NewLogger(device.LogLevelError, "peer: "))
 	if err := dev.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=%d\npublic_key=%s\npreshared_key=%s\nallowed_ip=%s/32\n",
 		s.PrivateKey, port, s.ClientPublicKey, s.PresharedKey, s.ClientAddress)); err != nil {
 		log.Fatal(err)
