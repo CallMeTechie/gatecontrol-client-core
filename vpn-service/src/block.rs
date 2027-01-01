@@ -2,7 +2,7 @@
 //! Hier steht nur, was gilt; wie Windows es durchsetzt, steht in `win/block.rs`.
 
 use crate::conf::Net;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const TCP: u8 = 6;
 pub const UDP: u8 = 17;
@@ -35,6 +35,8 @@ pub enum Is {
 
 /// Das Heimnetz bleibt erreichbar, wie bei der App (`src/system/killswitch.js`).
 const HOME: [(Ipv4Addr, u8); 3] = [(Ipv4Addr::new(10, 0, 0, 0), 8), (Ipv4Addr::new(172, 16, 0, 0), 12), (Ipv4Addr::new(192, 168, 0, 0), 16)];
+/// Dasselbe Kabel oder WLAN, mit IPv6
+const LINK: Net = (IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10);
 /// Nachbarsuche von IPv6; ohne sie kommt kein Paket zum Router. Windows vergleicht die Art der Nachricht im Feld des eigenen Ports.
 const NEIGHBOURS: [u16; 4] = [133, 134, 135, 136];
 
@@ -44,9 +46,12 @@ fn only(a: SocketAddr) -> Is {
 
 /// Was immer erlaubt ist, auch bevor der Dienst läuft: der PC selbst, die Adresse vom Router, die Nachbarsuche
 pub fn basics(v6: bool) -> Vec<Vec<Is>> {
-    let more =
-        if v6 { vec![Is::Protocol(ICMP6), Is::LocalPorts(NEIGHBOURS.to_vec())] } else { vec![Is::Protocol(UDP), Is::LocalPorts(vec![68]), Is::RemotePort(67)] };
-    vec![vec![Is::Loopback], more]
+    let from_router = |here, there| vec![Is::Protocol(UDP), Is::LocalPorts(vec![here]), Is::RemotePort(there)];
+    if v6 {
+        vec![vec![Is::Loopback], vec![Is::Protocol(ICMP6), Is::LocalPorts(NEIGHBOURS.to_vec())], from_router(546, 547)]
+    } else {
+        vec![vec![Is::Loopback], from_router(68, 67)]
+    }
 }
 
 /// Die vollständige Liste für eine Familie und eine Richtung
@@ -54,7 +59,7 @@ pub fn allowed(b: &Block, v6: bool, out: bool) -> Vec<Vec<Is>> {
     let mut all = basics(v6);
     all.extend(b.tunnel.map(|t| vec![Is::Interface(t)]));
     let home = HOME.iter().map(|(a, p)| (IpAddr::V4(*a), *p));
-    let nets: Vec<Net> = home.chain(b.own.iter().copied()).filter(|(a, _)| a.is_ipv6() == v6).collect();
+    let nets: Vec<Net> = home.chain([LINK]).chain(b.own.iter().copied()).filter(|(a, _)| a.is_ipv6() == v6).collect();
     // ohne Wert wäre die Bedingung keine: dann wäre alles erlaubt
     if !nets.is_empty() {
         all.push(vec![Is::Remote(nets)]);
@@ -143,6 +148,9 @@ mod tests {
                 }
                 assert!(passes(&b, &Packet { out, loopback: true, ..packet("127.0.0.1:80") }));
                 assert!(passes(&b, &Packet { out, protocol: UDP, local: 68, ..packet("255.255.255.255:67") }));
+                assert!(passes(&b, &Packet { out, protocol: UDP, local: 546, ..packet("[ff02::1:2]:547") }));
+                assert!(!passes(&b, &Packet { out, protocol: UDP, local: 546, ..packet("[2001:db8:9::1]:443") }));
+                assert!(passes(&b, &Packet { out, ..packet("[fe80::1]:445") }));
                 assert!(passes(&b, &Packet { out, protocol: ICMP6, local: 135, ..packet("[ff02::1]:0") }));
                 assert!(!passes(&b, &Packet { out, protocol: ICMP6, local: 128, ..packet("[2001:db8:9::1]:0") }));
             }

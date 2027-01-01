@@ -81,7 +81,7 @@ mod service {
         }
         let kept = match store.load() {
             Ok(k) => k,
-            Err(_) if anew => store.set_aside().map(|()| Kept::default()).map_err(|_| "store")?,
+            Err(_) if anew => store.set_aside().map_err(|_| "store")?,
             Err(b) => {
                 log::warn("Was der Dienst sich gemerkt hat, ist nicht zu lesen", Failed("store", b as u32));
                 return Err("store");

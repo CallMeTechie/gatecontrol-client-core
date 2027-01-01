@@ -40,6 +40,10 @@ pub trait Net: Send + Sync + 'static {
     fn luid(&self) -> Option<u64>;
     /// Die Netze, in denen der PC selbst steckt
     fn own(&self) -> Vec<conf::Net>;
+    /// Steht eine Sperre von früher? None: nicht festzustellen
+    fn blocked(&self) -> Option<bool> {
+        Some(false)
+    }
     /// Die Sperre setzen, ersetzen oder aufheben, ohne Lücke. Scheitert es, bleibt, was war.
     fn block(&self, b: Option<&Block>) -> Result<(), &'static str>;
 }
@@ -71,6 +75,8 @@ pub struct Seen {
 #[derive(Default)]
 struct Shut {
     wanted: bool,
+    /// Weder gewünscht noch festzustellen: nichts anfassen
+    unknown: bool,
     is: Option<Option<Block>>,
     fails: bool,
 }
@@ -78,7 +84,8 @@ struct Shut {
 #[derive(Default)]
 struct Wish {
     conf: Option<Arc<Conf>>,
-    block: bool,
+    /// None: Was gilt, ist nicht bekannt. Dann bleibt eine Sperre, wie sie ist.
+    block: Option<bool>,
     suspended: bool,
     n: u64,
     ended: bool,
@@ -89,8 +96,12 @@ struct Wish {
 }
 
 impl Wish {
-    fn shut(&self) -> bool {
-        self.block && !self.suspended
+    fn shut(&self) -> Option<bool> {
+        if self.suspended {
+            Some(false)
+        } else {
+            self.block
+        }
     }
 }
 
@@ -193,8 +204,9 @@ impl<N: Net> Tunnel<N> {
     }
 
     /// Was gewünscht ist: ein Tunnel mit dieser Konfiguration, oder keiner, und ob gesperrt wird. Dasselbe noch einmal ändert nichts.
+    /// `block` None: unverändert, was immer gerade gilt.
     /// → die Nummer des Wunsches
-    pub fn want(&self, c: Option<Arc<Conf>>, block: bool) -> u64 {
+    pub fn want(&self, c: Option<Arc<Conf>>, block: Option<bool>) -> u64 {
         let mut w = lock(&self.wish.0);
         if w.conf != c || w.block != block {
             (w.conf, w.block) = (c, block);
@@ -236,7 +248,8 @@ impl<N: Net> Tunnel<N> {
             if s.wish >= n && s.block_fails {
                 return Err("windows");
             }
-            if s.wish >= n && s.blocked == Some(lock(&self.wish.0).shut()) {
+            let want = lock(&self.wish.0).shut();
+            if s.wish >= n && (want.is_none() || s.blocked == want) {
                 return Ok(());
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -258,12 +271,13 @@ impl<N: Net> Tunnel<N> {
         let mut now = Now::new(None, 0, Instant::now());
         let mut shut = Shut::default();
         loop {
-            let (conf, n, ended, found) = {
+            let (conf, n, ended, found, want) = {
                 let mut w = lock(&self.wish.0);
                 w.rung = false;
-                shut.wanted = w.shut();
-                (w.conf.clone(), w.n, w.ended, w.found.take())
+                let want = w.shut();
+                (w.conf.clone(), w.n, w.ended, w.found.take(), want)
             };
+            self.wants(&mut shut, want);
             if ended {
                 break;
             }
@@ -272,7 +286,7 @@ impl<N: Net> Tunnel<N> {
             let w = lock(&self.wish.0);
             if w.n == n && !w.ended && !w.rung && w.found.is_none() {
                 // wer nichts hält und nichts will, muss auch nicht nachsehen
-                if now.conf.is_none() && !shut.wanted && !shut.fails {
+                if now.conf.is_none() && !shut.wanted && !shut.fails && !shut.unknown {
                     drop(self.wish.1.wait(w));
                 } else {
                     let tick = if now.conf.is_none() || now.answers(Instant::now()) { TICK } else { TICK_CONNECTING };
@@ -287,8 +301,19 @@ impl<N: Net> Tunnel<N> {
         self.tell(&now, &shut, u64::MAX);
     }
 
+    /// Ohne Wunsch gilt, was steht: Wer seine Ablage nicht lesen kann, hebt nichts auf.
+    fn wants(&self, s: &mut Shut, want: Option<bool>) {
+        let stands = || s.is.as_ref().map(Option::is_some).or_else(|| self.net.blocked());
+        let now = want.or_else(stands);
+        s.unknown = now.is_none();
+        s.wanted = now.unwrap_or(false);
+    }
+
     /// Die Sperre so, wie sie jetzt sein soll. `next`: Diese Gegenstelle kommt gleich dran und muss schon erlaubt sein.
     fn shut(&self, now: &Now, s: &mut Shut, next: Option<SocketAddr>) {
+        if s.unknown {
+            return;
+        }
         let want = s.wanted.then(|| Block {
             tunnel: self.net.luid().filter(|_| now.up),
             peers: next.or(now.to).into_iter().collect(),
@@ -436,7 +461,7 @@ impl<N: Net> Tunnel<N> {
     fn ask(&self, now: &mut Now, name: &str, at: Instant) {
         now.questions += 1;
         now.asked = Some((now.questions, at));
-        let (n, net, wish, name, shut) = (now.questions, self.net.clone(), self.wish.clone(), name.to_string(), lock(&self.wish.0).shut());
+        let (n, net, wish, name, shut) = (now.questions, self.net.clone(), self.wish.clone(), name.to_string(), lock(&self.wish.0).shut().unwrap_or(true));
         let started = std::thread::Builder::new().spawn(move || {
             let all = net.resolve(&name, shut);
             lock(&wish.0).found = Some((n, all));
@@ -510,6 +535,9 @@ mod tests {
         }
         fn own(&self) -> Vec<conf::Net> {
             lock(&self.own).clone()
+        }
+        fn blocked(&self) -> Option<bool> {
+            lock(&self.no_block).is_none().then(|| lock(&self.shut).is_some())
         }
         fn block(&self, b: Option<&Block>) -> Result<(), &'static str> {
             lock(&self.no_block).map_or(Ok(()), Err)?;
@@ -683,26 +711,26 @@ mod tests {
         let soon = Duration::from_secs(5);
         // der Namensserver hängt: Trennen geht trotzdem sofort
         t.net.hangs.store(true, Ordering::SeqCst);
-        let n = t.want(Some(conf(NAMED)), false);
+        let n = t.want(Some(conf(NAMED)), Some(false));
         assert_eq!(t.wait(n, Duration::from_millis(300), &|| false), Err("no_answer"));
         assert_eq!(t.seen().state, State::Connecting);
         assert_eq!(t.wait(n, soon, &|| true), Err("ended"));
         let began = Instant::now();
-        let n = t.want(None, false);
+        let n = t.want(None, Some(false));
         assert_eq!(t.wait(n, soon, &|| false), Ok(()));
         assert!(began.elapsed() < Duration::from_secs(1));
         t.net.hangs.store(false, Ordering::SeqCst);
 
         *lock(&t.net.at) = Some(ip("192.0.2.1"));
-        let n = t.want(Some(conf("192.0.2.1")), false);
+        let n = t.want(Some(conf("192.0.2.1")), Some(false));
         assert_eq!(t.wait(n, soon, &|| false), Ok(()));
         assert_eq!((t.seen().state, t.seen().sent, t.seen().received), (State::Connected, 1, 2));
-        assert_eq!(t.want(Some(conf("192.0.2.1")), false), n, "dasselbe ist kein neuer Wunsch");
+        assert_eq!(t.want(Some(conf("192.0.2.1")), Some(false)), n, "dasselbe ist kein neuer Wunsch");
         *lock(&t.net.fails) = Some("driver");
-        let n = t.want(Some(conf("192.0.2.3")), false);
+        let n = t.want(Some(conf("192.0.2.3")), Some(false));
         assert_eq!(t.wait(n, soon, &|| false), Err("driver"));
         *lock(&t.net.fails) = None;
-        let n = t.want(Some(conf("192.0.2.1")), false);
+        let n = t.want(Some(conf("192.0.2.1")), Some(false));
         assert_eq!(t.wait(n, soon, &|| false), Ok(()));
         t.net.said();
         t.end();
@@ -793,7 +821,7 @@ mod tests {
         let run = std::thread::spawn(move || r.run());
         let soon = Duration::from_secs(5);
         *lock(&t.net.no_block) = Some("windows");
-        let n = t.want(None, true);
+        let n = t.want(None, Some(true));
         assert_eq!(t.wait_block(n, soon), Err("windows"));
         assert_eq!((t.seen().blocked, t.seen().block_fails), (None, true));
         *lock(&t.net.no_block) = None;
@@ -807,13 +835,44 @@ mod tests {
         t.reach.answered("gc.example.com", ip("203.0.113.5"));
         assert_eq!(t.reach.ask("gc.example.com", 443, &|_| vec![], &|a| if a.is_some() { Ok(()) } else { Err(()) }, &|_| true), Ok(()));
         assert_eq!(lock(&t.net.shut).as_ref().unwrap().servers, [server]);
-        let n = t.want(None, false);
+        let n = t.want(None, Some(false));
         assert_eq!(t.wait_block(n, soon), Ok(()));
-        let n = t.want(None, true);
+        let n = t.want(None, Some(true));
         assert_eq!(t.wait_block(n, soon), Ok(()));
         t.end();
         run.join().unwrap();
         assert!(lock(&t.net.shut).is_some(), "das Ende des Dienstes öffnet nichts");
+    }
+
+    /// Ist nicht bekannt, was gilt, bleibt es, wie es ist, auch wenn Windows erst später sagt, was steht.
+    #[test]
+    fn without_a_wish_nothing_changes() {
+        for stands in [true, false] {
+            let t = Arc::new(T::new(None).t);
+            *lock(&t.net.shut) = stands.then(Block::default);
+            *lock(&t.net.no_block) = Some("windows");
+            let r = t.clone();
+            let run = std::thread::spawn(move || r.run());
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(t.seen().blocked, None);
+            *lock(&t.net.no_block) = None;
+            let end = Instant::now() + Duration::from_secs(10);
+            while t.seen().blocked.is_none() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!((t.seen().blocked, lock(&t.net.shut).is_some()), (Some(stands), stands));
+            let n = t.want(None, Some(false));
+            assert_eq!((t.wait_block(n, Duration::from_secs(5)), t.seen().blocked), (Ok(()), Some(false)));
+            t.end();
+            run.join().unwrap();
+        }
+        // der Notausgang hat sie ausgesetzt, das steht woanders
+        let mut t = T::new(None);
+        t.t.recall(None, true);
+        *lock(&t.t.net.shut) = Some(Block::default());
+        let want = lock(&t.t.wish.0).shut();
+        t.t.wants(&mut t.shut, want);
+        assert_eq!(t.step(&None, 0), ["open"]);
     }
 
     #[test]
@@ -825,7 +884,7 @@ mod tests {
             s.spawn(|| t.run());
             let soon = Duration::from_secs(5);
             let c = Some(conf("192.0.2.1"));
-            let n = t.want(c, true);
+            let n = t.want(c, Some(true));
             assert_eq!(t.wait(n, Duration::from_millis(700), &|| false), Err("no_answer"));
             assert_eq!((t.seen().blocked, t.suspended()), (Some(false), true), "ein Versuch genügt nicht");
             *lock(&t.net.at) = Some(ip("192.0.2.1"));
