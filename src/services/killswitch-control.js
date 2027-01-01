@@ -6,6 +6,7 @@
  *   const killSwitch = new KillSwitchControl(system.killSwitch);
  *   await killSwitch.enable();             throws an Error with { code } when it did not work
  *   await killSwitch.disable();            the same
+ *   await killSwitch.want(on)              the person turned it on or off; the same
  *   killSwitch.enabled                     as the last answer said; no question is asked
  *   await killSwitch.recoverStaleState({ keepActive })   → 'none' | 'kept' | 'cleaned'   (lifecycle/killswitch-startup.js)
  *   await killSwitch.isActive()
@@ -38,6 +39,9 @@ class KillSwitchControl {
   }
 
   async endTry({ taken = false } = {}) { this._take(await this._area.endTry({ taken: taken === true })); }
+
+  /** The switch of the person. Without the service for the VPN the app keeps it itself, and nothing happens here. */
+  async want(on) { this._take(await this._area.want({ on: on === true })); }
 
   async isActive() { return this._take(await this._area.state()).active; }
 }

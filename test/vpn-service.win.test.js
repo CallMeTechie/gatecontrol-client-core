@@ -14,10 +14,12 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
-// the app asks Windows for the place of reg.exe (koffi, not installed in this job)
+// the app asks Windows for the place of reg.exe
 require('../src/utils/windows-paths').systemExe = (name) => path.join(process.env.SystemRoot, 'System32', `${name}.exe`);
 const { getMachineFingerprint } = require('../src/utils/machine-id');
 const VpnLead = require('../src/system/vpn-lead');
+const { createAsk } = require('../src/system/vpn-pipe');
+const { createByService } = require('../src/system/vpn-by-service');
 
 const BIN = process.env.GC_VPN_BIN;
 const SERVICE = 'GateControlVpn';
@@ -514,6 +516,22 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.equal(await app.handOver(async () => {}), 'app');
       assert.equal((await one('connect')).ok, true);
       assert.equal((await wait((v) => v.blocked)).leads, undefined);
+
+      // as the app does it: who leads, from the real folder with its rights; the orders through the pipe
+      assert.equal(new VpnLead().value(), 'service');
+      const ask = createAsk();
+      const by = createByService({ ask });
+      assert.deepEqual(await by.tunnel.state(), { ok: true, up: true, onlyOldAddress: false, keeps: true });
+      const { stats } = await by.tunnel.stats();
+      assert.ok(stats.connected && stats.rxBytes > 0 && stats.txBytes > 0, JSON.stringify(stats));
+      assert.deepEqual(await by.tunnel.disconnect(), ok);
+      assert.deepEqual([(await by.tunnel.stats()).stats, await by.killSwitch.disable()], [null, { ok: true, enabled: false }]);
+      assert.deepEqual(await by.killSwitch.want({ on: false }), { ok: true, enabled: false });
+      const began = Date.now();
+      assert.deepEqual(await by.tunnel.connect(), ok);
+      console.log(`connect through the pipe: ${Date.now() - began} ms`);
+      assert.deepEqual([(await by.tunnel.stats()).stats.connected, await by.killSwitch.enable()], [true, { ok: true, enabled: true }]);
+      assert.deepEqual(await ask({ order: 'nothing' }), refused('invalid'));
 
       // an older app knows nothing of this and puts up its own: the service gives way, also with what it blocks
       old = spawn(probe, ['adapter'], { stdio: ['pipe', 'pipe', 'inherit'] });
