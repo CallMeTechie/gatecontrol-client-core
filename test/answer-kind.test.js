@@ -29,13 +29,19 @@ afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn()
 
 /** Stands before `url` as a firewall does: with `blocked` every answer is its own. */
 async function gate(url) {
-  const g = { blocked: null, asked: 0 };
+  const g = { blocked: null, not: null, asked: 0 };
   const srv = http.createServer((req, res) => {
     g.asked += 1;
     if (g.blocked) { const [status, body, headers = {}] = g.blocked; req.resume(); res.writeHead(status, { 'Content-Type': 'text/plain', ...headers }); res.end(body); return; }
-    const on = http.request(`${url}${req.url}`, { method: req.method, headers: req.headers }, (a) => { res.writeHead(a.statusCode, a.headers); a.pipe(res); });
-    on.on('error', () => res.destroy());
-    req.pipe(on);
+    const parts = [];
+    req.on('data', (d) => parts.push(d));
+    req.on('end', () => {
+      const body = Buffer.concat(parts);
+      if (g.not && body.includes(g.not)) { res.writeHead(403, { 'Content-Type': 'text/html' }); res.end('<html>'); return; }
+      const on = http.request(`${url}${req.url}`, { method: req.method, headers: req.headers }, (a) => { res.writeHead(a.statusCode, a.headers); a.pipe(res); });
+      on.on('error', () => res.destroy());
+      on.end(body);
+    });
   });
   await new Promise((r) => { srv.listen(0, '127.0.0.1', r); });
   cleanup.push(() => new Promise((r) => { srv.close(r); srv.closeAllConnections(); }));
@@ -145,8 +151,76 @@ describe('a server behind a firewall for a while', () => {
     await next.me({ refresh: true });
     assert.equal(next.refused().count, 0);
     next.discardRefused();
-    srv.state.user = { ...srv.state.user, id: 11, name: 'Max Muster' };
+    srv.state.user = { ...srv.state.user, id: 1, name: 'Max Muster' };
     assert.equal(next._refusedAll().length, 1, 'and they cannot throw it away');
+  });
+
+  it('single lines the server did not take are kept as well; a tick of something that is gone is not', async () => {
+    const { g, svc, on } = await notes();
+    g.blocked = PAGE;
+    await svc.shoppingOps([
+      { op: 'item_add', id: 'waits-00001', listId: '6f1c2a90-1111-4c1d-9a00-0000000000ff', text: 'Brot' },
+      { op: 'item_add', id: 'waits-00002', listId: '6f1c2a90-1111-4c1d-9a00-000000000001', text: 'Kaffee' },
+      { op: 'item_check', id: 'waits-00009', checked: true },
+    ]);
+    g.blocked = null;
+    await svc.shopping();
+    assert.deepEqual([svc.unsent(), svc.refused().shop.map((x) => [x.op.text, x.code]), on()], [0, [['Brot', 'not_found']], ['Milch', 'Kaffee']]);
+  });
+
+  it('nobody known yet: nothing is shown, sent or thrown away', async () => {
+    const { srv, g, svc, store } = await notes();
+    svc._keepRefused({ shop: [{ op: 'item_add', id: 'waits-00001', listId: '6f1c2a90-1111-4c1d-9a00-000000000001', text: 'Salz' }], code: 'invalid' });
+    svc.stop();
+    srv.state.user = { ...srv.state.user, id: 99, name: 'Anna Muster' };
+    g.blocked = PAGE;
+    const next = new NotesService({ apiClient: new ApiClient(g.url, 'gc_token', log), log, store, protect: null, getLang: () => 'de', dialogPath: () => null, timing: { retryMinMs: 60000, retryMaxMs: 60000 } });
+    cleanup.push(() => next.stop());
+    assert.equal(next.refused().count, 0);
+    await next.retryRefused().catch(() => {});
+    next.discardRefused();
+    assert.deepEqual([next.unsent(), next._refusedAll().length], [0, 1]);
+    g.blocked = null;
+    await next.check();
+    assert.equal(next.refused().count, 0);
+    // back to the person it belongs to: told without being asked
+    const told = [];
+    next.on('refused', (r) => told.push(r.count));
+    srv.state.user = { ...srv.state.user, id: 1, name: 'Max Muster' };
+    await next.check();
+    assert.deepEqual(told, [1]);
+  });
+
+  it('one line is never let through: it is found, and the others go out', async () => {
+    const { g, svc, add, on } = await notes();
+    g.blocked = PAGE;
+    for (const text of ['Brot', 'Salz', 'Käse', 'Kaffee', 'Tee']) await add(text, `waits-${Buffer.from(text).toString('hex').padEnd(10, '0')}`);
+    g.blocked = null;
+    g.not = Buffer.from('Käse');
+    for (let i = 0; i < 2; i++) { await svc.shopping(); assert.deepEqual([svc.unsent(), svc.refused().count], [5, 0]); }
+    const before = g.asked;
+    await svc.shopping();
+    assert.deepEqual([svc.unsent(), svc.refused().shop.map((x) => [x.op.text, x.code])], [0, [['Käse', 'blocked']]]);
+    assert.ok(g.asked - before < 12, String(g.asked - before));
+    assert.deepEqual(on().sort(), ['Brot', 'Kaffee', 'Milch', 'Salz', 'Tee']);
+    // an event as well
+    const event = (title) => svc.createEvent({ title, date: '2026-12-04', allDay: false, time: '14:00' });
+    g.blocked = PAGE;
+    await event('Käse holen');
+    await event('Zahnarzt');
+    g.blocked = null;
+    for (let i = 0; i < 3; i++) await svc._eventFlush();
+    assert.deepEqual([svc._eventQueue().length, svc.refused().events.map((x) => x.op.body.title)], [0, ['Käse holen']]);
+  });
+
+  it('full for one person is not full for the next', async () => {
+    const { srv, svc } = await notes();
+    const op = (i) => ({ op: 'item_add', id: `waits-${String(i).padStart(5, '0')}`, listId: '6f1c2a90-1111-4c1d-9a00-000000000001', text: 'Salz' });
+    const many = (from) => Array.from({ length: 200 }, (_, i) => op(from + i));
+    assert.deepEqual([0, 200, 400].map((n) => svc._keepRefused({ shop: many(n), code: 'invalid' })), [true, true, false]);
+    srv.state.user = { ...srv.state.user, id: 99, name: 'Anna Muster' };
+    await svc.me({ refresh: true });
+    assert.equal(svc._keepRefused({ shop: [op(1)], code: 'invalid' }), true);
   });
 
   it('a waiting event likewise; one the person has before them in the form is not kept twice', async () => {

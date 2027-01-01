@@ -17,8 +17,8 @@
 const REFUSALS = new Set([
   // who asks: the access of the device
   'unauthorized', 'invalid_token', 'session_expired', 'token_required', 'scope_required', 'device_scope', 'binding', 'machine_mismatch',
-  'account_disabled', 'no_user', 'no_device', 'no_peer', 'not_registered',
-  'login_required', 'session_required', 'signin_required',
+  'wrong_peer', 'already_registered', 'fingerprint_required', 'account_disabled', 'no_user', 'no_device', 'no_peer', 'not_registered',
+  'login', 'login_required', 'session_required', 'admin_required', 'signin_required',
   // what the person or the device may use
   'household_not_allowed', 'kiosk_forbidden', 'not_allowed', 'forbidden', 'not_member', 'no_access', 'no_seat',
   'license_required', 'not_licensed', 'feature_off',
