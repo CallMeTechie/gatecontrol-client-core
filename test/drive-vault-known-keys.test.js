@@ -82,6 +82,28 @@ for (const [name, Class, F] of [['Drive', DriveVault, V], ['Notizen', NotesVault
       assert.throws(() => x.s.current(x.id), code('vault_key_check'));
     });
 
+    it('locked while a key is handed on: nothing goes out, no key that was wiped', async () => {
+      const x = await pc(Class, F);
+      const sent = [];
+      const peer = F.generateKeyPair ? F.generateKeyPair() : V.generateKeyPair();
+      const d = { deviceId: F.deviceId(peer.publicRaw), publicKey: F.b64u ? F.b64u(peer.publicRaw) : V.b64u(peer.publicRaw), state: 'approved', name: 'Handy', platform: 'android', userId: 2 };
+      let lock = () => {};
+      Object.assign(x.s.api, {
+        vaultDevices: async () => { await null; lock(); return [d]; },
+        vault: async () => ({ id: x.id, keyVersion: 1, recoveryPub: V.b64u(V.generateKeyPair().publicRaw), myDevices: [] }),
+        approveVaultDevice: async (...a) => { sent.push(a); return d; },
+        rotateVault: async (...a) => { sent.push(a); return {}; },
+      });
+      await x.s.open(x.id);
+      lock = () => x.s.forget();
+      await assert.rejects(x.s.approve(x.id, d.deviceId, F.safetyNumber(peer.publicRaw)), code('vault_locked'));
+      await x.s.open(x.id);
+      await assert.rejects(x.s.rotate(x.id, { devices: [{ deviceId: d.deviceId, safetyNumber: F.safetyNumber(peer.publicRaw) }], newRecovery: true }), code('vault_locked'));
+      assert.deepEqual(sent, []);
+      assert.throws(() => F.wrapKey(Buffer.alloc(32), peer.publicRaw, x.id, 1), code('invalid'));
+      assert.throws(() => F.encryptName(Buffer.alloc(32), x.id, 1, 'Name'), code('invalid'));
+    });
+
     it('a backup from before a key change, then another change: no question', async () => {
       const x = await pc(Class, F);
       await x.s.open(x.id);

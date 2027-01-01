@@ -68,8 +68,8 @@ async function family({ role = 'manage' } = {}) {
   const lena = await setUp(device(srv, 4, 'lena'));
   const fam = await anna.createVault('Familie');
   await anna.people();
-  await anna.addMember(fam.id, 3, role);
-  await anna.addMember(fam.id, 4, 'write');
+  await anna.addMember(fam.id, 3, role, (await anna.people()).find((p) => p.id === 3).safetyNumber);
+  await anna.addMember(fam.id, 4, 'write', (await anna.people()).find((p) => p.id === 4).safetyNumber);
   const { id } = await anna.save({ vaultId: fam.id, data: login('Router') });
   for (const s of [anna, marc, lena]) await s.sync();
   return { srv, anna, marc, lena, fam: fam.id, item: id };
@@ -81,6 +81,17 @@ function olderChange(srv, vaultId, key, { start = true } = {}) {
   for (const [uid, m] of v.members) m.pendingKey = vc.sealKey(key, srv.accounts.get(uid).publicKey);
   if (start) v.pendingKeyRev = v.keyRev + 1;
   srv.seq++;
+}
+
+/** The copy on disk as a version before this one left it. */
+function earlierCopy(dir) {
+  for (const f of fs.readdirSync(dir)) {
+    if (f.startsWith('known-')) fs.rmSync(path.join(dir, f));
+    if (!f.startsWith('vault-')) continue;
+    const o = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+    for (const k of ['hadKeys', 'before', 'back', 'epoch']) delete o[k];
+    fs.writeFileSync(path.join(dir, f), JSON.stringify(o));
+  }
 }
 
 describe('vault-crypto: a key that follows another', () => {
@@ -155,13 +166,17 @@ describe('Vault: the personal vault keeps its key', () => {
     const anna = await setUp(device(srv, 2));
     const pid = personal(anna);
     await anna.flush();
-    for (const f of fs.readdirSync(anna.dir)) if (f.startsWith('known-')) fs.rmSync(path.join(anna.dir, f));
+    earlierCopy(anna.dir);
     const v = srv.vaults.get(pid);
     v.kind = 'shared';
     const other = vc.newVaultKey();
     olderChange(srv, pid, other);
-    const again = device(srv, 2, 'pc', anna.dir);
-    await again.sync(); // the list arrives before the unlock
+    let again;
+    for (let i = 0; i < 2; i++) { // the list arrives before the unlock, and the app starts once more
+      again = device(srv, 2, 'pc', anna.dir);
+      await again.sync();
+      await again.flush();
+    }
     await open(again);
     assert.equal((await view(again, pid)).kind, 'personal');
     const { id } = await again.save({ vaultId: pid, data: login('Neu') });
@@ -292,6 +307,49 @@ describe('Vault: a shared vault gets a new key', () => {
     assert.ok(!('publicKey' in q.members[0]));
   });
 
+  it('after a confirmed key only that one and those that follow it count, not the one it replaced', async () => {
+    const { srv, anna, fam, item } = await family();
+    const v = srv.vaults.get(fam);
+    const pk = srv.accounts.get(2).publicKey;
+    const first = anna._open(v.members.get(2).sealedKey);
+    const key = vc.newVaultKey();
+    olderChange(srv, fam, key);
+    await anna.sync();
+    await anna.confirmKeys(fam, { code: (await anna.keyCheck(fam)).code });
+    const old = srv.items.get(item).blob;
+    // another one that follows the replaced key, and one that follows that
+    const a = vc.newVaultKey();
+    const b = vc.newVaultKey();
+    const m = v.members.get(2);
+    Object.assign(v, { keyRev: 1, pendingKeyRev: 2 });
+    m.pendingKey = vc.sealNext(a, pk, first, fam, 2);
+    srv.items.get(item).blob = old;
+    srv.seq++;
+    await anna.sync();
+    Object.assign(v, { keyRev: 2, pendingKeyRev: 3 });
+    m.sealedKey = vc.sealKey(key, pk);
+    m.pendingKey = vc.sealNext(b, pk, a, fam, 3);
+    srv.seq++;
+    await anna.sync();
+    assert.equal((await view(anna, fam)).check, 'key');
+    for (const c of srv.calls) for (const it of (c.body && c.body.items) || []) for (const k of [a, b]) assert.equal(opens(k, { ...it, rev: it.baseRev + 1 }), false);
+  });
+
+  it('the member whose number was compared is the one who gets the key', async () => {
+    const srv = vaultServer();
+    const anna = await setUp(device(srv, 2));
+    await setUp(device(srv, 3, 'marc'));
+    const fam = (await anna.createVault('Familie')).id;
+    const shown = (await anna.people()).find((p) => p.id === 3).safetyNumber;
+    srv.accounts.get(3).publicKey = vc.b64(vc.createAccount(PW, 'P', { m: 19456, t: 2 }).keys.publicKey);
+    await anna.people(); // the list is loaded again meanwhile
+    await assert.rejects(anna.addMember(fam, 3, 'write', shown), code('safety'));
+    await assert.rejects(anna.emergencyAdd(3, 48, shown), code('safety'));
+    await assert.rejects(anna.addMember(fam, 3, 'write'), code('safety'));
+    assert.equal(srv.vaults.get(fam).members.size, 1);
+    assert.equal(srv.emergency.size, 0);
+  });
+
   it('an interrupted change goes on on the same device after a restart', async () => {
     const { srv, anna, fam, item } = await family();
     const real = srv.transport(2, 'pc');
@@ -369,6 +427,44 @@ describe('Vault: older keys stay on the device', () => {
     assert.equal([...srv.items.values()].filter((i) => i.vaultId === fam).length, 3);
   });
 
+  for (const waiting of [false, true]) {
+    it(`a backup, and a change of this device not sent yet${waiting ? ' (waiting for a confirmation)' : ''}: the change stays`, async () => {
+      const { srv, marc, fam, item } = await family();
+      srv.epoch = 'a';
+      await marc.sync();
+      const backup = copyOf(srv);
+      const { id } = await marc.save({ vaultId: fam, data: login('Neu', 'Alt-Alt-Alt-1') });
+      await marc.sync();
+      if (waiting) olderChange(srv, fam, vc.newVaultKey());
+      else srv.offline = true;
+      if (waiting) await marc.sync();
+      await marc.save({ id, vaultId: fam, data: login('Neu', 'Ungesendet-1') });
+      await marc.save({ id: item, vaultId: fam, data: login('Router', 'Ungesendet-2') });
+      await marc.sync();
+      srv.offline = false;
+      Object.assign(srv, structuredClone(backup), { epoch: 'b' });
+      for (let i = 0; i < 3; i++) await marc.sync();
+      assert.equal((await marc.entry(id)).data.fields.password, 'Ungesendet-1');
+      assert.equal((await marc.entry(item)).data.fields.password, 'Ungesendet-2');
+      assert.deepEqual([marc.status().pending, await titles(marc, fam)], [0, ['Neu', 'Router']]);
+      const other = await open(device(srv, 2, 'neu'));
+      assert.equal((await other.entry(id)).data.fields.password, 'Ungesendet-1');
+      assert.equal((await other.entry(item)).data.fields.password, 'Ungesendet-2');
+    });
+  }
+
+  it('a change of an entry deleted elsewhere is not kept for ever', async () => {
+    const { srv, anna, marc, fam, item } = await family();
+    srv.offline = true;
+    await marc.save({ id: item, vaultId: fam, data: login('Router 2') });
+    await marc.sync();
+    srv.offline = false;
+    await anna.purge(item);
+    for (let i = 0; i < 2; i++) await marc.sync();
+    assert.deepEqual([marc.status().pending, await titles(marc, fam)], [0, []]);
+    srv.items.delete(item);
+  });
+
   it('found while locked: done after the unlock, also after a restart', async () => {
     const { srv, marc, fam } = await family();
     const backup = copyOf(srv);
@@ -417,6 +513,48 @@ describe('vault-trust: the record', () => {
     assert.equal(trust.open(text, vc.newVaultKey()), null);
     assert.equal(trust.open(text.slice(0, -4), key), null);
     assert.equal(trust.open('', key), null);
+  });
+
+  it('not readable for a moment, damaged or gone: nothing is taken for known', async () => {
+    const { srv, anna, fam } = await family();
+    const pid = personal(anna);
+    const key = vc.newVaultKey();
+    olderChange(srv, fam, key);
+    await anna.sync();
+    await anna.flush();
+    anna.lock();
+    const file = path.join(anna.dir, fs.readdirSync(anna.dir).find((f) => f.startsWith('known-')));
+    const text = fs.readFileSync(file, 'utf8');
+    // not readable (a folder in its place)
+    fs.rmSync(file);
+    fs.mkdirSync(file);
+    let s = await open(device(srv, 2, 'pc', anna.dir));
+    await assert.rejects(s.save({ vaultId: fam, data: login('Neu') }), code('locked'));
+    assert.deepEqual(await titles(s, fam), ['Router']);
+    fs.rmdirSync(file);
+    fs.writeFileSync(file, text);
+    await s.sync();
+    assert.equal((await view(s, fam)).check, 'key');
+    await s.save({ vaultId: pid, data: login('Eigenes') });
+    await s.sync();
+    assert.equal(s.status().pending, 0);
+    assert.equal(fs.readFileSync(file, 'utf8'), text, 'not written over');
+    await s.flush();
+    s.lock();
+    for (const broken of ['x', null]) {
+      if (broken) fs.writeFileSync(file, broken); else fs.rmSync(file);
+      s = await open(device(srv, 2, 'pc', anna.dir));
+      assert.equal((await view(s, fam)).check, 'key');
+      assert.equal((await view(s, pid)).check, 'key');
+      assert.deepEqual(await titles(s, pid), ['Eigenes']);
+      await s.flush();
+      s.lock();
+    }
+    s = await open(device(srv, 2, 'pc', anna.dir));
+    await s.confirmKeys(pid, { code: (await s.keyCheck(pid)).code });
+    await s.save({ vaultId: pid, data: login('Wieder') });
+    await s.sync();
+    assert.deepEqual([s.status().pending, await titles(s, pid)], [0, ['Eigenes', 'Wieder']]);
   });
 
   it('nothing readable on disk; gone with the account', async () => {

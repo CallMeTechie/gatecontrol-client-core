@@ -541,6 +541,14 @@ Everything is readable with whatever key opens it; **written** is only with a kn
   then entries stay readable and changes wait in the outbox (`vaults()[].check`). `confirmKeys(vaultId, { code, deny:
   true })`: nobody made it — remembered (`denied`), the page keeps warning.
 
+After a confirmation only that key and those that follow it may be written with; the key it replaced still opens entries,
+also to encrypt them anew, but no other key follows it. Is the record of known keys not readable for a moment, the app
+only reads and tries again; damaged or gone although there was one (`hadKeys` in the copy), nothing is learned: a
+person is asked. `before` in the copy keeps the vaults as an earlier version left them until the first unlock.
+
+`addMember(vaultId, userId, role, safetyNumber)` and `emergencyAdd(userId, waitHours, safetyNumber)` need the number
+that was shown and compared; another key by now: error `safety`.
+
 The personal vault keeps its key and its kind. A key change (someone left) gives the new key only to members whose
 safety number was compared here: added on this device, or confirmed (`check: 'members'`, `confirmKeys(vaultId, {
 members })`). A change that was interrupted goes on only with a key made by a holder of the vault's key of now, or one
@@ -549,7 +557,8 @@ confirmed.
 Older keys stay known, so a save made before a key change goes out after a lock, and a **backup brought back** reads as
 before. Is the server's state older than the copy (`epoch` of the sync changed, or its counter or a key generation went
 back), `_catchUp()` takes the server's entries, sends entries it does not have and keeps different ones as a copy
-"(Konflikt)" — once, also with several devices.
+"(Konflikt)" — once, also with several devices. An unsent change of this device goes first, on top of the server's entry
+or as a new one.
 
 Drive's vault folders and Tresor notebooks (`services/drive-vault.js` "known keys", DPAPI, prints of the keys only) follow
 the same rules: a wrap that follows the key before (`wrapNext`, `follows`), `keyCheck` / `confirmKey`, error

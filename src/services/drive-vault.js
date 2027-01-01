@@ -89,12 +89,14 @@ class DriveVault {
     this._opening = new Map();
     this._wraps = new Map();   // `${vaultId} ${keyVersion}` → the wrap its key in memory came from
     this._known = null;        // this server's known keys (_knownOf)
+    this._locks = 0;           // +1 on every forget() / clear(): a flow of an earlier unlock stops
   }
 
   // ── scope, device ─────────────────────────────────────────
 
   /** Drive 1.11: the vaults lock — every vault key wiped, the decrypted names forgotten (the device stays). */
   forget() {
+    this._locks++;
     for (const m of this._keys.values()) for (const k of m.values()) this.V.wipe(k);
     this._keys.clear();
     this._states.clear();
@@ -104,6 +106,7 @@ class DriveVault {
 
   /** Forget every key and name (a server change, the app ends). */
   clear() {
+    this._locks++;
     for (const m of this._keys.values()) for (const k of m.values()) this.V.wipe(k);
     this._keys.clear();
     this._current.clear();
@@ -572,16 +575,32 @@ class DriveVault {
    * the one shown) — every key version wrapped for its public key → device.
    */
   async approve(vaultId, deviceId, safetyNumber) {
-    const keys = this.keys(vaultId);
-    this.current(vaultId); // a key not known here is not handed on
-    const d = (await this.devices(vaultId)).find((x) => x.deviceId === deviceId);
-    if (!d || d.state === 'revoked') throw new DriveError('no such request', { code: 'not_found' });
-    if (!d.safetyNumber || d.safetyNumber !== safetyNumber) throw new DriveError('safety number differs', { code: 'safety' });
-    const pub = this.V.unb64u(d.publicKey, 32, 'public key');
-    if (this.V.deviceId(pub) !== d.deviceId) throw new DriveError('device id does not match its key', { code: 'safety' });
-    const done = await this.api.approveVaultDevice(vaultId, deviceId, { wraps: this._wrapsFor(vaultId, pub, keys) });
-    this._learn(vaultId, { deviceId });
-    return done;
+    const h = this._hold(vaultId);
+    try {
+      const d = (await this.devices(vaultId)).find((x) => x.deviceId === deviceId);
+      h.live();
+      if (!d || d.state === 'revoked') throw new DriveError('no such request', { code: 'not_found' });
+      if (!d.safetyNumber || d.safetyNumber !== safetyNumber) throw new DriveError('safety number differs', { code: 'safety' });
+      const pub = this.V.unb64u(d.publicKey, 32, 'public key');
+      if (this.V.deviceId(pub) !== d.deviceId) throw new DriveError('device id does not match its key', { code: 'safety' });
+      const done = await this.api.approveVaultDevice(vaultId, deviceId, { wraps: this._wrapsFor(vaultId, pub, h.keys) });
+      this._learn(vaultId, { deviceId });
+      return done;
+    } finally {
+      h.done();
+    }
+  }
+
+  /** Copies of the vault's keys for a flow with awaits, and live(): throws once they were locked meanwhile. */
+  _hold(vaultId) {
+    const keys = new Map([...this.keys(vaultId)].map(([kv, tk]) => [kv, Buffer.from(tk)]));
+    const { keyVersion } = this.current(vaultId); // a key not known here is not handed on
+    const locks = this._locks;
+    return {
+      keys, keyVersion,
+      live: () => { if (this._locks !== locks) throw new DriveError('vault is locked', { code: 'vault_locked' }); },
+      done: () => { for (const k of keys.values()) this.V.wipe(k); },
+    };
   }
 
   /** Declines a request (or removes a device) → device. */
@@ -598,6 +617,7 @@ class DriveVault {
     const rk = this.V.recoveryKeyPair(key);
     try {
       const dev = await this.device();
+      const locks = this._locks;
       const r = await this.api.vaultRecovery(vaultId);
       if (this.V.b64u(rk.publicRaw) !== r.recoveryPub) throw new DriveError('not this vault\'s recovery key', { code: 'recovery_key' });
       const keys = new Map();
@@ -610,11 +630,13 @@ class DriveVault {
       if (asked.state !== 'approved') {
         await this.api.approveVaultDevice(vaultId, dev.id, { wraps: this._wrapsFor(vaultId, this._device.publicRaw, keys), via: 'recovery', recoveryAuth: this.V.recoveryAuth(key) });
       }
+      this._learn(vaultId, { recoveryPub: r.recoveryPub });
+      // locked meanwhile: this PC is approved, the vault stays closed
+      if (this._locks !== locks) throw new DriveError('vault is locked', { code: 'vault_locked' });
       const m = this._keys.get(vaultId) || new Map();
       for (const [kv, tk] of keys) if (!m.has(kv)) m.set(kv, tk);
       this._keys.set(vaultId, m);
       this._judge(vaultId, []);
-      this._learn(vaultId, { recoveryPub: r.recoveryPub });
       this._states.set(vaultId, { state: 'open', at: this.now() });
       // the versions the recovery key did not have (none, normally) come with the device's own keys
       await this.open(vaultId, { fresh: true }).catch(() => null);
@@ -634,15 +656,26 @@ class DriveVault {
    * `recovery`, after recover() with the key's text or with `newRecovery: true`.
    */
   async rotate(vaultId, { devices: shown = [], newRecovery = false } = {}) {
-    const keys = this.keys(vaultId);
-    const { tk: before } = this.current(vaultId);
-    const v = await this.api.vault(vaultId);
+    const h = this._hold(vaultId);
+    const { keys } = h;
+    const before = keys.get(h.keyVersion);
+    let v;
+    try {
+      v = await this.api.vault(vaultId);
+      h.live();
+      // made on another device meanwhile: the keys first
+      if (v.keyVersion !== h.keyVersion) throw new DriveError('the vault has another key by now', { code: 'stale_key' });
+    } catch (err) {
+      h.done();
+      throw err;
+    }
     const next = v.keyVersion + 1;
     const known = this._knownOf(vaultId);
     const seen = new Map((Array.isArray(shown) ? shown : []).map((d) => [d && d.deviceId, d && d.safetyNumber]));
     /** The approved devices as they are now, each known or confirmed; throws the question otherwise. */
     const approved = async (recoveryNeeded) => {
       const list = (await this.devices(vaultId)).filter((d) => d.state === 'approved');
+      h.live();
       for (const d of list) if (this.V.deviceId(this.V.unb64u(d.publicKey, 32, 'public key')) !== d.deviceId) throw new DriveError('device id does not match its key', { code: 'safety' });
       const ask = list.filter((d) => !d.mine && !known.devices.includes(d.deviceId) && seen.get(d.deviceId) !== d.safetyNumber);
       const recovery = recoveryNeeded && !known.recovery.includes(v.recoveryPub);
@@ -663,6 +696,7 @@ class DriveVault {
         const b = { keyVersion: next, wraps: devices.map((d) => ({ deviceId: d.deviceId, wrap: this.V.wrapNext(tk, this.V.unb64u(d.publicKey, 32), before, vaultId, next) })) };
         if (forceRecovery) {
           if (!rec) rec = await this.V.newRecoveryKey();
+          h.live();
           const rk = this.V.recoveryKeyPair(rec.key);
           try {
             b.recovery = { pub: this.V.b64u(rk.publicRaw), auth: this.V.recoveryAuth(rec.key), wraps: this._wrapsFor(vaultId, rk.publicRaw, all) };
@@ -692,12 +726,13 @@ class DriveVault {
           throw err;
         }
       }
-      const m = this._keys.get(vaultId) || new Map();
-      m.set(next, Buffer.from(tk));
-      this._keys.set(vaultId, m);
+      // locked meanwhile: the new key is known, it stays closed
+      const m = this._keys.get(vaultId);
+      if (m && m.size) m.set(next, Buffer.from(tk));
       this._current.set(vaultId, next);
       return { vault: this.view(out), recoveryKey: rec ? rec.text : null };
     } finally {
+      h.done();
       this.V.wipe(tk);
       if (rec) this.V.wipe(rec.key);
     }

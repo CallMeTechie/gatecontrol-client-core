@@ -72,6 +72,13 @@ function bytes(v, len, what) {
   return b;
 }
 
+/** A key to encrypt with or for: never one that was overwritten by a lock meanwhile. */
+function liveKey(v) {
+  const b = bytes(v, KEY_BYTES, 'key');
+  if (b.every((x) => x === 0)) throw new VaultCryptoError('invalid', 'key gone');
+  return b;
+}
+
 /** A new id for a vault or an entry: 16 random bytes, base64url (22 characters). */
 const newId = () => b64(sodium.randombytes_buf(16));
 
@@ -80,7 +87,7 @@ const newId = () => b64(sodium.randombytes_buf(16));
 /** 0x01 ‖ nonce ‖ ciphertext+tag. `nonce` only for test vectors. */
 function wrap(key, plaintext, ad, nonce) {
   const n = nonce ? bytes(nonce, NONCE_BYTES, 'nonce') : sodium.randombytes_buf(NONCE_BYTES);
-  const ct = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(plaintext, utf8(ad), null, n, bytes(key, KEY_BYTES, 'key'));
+  const ct = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(plaintext, utf8(ad), null, n, liveKey(key));
   const out = new Uint8Array(1 + NONCE_BYTES + ct.length);
   out[0] = VERSION;
   out.set(n, 1);
@@ -99,7 +106,7 @@ function unwrap(key, data, ad) {
 }
 
 /** crypto_box_seal: only the holder of the recipient's secret key opens it. */
-const seal = (key, publicKey) => sodium.crypto_box_seal(bytes(key, KEY_BYTES, 'key'), bytes(publicKey, 32, 'publicKey'));
+const seal = (key, publicKey) => sodium.crypto_box_seal(liveKey(key), bytes(publicKey, 32, 'publicKey'));
 
 function openSealed(sealed, publicKey, secretKey) {
   let out;
@@ -119,8 +126,8 @@ function openSealed(sealed, publicKey, secretKey) {
  * new one comes from a holder of it.
  */
 function nextSeed(before, next, vaultId, rev, publicKey) {
-  return Uint8Array.from(require('node:crypto').createHmac('sha256', bytes(before, KEY_BYTES, 'key'))
-    .update(utf8(`gcv1:next:${vaultId}:${rev}:`)).update(publicKey).update(bytes(next, KEY_BYTES, 'key')).digest());
+  return Uint8Array.from(require('node:crypto').createHmac('sha256', liveKey(before))
+    .update(utf8(`gcv1:next:${vaultId}:${rev}:`)).update(publicKey).update(liveKey(next)).digest());
 }
 
 function sealNext(next, publicKey, before, vaultId, rev) {

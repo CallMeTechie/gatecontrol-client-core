@@ -333,6 +333,8 @@ function stateToJson(state, owner) {
     outbox: state.outbox,
     fresh: state.fresh || [],
     back: state.back === true,
+    hadKeys: state.hadKeys === true,
+    before: state.before || null,
     epoch: state.epoch || null,
   };
 }
@@ -352,6 +354,9 @@ function stateFromJson(o, owner) {
     lastSyncMs: long(o, 'lastSyncMs') || 0,
     fresh: Array.isArray(o.fresh) ? o.fresh.filter(isId) : [],
     back: o.back === true,
+    // known keys (vault-trust.js): made on this device before; `before`: the vaults as an earlier version left them
+    hadKeys: o.hadKeys === true,
+    before: o.hadKeys === true ? null : (Array.isArray(o.before) ? o.before : Array.isArray(o.vaults) ? o.vaults : []).map(parseVault).filter(Boolean),
     epoch: optStr(o, 'epoch'),
   };
 }

@@ -7,8 +7,8 @@
 //                        people: Map user id → public key (base64url) a person here compared for this vault,
 //                        denied: [code of a key a person here said nobody made] } }
 //
-// `use`: 0 reading only, 1 may be written with, 2 the same, because a person said so (confirm()): keys not known to
-// belong to it are then for reading only.
+// `use`: 0 reading only; 1 may be written with; 2 the same, because a person said so (confirm()); 3 the key such a one
+// replaces: what it opens may be encrypted anew, but nothing is written with it and no other key follows it.
 //
 // On disk it is one JSON, wrapped with the user key (vault-crypto wrap(), AD "gcv1:known-keys"): it opens only for this
 // account, and nothing but this app writes it. File name: known-<the first 32 hex of SHA-256(public key)>.bin — per
@@ -47,7 +47,7 @@ function open(text, userKey) {
   if (Number.isSafeInteger(o.me) && o.me > 0) t.me = o.me;
   try {
     for (const x of o.vaults) {
-      for (const [rev, key, use] of x.keys) add(t, x.id, rev, vc.unb64(key), use === 1 || use === 2 ? use : 0);
+      for (const [rev, key, use] of x.keys) add(t, x.id, rev, vc.unb64(key), [1, 2, 3].includes(use) ? use : 0);
       for (const [uid, pk] of x.people) if (Number.isSafeInteger(uid) && vc.unb64(pk).length === 32) setPerson(t, x.id, uid, pk);
       for (const c of Array.isArray(x.denied) ? x.denied : []) if (/^[0-9a-f]{16}$/.test(c) && t.vaults.has(x.id)) t.vaults.get(x.id).denied.push(c);
     }
@@ -67,14 +67,14 @@ function add(trust, id, rev, key, use = 1) {
   return true;
 }
 
-/** A person says: this key is the vault's. The others then only open what they made (`before`, the one it replaces, stays). */
+/** A person says: this key is the vault's. The others then only open what they made (`before`: the one it replaces). */
 function confirm(trust, id, rev, key, before = null) {
   add(trust, id, rev, key);
   const x = trust.vaults.get(id);
   x.denied = x.denied.filter((c) => c !== keyCode(key));
   for (const k of trust.vaults.get(id).keys) {
     if (k.rev === rev && same(k.key, key)) k.use = 2;
-    else if (!before || !same(k.key, before)) k.use = 0;
+    else k.use = k.use && before && same(k.key, before) ? 3 : 0;
   }
 }
 
@@ -96,11 +96,13 @@ function remove(trust, id, rev, key) {
 
 const keysOf = (trust, id) => (trust && trust.vaults.has(id) ? trust.vaults.get(id).keys : []);
 /** May `key` be written with as generation `rev`? */
-const usable = (trust, id, rev, key) => keysOf(trust, id).some((k) => k.use > 0 && k.rev === rev && same(k.key, key));
+const usable = (trust, id, rev, key) => keysOf(trust, id).some((k) => (k.use === 1 || k.use === 2) && k.rev === rev && same(k.key, key));
+/** May what `key` opens be encrypted anew (with a key one may write with)? */
+const source = (trust, id, rev, key) => keysOf(trust, id).some((k) => k.use > 0 && k.rev === rev && same(k.key, key));
 /** Did a person here confirm it? */
 const confirmed = (trust, id, rev, key) => keysOf(trust, id).some((k) => k.use === 2 && k.rev === rev && same(k.key, key));
 /** The newest key to write with of a vault (the highest generation, of those the one learned last), or null. */
-const latest = (trust, id) => keysOf(trust, id).filter((k) => k.use > 0).reduce((a, k) => (!a || k.rev >= a.rev ? k : a), null);
+const latest = (trust, id) => keysOf(trust, id).filter((k) => k.use === 1 || k.use === 2).reduce((a, k) => (!a || k.rev >= a.rev ? k : a), null);
 
 function wipe(trust) {
   if (trust) for (const x of trust.vaults.values()) for (const k of x.keys) vc.wipe(k.key);
@@ -109,4 +111,4 @@ function wipe(trust) {
 /** A short name of a key, to say which one a person meant (16 hex characters; nothing of the key itself). */
 const keyCode = (key) => crypto.createHash('sha256').update('gcv1:key-code:').update(Buffer.from(key)).digest('hex').slice(0, 16);
 
-module.exports = { empty, seal, open, add, confirm, deny, isDenied, remove, personOf, setPerson, keysOf, usable, confirmed, latest, wipe, same, fileName, keyCode };
+module.exports = { empty, seal, open, add, confirm, deny, isDenied, remove, personOf, setPerson, keysOf, usable, source, confirmed, latest, wipe, same, fileName, keyCode };

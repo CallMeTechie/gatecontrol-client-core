@@ -542,14 +542,15 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       renameVault:      (id, name) => ipcRenderer.invoke('vault:renameVault', { id, name }),
       deleteVault:      (id) => ipcRenderer.invoke('vault:deleteVault', { id }),
       people:           () => ipcRenderer.invoke('vault:people'),
-      addMember:        (vaultId, userId, role) => ipcRenderer.invoke('vault:addMember', { vaultId, userId, role }),
+      // safetyNumber: the one of people() that was shown and compared
+      addMember:        (vaultId, userId, role, safetyNumber) => ipcRenderer.invoke('vault:addMember', { vaultId, userId, role, safetyNumber }),
       setRole:          (vaultId, userId, role) => ipcRenderer.invoke('vault:setRole', { vaultId, userId, role }),
       removeMember:     (vaultId, userId) => ipcRenderer.invoke('vault:removeMember', { vaultId, userId }),
       // a shared vault's new key: what to look at ({ check, code, members }) and what the person confirmed
       keyCheck:         (vaultId) => ipcRenderer.invoke('vault:keyCheck', { vaultId }),
       confirmKeys:      (vaultId, shown) => ipcRenderer.invoke('vault:confirmKeys', { vaultId, code: shown && shown.code, deny: !!(shown && shown.deny), members: shown && shown.members }),
       emergency:        () => ipcRenderer.invoke('vault:emergency'),
-      emergencyAdd:     (userId, waitHours) => ipcRenderer.invoke('vault:emergencyAdd', { userId, waitHours }),
+      emergencyAdd:     (userId, waitHours, safetyNumber) => ipcRenderer.invoke('vault:emergencyAdd', { userId, waitHours, safetyNumber }),
       emergencyRemove:  (id) => ipcRenderer.invoke('vault:emergencyRemove', { id }),
       // step: 'request' | 'deny' | 'approve'
       emergencyStep:    (id, step) => ipcRenderer.invoke('vault:emergencyStep', { id, step }),

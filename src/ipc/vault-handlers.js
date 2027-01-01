@@ -39,13 +39,13 @@
  *   vault:renameVault      ({ id, name }) → { ok, vault }
  *   vault:deleteVault      ({ id }) → { ok }
  *   vault:people           () → { ok, people: [{ id, name, hasVault, safetyNumber }] }
- *   vault:addMember        ({ vaultId, userId, role }) → { ok, vault }
+ *   vault:addMember        ({ vaultId, userId, role, safetyNumber }) → { ok, vault }
  *   vault:setRole          ({ vaultId, userId, role }) → { ok, vault }
  *   vault:removeMember     ({ vaultId, userId }) → { ok, vault }   (vault null after leaving)
  *   vault:keyCheck         ({ vaultId }) → { ok, check: null | 'key' | 'members', code, denied, members: [{ userId, name, safetyNumber, changed }] }
  *   vault:confirmKeys      ({ vaultId, code, deny? } | { vaultId, members: [{ userId, safetyNumber }] }) → like keyCheck ('safety': not what was shown)
  *   vault:emergency        () → { ok, granted, received }
- *   vault:emergencyAdd     ({ userId, waitHours }) → { ok, emergency }
+ *   vault:emergencyAdd     ({ userId, waitHours, safetyNumber }) → { ok, emergency }
  *   vault:emergencyRemove  ({ id }) → { ok }
  *   vault:emergencyStep    ({ id, step: 'request'|'deny'|'approve' }) → { ok, emergency }
  *   vault:emergencyOpen    ({ id }) → { ok, grantor, vaults, entries }
@@ -222,14 +222,15 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
   }
   handle('vault:history', wrap(async (a) => (vault.isId(a.id) ? { history: await s.history(a.id) } : invalid())));
 
-  // vaults and members
+  const safety = (v) => typeof v === 'string' && v.length > 0 && v.length <= 80;
+  // vaults and members (safetyNumber: the person's number as shown and compared)
   handle('vault:vaults', wrap(() => s.vaults(), passive));
   handle('vault:createVault', wrap(async (a) => (name(a.name) ? { vault: await s.createVault(a.name) } : invalid())));
   handle('vault:renameVault', wrap(async (a) => (vault.isId(a.id) && name(a.name) ? { vault: await s.renameVault(a.id, a.name) } : invalid())));
   handle('vault:deleteVault', wrap(async (a) => (vault.isId(a.id) ? s.deleteVault(a.id) : invalid())));
   handle('vault:people', wrap(async () => ({ people: await s.people() }), passive));
-  handle('vault:addMember', wrap(async (a) => (vault.isId(a.vaultId) && userId(a.userId) && vault.ROLES.includes(a.role)
-    ? { vault: await s.addMember(a.vaultId, a.userId, a.role) } : invalid())));
+  handle('vault:addMember', wrap(async (a) => (vault.isId(a.vaultId) && userId(a.userId) && vault.ROLES.includes(a.role) && safety(a.safetyNumber)
+    ? { vault: await s.addMember(a.vaultId, a.userId, a.role, a.safetyNumber) } : invalid())));
   handle('vault:setRole', wrap(async (a) => (vault.isId(a.vaultId) && userId(a.userId) && vault.ROLES.includes(a.role)
     ? { vault: await s.setRole(a.vaultId, a.userId, a.role) } : invalid())));
   handle('vault:removeMember', wrap(async (a) => (vault.isId(a.vaultId) && userId(a.userId) ? { vault: await s.removeMember(a.vaultId, a.userId) } : invalid())));
@@ -245,8 +246,8 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
 
   // emergency access
   handle('vault:emergency', wrap(() => s.emergency(), passive));
-  handle('vault:emergencyAdd', wrap(async (a) => (userId(a.userId) && Number.isSafeInteger(a.waitHours) && a.waitHours >= 1 && a.waitHours <= 720
-    ? { emergency: await s.emergencyAdd(a.userId, a.waitHours) } : invalid())));
+  handle('vault:emergencyAdd', wrap(async (a) => (userId(a.userId) && Number.isSafeInteger(a.waitHours) && a.waitHours >= 1 && a.waitHours <= 720 && safety(a.safetyNumber)
+    ? { emergency: await s.emergencyAdd(a.userId, a.waitHours, a.safetyNumber) } : invalid())));
   handle('vault:emergencyRemove', wrap(async (a) => (emergencyId(a.id) ? s.emergencyRemove(a.id) : invalid())));
   handle('vault:emergencyStep', wrap(async (a) => (emergencyId(a.id) && vault.EMERGENCY_STEPS.includes(a.step)
     ? { emergency: await s.emergencyStep(a.id, a.step) } : invalid())));
