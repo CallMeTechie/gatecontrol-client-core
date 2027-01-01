@@ -1057,6 +1057,10 @@ describe('DriveSync: control', () => {
       await t.change();
       assert.equal(t.view().state, 'idle');
       assert.deepEqual([node('a.txt').sha256, node('b.txt').sha256 === 'b'.repeat(64)], ['a'.repeat(64), false]);
+      const copies = () => [...t.srv.state.nodes.values()].filter((n) => /^a \(Konflikt .*\)\.txt$/.test(n.name) && !n.deleted);
+      assert.equal(copies().length, 1, 'the one of this PC lies beside it in Drive');
+      assert.deepEqual([copies()[0].size, copies()[0].parentId, fs.readdirSync(t.root).sort()], ['here, older'.length, node('a.txt').parentId, ['a.txt', 'sub']]);
+      assert.equal(t.view().conflicts, 1);
       assert.equal(fs.readFileSync(path.join(t.root, 'a.txt'), 'utf8'), 'here, older');
       assert.equal(t.sync._folder(t.folder.id).adopted, false);
       // from then on as ever: a change on this PC is backed up
@@ -1064,6 +1068,7 @@ describe('DriveSync: control', () => {
       t.sync.sync(t.folder.id, { full: true });
       await t.sync.idle();
       assert.notEqual(node('a.txt').sha256, 'a'.repeat(64));
+      assert.equal(copies().length, 1, 'once');
     });
 
     it('of another person: stands still, says so once with the name from the server, touches nothing', async () => {

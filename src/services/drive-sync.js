@@ -2315,16 +2315,22 @@ class DriveSync extends EventEmitter {
       this._record(ctx, a.key, { path: a.path, dir: false, size: s.size, mtime, sha256: sha, nodeId: a.nodeId, rev: a.rev });
       return;
     }
-    if (f.mode === 'backup' && f.adopted && !(a.mtime <= mtime)) {
-      // newer in Drive than here after a new access: it stays; the next change on this PC is backed up as ever
-      this._record(ctx, a.key, { path: a.path, dir: false, size: s.size, mtime, sha256: sha, nodeId: a.nodeId, rev: a.rev });
-      return;
-    }
     const parentId = await this._ensureParent(ctx, a.key, a.path);
     if (!parentId) throw new DriveError('parent missing', { code: 'parent_missing' });
     const name = S.baseName(a.path);
     const up = await this._uploadMedia(ctx, abs, s.size, name);
     const extra = await this._commitExtra(ctx, a.key, abs, name, s.size);
+    if (f.mode === 'backup' && f.adopted && !(a.mtime <= mtime)) {
+      // After a new access, and newer in Drive than here: that one stays, this PC's goes beside it under a name of its own
+      // (as a conflict of "Abgleichen"). Nothing moves on this PC, its next change is backed up into the file as ever.
+      const copy = S.conflictName(name, this._cfg.settings.deviceName || S.deviceName(this._host()), this.now());
+      const res = await this.api.commit({ mediaId: up.mediaId, empty: !!up.empty, parentId, name: copy, mtime, onConflict: 'rename', ...extra.send });
+      this._tree(ctx, res.node);
+      this._record(ctx, a.key, { path: a.path, dir: false, size: s.size, mtime, sha256: sha, nodeId: a.nodeId, rev: a.rev, ent: extra.ent });
+      ctx.rt.conflicts++;
+      this.log.info('Drive sync: a file is newer in Drive – the PC\'s copy is kept next to it');
+      return;
+    }
     if (f.mode === 'backup') {
       // "Nur sichern": the PC's file is the new version (Drive keeps the old one as a version)
       const res = await this.api.commit({ mediaId: up.mediaId, empty: !!up.empty, parentId, name, mtime, onConflict: 'version', ...extra.send });
