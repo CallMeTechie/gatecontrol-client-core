@@ -145,6 +145,12 @@ describe('utils/mail', () => {
     assert.deepEqual(mail.searchQuery({ q: 're', stage: 'quick', sid: 'w-1', flagged: true }), { q: 're', flagged: 1, stage: 'quick', sid: 'w-1' });
     assert.deepEqual(mail.searchQuery({ q: 're', stage: 'far', sid: 'a b' }), { q: 're', stage: 'far' });
     assert.equal(mail.searchQuery({ q: 're', stage: 'remote' }), null);
+    // „Mit KI“: filters with a choice instead of words
+    assert.deepEqual(mail.searchQuery({ f: { words: [['Rechnung', 'x', 5], []], from: ['Strom'], more: 1 }, stage: 'quick', after: 5 }), { f: '{"words":[["Rechnung"]],"from":["Strom"]}', after: 5, stage: 'quick' });
+    assert.equal(mail.searchQuery({ f: 'x', stage: 'quick' }), null);
+    assert.deepEqual(mail.normalizeUnderstood({ filters: { words: [['a\nb']], after: '2026-06-01', before: 'x', attachments: true }, recipients: [{ name: 'KI <b>' }, { local: true }, {}, 7] }),
+      { filters: { words: [['a b']], from: [], after: '2026-06-01', before: null, attachments: true, unread: false, flagged: false }, recipients: [{ name: 'KI <b>', local: false }, { name: null, local: true }] });
+    assert.equal(mail.normalizeUnderstood({}).recipients, null);
     // `more` and `far` only with a stage, checked; the place found as one line
     const l = mail.normalizeList({ items: [{ id: 1, accountId: 1, hit: 'a\n<b>' }, { id: 2, accountId: 1 }], stage: 'far', more: 'x', far: 'soso' });
     assert.deepEqual([l.stage, l.more, l.far, l.items[0].hit, 'hit' in l.items[1]], ['far', null, null, 'a <b>', false]);
@@ -309,6 +315,15 @@ describe('MailService', () => {
     const far = await svc.search({ q: 'rechnung', stage: 'far', sid: 'w1' });
     assert.deepEqual([far.stage, far.more, far.far], ['far', null, 'done']);
     assert.deepEqual(srv.state.requests.filter((x) => x.path.endsWith('/api/search')).slice(-2).map((x) => [x.query.stage, x.query.sid]), [['quick', 'w1'], ['far', 'w1']]);
+    // „Mit KI“: the sentence and the day, nothing else
+    srv.state.features.push('aiSearch');
+    const u = await svc.understand('  Rechnung vom\n Stromanbieter ');
+    assert.deepEqual([u.ok, u.filters.from, u.recipients], [true, ['Strom'], [{ name: 'Beispiel KI', local: false }]]);
+    const sent = srv.state.requests.find((x) => x.path.endsWith('/search/understand')).body;
+    assert.deepEqual([Object.keys(sent).sort(), sent.q], [['q', 'today'], 'Rechnung vom Stromanbieter']);
+    srv.state.understood = { code: 'ai_unavailable', reason: 'budget' };
+    await assert.rejects(svc.understand('noch ein Satz'), (e) => e.code === 'ai_unavailable' && e.detail.reason === 'budget');
+    await assert.rejects(svc.understand('ab'), { code: 'invalid' });
     srv.state.searchSuperseded = true;
     await assert.rejects(svc.search({ q: 'rechnung', stage: 'quick', sid: 'w1' }), (e) => e.code === 'superseded');
     srv.state.searchSuperseded = false;

@@ -343,6 +343,13 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
       const last = page[page.length - 1];
       return json(res, 200, { items: page.map(sum), next: list.length > limit ? `${last.date}.${last.id}` : null, counts });
     }
+    // „Mit KI“ (feature `aiSearch`): state.understood is the answer, or { code, reason } of a refusal
+    if (req.method === 'POST' && route === 'search/understand') {
+      if (!state.features.includes('aiSearch')) return err(res, 409, 'ai_off');
+      const u = state.understood || { filters: { words: [['Rechnung', 'Abrechnung']], from: ['Strom'], after: '2026-06-01', before: '2026-08-31', attachments: true, unread: false, flagged: false }, recipients: [{ name: 'Beispiel KI', local: false }] };
+      state.requests[state.requests.length - 1].body = body;
+      return u.code ? json(res, 409, { error: { code: u.code, ...(u.reason ? { reason: u.reason } : {}) } }) : json(res, 200, u);
+    }
     if (req.method === 'GET' && route === 'search') {
       const q = String(url.searchParams.get('q') || '').toLowerCase();
       // from: part of the sender's address (as the plugin's LIKE); box: one account; cursor <date>.<id>; pages of `limit` (50)

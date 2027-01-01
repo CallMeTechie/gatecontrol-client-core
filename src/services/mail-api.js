@@ -223,6 +223,13 @@ class MailApi {
     return mail.normalizeList(await this.api('GET', 'search', { params, timeout: params.stage && params.stage !== 'far' ? JSON_TIMEOUT_MS : 60000 }));
   }
 
+  /** „Mit KI“ (feature `aiSearch`): a sentence → filters. Only the sentence and the day go along. */
+  async understand(q, today) {
+    const s = typeof q === 'string' ? q.replace(/\s+/g, ' ').trim() : '';
+    if ([...s].length < 3 || s.length > 300) throw new MailError('invalid sentence', { code: 'invalid' });
+    return mail.normalizeUnderstood(await this.api('POST', 'search/understand', { body: { q: s, ...(typeof today === 'string' ? { today } : {}) }, timeout: 60000 }));
+  }
+
   async thread(id) { return mail.normalizeThread(await this.api('GET', `threads/${this._id(id)}`)); }
 
   _message(r) {

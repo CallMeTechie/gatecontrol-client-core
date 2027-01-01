@@ -886,6 +886,8 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       // { box: 'all' | accountId, folder?, tab?, unread?, flagged?, attachments?, before?, limit? }
       list:         (query) => ipcRenderer.invoke('mail:list', { ...(query || {}) }),
       search:       (query) => ipcRenderer.invoke('mail:search', { ...(query || {}) }),
+      // „Mit KI“ (feature `aiSearch`): a sentence → { filters, recipients }
+      understand:   (q) => ipcRenderer.invoke('mail:search:understand', { q }),
       thread:       (id) => ipcRenderer.invoke('mail:thread', { id }),
       message:      (id, opts) => ipcRenderer.invoke('mail:message', { id, markRead: !(opts && opts.markRead === false) }),
       allowImages:  (id, allow) => ipcRenderer.invoke('mail:images', { id, allow }),

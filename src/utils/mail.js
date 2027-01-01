@@ -713,6 +713,34 @@ function listQuery(q = {}) {
   return p;
 }
 
+const SEARCH_WORD_MAX = 80;
+
+/** { words, from } of a search with a choice, checked and cut to what the plugin takes, or null. */
+function searchChoice(v) {
+  const o = obj(v);
+  if (!o) return null;
+  const list = (l, max) => arr(l).map((w) => line(w, SEARCH_WORD_MAX)).filter((w) => w && [...w].length >= 2).slice(0, max);
+  return { words: arr(o.words).map((g) => list(g, 8)).filter((g) => g.length).slice(0, 8), from: list(o.from, 8) };
+}
+
+const searchDay = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) ? v : null);
+
+/** Who may get what goes to the AI: [{ name, local }], or null when the server does not say. `local`: a model at home. */
+function aiRecipients(v) {
+  const l = arr(v).map(obj).filter(Boolean).slice(0, 5).map((r) => ({ name: line(r.name, 60), local: r.local === true })).filter((r) => r.name || r.local);
+  return l.length ? l : null;
+}
+
+/** POST search/understand → { filters: { words, from, after, before (YYYY-MM-DD, both days included), attachments, unread, flagged }, recipients }. */
+function normalizeUnderstood(v) {
+  const o = obj(v) || {};
+  const f = obj(o.filters) || {};
+  return {
+    filters: { ...searchChoice(f), after: searchDay(f.after), before: searchDay(f.before), attachments: bool(f.attachments), unread: bool(f.unread), flagged: bool(f.flagged) },
+    recipients: aiRecipients(o.recipients),
+  };
+}
+
 /**
  * Query of GET search ({ q, box, from, after, before, attachments, unread, cursor }) → params, or null. Words or a
  * sender (`from` alone: the sender's mails) are needed.
@@ -721,8 +749,11 @@ function searchQuery(q = {}) {
   const o = obj(q) || {};
   const s = typeof o.q === 'string' ? o.q.replace(CTRL_LINE_RE, ' ').trim() : '';
   const hasFrom = o.from !== undefined && o.from !== null && o.from !== '';
-  if ((!s && !hasFrom) || s.length > 200) return null;
-  const p = s ? { q: s } : {};
+  // filters with a choice („Mit KI“, feature `aiSearch`): { words: [[one of these, …], …], from: [one of these, …] }
+  const f = o.f === undefined || o.f === null ? null : searchChoice(o.f);
+  if (o.f && !f) return null;
+  if ((!s && !hasFrom && !f) || s.length > 200) return null;
+  const p = f ? { f: JSON.stringify(f) } : s ? { q: s } : {};
   if (o.box !== undefined && o.box !== null) {
     const box = String(o.box);
     if (!BOX_RE.test(box)) return null;
@@ -1374,6 +1405,8 @@ module.exports = {
   idList,
   listQuery,
   searchQuery,
+  normalizeUnderstood,
+  aiRecipients,
   recipients,
   parseAddress,
   splitAddresses,

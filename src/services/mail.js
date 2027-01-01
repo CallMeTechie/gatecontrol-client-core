@@ -635,6 +635,13 @@ class MailService extends EventEmitter {
     return this._run(async () => ({ ok: true, ...(await this.api.search(query)) }));
   }
 
+  /** „Mit KI“ in the search: a sentence → { ok, filters, recipients }; only when the person asks for it. */
+  async understand(q) {
+    const d = new Date();
+    const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    return this._run(async () => ({ ok: true, ...(await this.api.understand(q, today)) }));
+  }
+
   async thread(threadId) {
     return this._run(async () => {
       const t = await this.api.thread(threadId);
