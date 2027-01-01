@@ -70,7 +70,6 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
       outdated: false,
       why: null, // what ended it, for the log
       hurry: false, // somebody asked to connect: the next pause is left out
-      attempts: 0,
       resume: null, // ends the pause that runs
       skip() { if (run.resume) run.resume(); else run.hurry = true; },
       end(why) { run.outdated = true; run.why = why; end(); },
@@ -100,13 +99,12 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
 
   async function up(run) {
     // `wanted` is asked in the step itself: the person may have changed it a moment ago.
-    // Restoring a connection: rules that are there stay at first. Later on they are looked at again: the server may have another
-    // address by now. That this does not work is no reason to give up the attempt, it goes on blocking.
-    await run.step(() => {
-      if (!killSwitch.wanted()) return undefined;
-      if (run.kind !== 'reconnect' || !killSwitch.enabled()) return block();
-      return run.attempts > 1 ? block().catch((err) => { if (aborted(err) || !killSwitch.enabled()) throw err; log.warn(`Kill switch, looked at again: ${err.message}`); }) : undefined;
-    });
+    // Restoring a connection: the rules are looked at again, the server may have another address by now. That this does not work
+    // is no reason to give up the attempt as long as it goes on blocking.
+    await run.step(() => (killSwitch.wanted() ? block().catch((err) => {
+      if (run.kind !== 'reconnect' || aborted(err) || !killSwitch.enabled()) throw err;
+      log.warn(`Kill switch, looked at again: ${err.message}`);
+    }) : undefined));
     try {
       await run.step(() => { isUp = false; return tunnel.connect(); }); // until here the tunnel before is still there
       // Not when restoring: without a network there is no answer, and the tunnel comes back by itself once there is one.
@@ -198,7 +196,6 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
         for (let i = 0; i < maxRetries; i++) {
           await run.pause(reconnectDelay(i));
           log.info(`Reconnect attempt ${i + 1}/${maxRetries}...`);
-          run.attempts = i + 1;
           try {
             await run.step(() => tunnel.disconnect().catch(() => {}));
             await up(run);

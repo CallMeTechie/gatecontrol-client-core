@@ -105,6 +105,16 @@ describe('the server has answered at one of its addresses', () => {
     await assert.rejects(ks.narrow('203.0.113.10'), /refused/);
     assert.deepEqual(servers(fw), Array(3).fill('remoteip=203.0.113.10,203.0.113.11'));
     assert.equal(ks.enabled, true);
+
+    // changed, but netsh reports an error (a time limit): the next connect puts the rule right
+    fw.failOn = null;
+    const real = ks._netsh;
+    ks._netsh = async (args) => { const r = await real(args); if (args[2] === 'set') throw Object.assign(new Error('no answer'), { killed: true }); return r; };
+    await assert.rejects(ks.narrow('203.0.113.10'), /no answer/);
+    ks._netsh = real;
+    assert.ok(servers(fw).includes('remoteip=203.0.113.10'));
+    await ks.enable(configPath);
+    assert.deepEqual(servers(fw), Array(3).fill('remoteip=203.0.113.10,203.0.113.11'));
   });
 });
 

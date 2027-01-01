@@ -222,6 +222,8 @@ class KillSwitch {
         const ips = rule ? String(rule.remoteip).split(',') : [];
         if (ips.length < 2 || !ips.includes(ip)) continue;
         // ändern statt löschen und neu anlegen: Der Tunnel steht schon
+        // Bis netsh fertig ist, gilt die Regel als unbekannt: Nach einem Fehler, auch einem nur gemeldeten, legt das nächste Verbinden sie neu an
+        this._applied.set(name, '');
         await this._netsh(['advfirewall', 'firewall', 'set', 'rule', `name=${name}`, `dir=${rule.dir}`, 'new', `remoteip=${ip}`]);
         this._applied.set(name, specOf({ ...rule, remoteip: ip }));
         changed = true;
