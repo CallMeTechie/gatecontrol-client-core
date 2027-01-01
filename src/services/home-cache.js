@@ -29,7 +29,7 @@ const https = require('https');
 const { Transform } = require('stream');
 const { pipeline } = require('stream/promises');
 const HC = require('../utils/home-cache');
-const { markedStream } = require('../utils/foreign-file');
+const { markedStream, fileStream } = require('../utils/foreign-file');
 
 const CONNECT_TIMEOUT_MS = 4000;
 const IDLE_TIMEOUT_MS = 30000;
@@ -133,7 +133,11 @@ async function fetchLan(lan, file, { size = null, maxBytes = Number.MAX_SAFE_INT
   const limit = Number.isSafeInteger(size) && size >= 0 ? Math.min(size, maxBytes) : maxBytes;
   const agent = new PinnedAgent({ pin: lan.tlsSha256, connectTimeoutMs });
   let res = null;
+  let out = null;
   try {
+    // the file first: between the answer and pipeline() there must be no waiting, an answer that ends or breaks off meanwhile
+    // would be missed
+    out = mark ? await markedStream(file) : await fileStream(file);
     res = await request(lan, { agent, idleTimeoutMs });
     if (res.statusCode !== 200) throw new HomeCacheError(`gateway answered ${res.statusCode}`, `http_${res.statusCode}`);
     const len = res.headers['content-length'] !== undefined ? Number(res.headers['content-length']) : null;
@@ -153,7 +157,6 @@ async function fetchLan(lan, file, { size = null, maxBytes = Number.MAX_SAFE_INT
         done(null, chunk);
       },
     });
-    const out = mark ? await markedStream(file) : fs.createWriteStream(file);
     const slow = typeof throttle === 'function' ? throttle() : null;
     await (slow ? pipeline(res, slow, tap, out) : pipeline(res, tap, out));
     if (Number.isSafeInteger(size) && got !== size) throw new HomeCacheError('wrong size', 'size_mismatch');
@@ -162,6 +165,7 @@ async function fetchLan(lan, file, { size = null, maxBytes = Number.MAX_SAFE_INT
     return { bytes: got, sha256 };
   } catch (err) {
     if (res && !res.destroyed) res.destroy();
+    if (out && !out.closed) await new Promise((r) => { out.once('close', r).on('error', () => {}).destroy(); });
     await fs.promises.rm(file, { force: true }).catch(() => {});
     throw toError(err);
   } finally {

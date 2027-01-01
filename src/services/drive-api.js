@@ -108,7 +108,7 @@ const drive = require('../utils/drive');
 const OV = require('../utils/drive-overview');
 const HC = require('../utils/home-cache');
 const { fetchLan } = require('./home-cache');
-const { markedStream } = require('../utils/foreign-file');
+const { markedStream, fileStream } = require('../utils/foreign-file');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -684,7 +684,7 @@ class DriveApi {
         this.log.info(`Drive: Heimnetz-Zwischenspeicher nicht nutzbar (${(err && err.code) || 'error'}) – lade vom Server`);
       }
     }
-    const out = opts.mark === true ? await markedStream(file) : fs.createWriteStream(file);
+    const out = opts.mark === true ? await markedStream(file) : await fileStream(file);
     try {
       const r = await this.download(c.mediaId, out, opts);
       return { ...r, via: 'server' };
