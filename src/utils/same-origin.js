@@ -38,9 +38,12 @@ function hasCode(err, code) {
   for (let e = err, i = 0; e && i < 5; e = e.cause, i++) if (e.code === code) return true;
   return false;
 }
-/** Where it was sent: an origin, or null. */
+/** Where it was sent: an origin, or null (also for a name that cannot be one, longer than 253 characters). */
 function redirectTarget(err) {
-  for (let e = err, i = 0; e && i < 5; e = e.cause, i++) if (typeof e.to === 'string' && parse(e.to)) return e.to;
+  for (let e = err, i = 0; e && i < 5; e = e.cause, i++) if (typeof e.to === 'string') {
+    const u = parse(e.to);
+    return u && u.hostname.length <= 253 ? e.to : null;
+  }
   return null;
 }
 const isRedirected = (err) => hasCode(err, 'redirected');

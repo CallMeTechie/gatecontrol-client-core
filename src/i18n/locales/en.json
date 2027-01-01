@@ -171,6 +171,8 @@
     "enrollFingerprint": "The server requires device binding, but this device could not be identified.",
     "enrollRateLimited": "Too many attempts. Please try again in a few minutes.",
     "enrollFailed": "Setup failed: {{ error }}",
+    "enrollAgain": "The code has been redeemed, but this device could not be registered yet: {{ error }}. The server of before stays. Try again with the same code while the app is open.",
+    "enrollAgainFirst": "The code has been redeemed, but this device could not be registered yet: {{ error }}. Try again with the same code while the app is open.",
     "enrolled": "Device set up (peer ID: {{ peerId }})",
     "signin": {
       "invalidInput": "Please enter username and password (verification code: 6 digits).",

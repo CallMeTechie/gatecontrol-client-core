@@ -21,6 +21,7 @@ const ApiClient = require('../src/services/api-client');
 const { AppSignin, SigninError } = require('../src/services/app-signin');
 const { registerBaseHandlers, readSigninCredentials } = require('./fixtures/ipc');
 const i18n = require('../src/i18n');
+const withProbe = require('./fixtures/api-client-fake');
 
 const SECRETS = ['Geheim-Passwort-1', '654321', 'AB12-CD34-EF56-7890', 'AB12CD34EF567890'];
 
@@ -36,13 +37,13 @@ function makeCtx({ appSignin, clientPolicy } = {}) {
     getMainWindow: () => ({}),
     store: { set: (k, v) => { stored[k] = v; }, get: (k) => stored[k], store: stored },
     wgService: { writeConfig: async () => {} },
-    apiClient: {
+    apiClient: withProbe({
       clientVersion: '1.30.0', clientPlatform: 'windows',
       configure: (url, key) => calls.configure.push({ url, key }),
       setPeerId() {},
       register: async () => { calls.register++; return { peerId: 77 }; },
       ping: async () => ({ ok: true }),
-    },
+    }),
     log: { info: logger, warn: logger, error: logger, debug: logger },
     connectTunnel() {}, disconnectTunnel() {}, toggleKillSwitch() {}, installUpdate() {}, getTunnelState: () => ({}),
     wgConfigFile: 'wg.conf',

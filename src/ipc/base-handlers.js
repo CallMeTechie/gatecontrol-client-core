@@ -385,37 +385,35 @@ function registerBaseHandlers(electronIpc, ctx) {
     }
   }
 
+  // One setup at a time: two at once would leave what one of them has stored with the access of the other.
+  let settingUp = Promise.resolve();
+  function oneSetup(fn) {
+    const run = settingUp.then(fn);
+    settingUp = run.catch(() => {});
+    return run;
+  }
+
   /**
-   * This PC asks `serverUrl` from now on → { confirm, back }
-   *   confirm()  the new server took it: the configuration of another one goes. While the new one gives none, a connect would
-   *              take it and build the tunnel to the old one
-   *   back()     it did not: the server before counts again, with its configuration. After a first setup there is none
+   * This PC asks the server of `probe` (ApiClient.probe) from now on: stored, and used by everything that asks the server. Until
+   * then nothing has changed, neither here nor for the next start. The configuration of another server goes: while the new one
+   * gives none, a connect would take it and build the tunnel to the old one.
    */
-  function useServer(serverUrl, apiKey) {
-    const before = { url: store.get('server.url'), key: store.get('server.apiKey'), scopeUrl: apiClient.scopeUrl || null };
-    const set = (url, key) => {
-      store.set('server.url', url);
-      store.set('server.apiKey', key);
-      apiClient.configure(url, key);
-      getUpdater()?.configure(url, key);
-    };
-    // the plugins' services go on with the access of before until the new one counts
-    if (typeof apiClient.hold === 'function') apiClient.hold();
-    const release = () => { if (typeof apiClient.release === 'function') apiClient.release(); };
-    set(serverUrl, apiKey);
-    return {
-      async confirm() {
-        release();
-        if (before.scopeUrl) store.set('server.scopeUrl', '');
-        if (!before.url || (toServerOrigin(before.url) || before.url) === serverUrl || !wgConfigFile) return;
-        try { await removeConfig(wgConfigFile); } catch (err) { log.error(`The configuration of the server before is still there: ${err.message}`); }
-      },
-      back() {
-        if (before.url && before.key) set(before.url, before.key);
-        if (before.scopeUrl) apiClient.scopeUrl = before.scopeUrl;
-        release();
-      },
-    };
+  async function takeServer(serverUrl, apiKey, probe) {
+    const keys = ['server.url', 'server.apiKey', 'server.scopeUrl'];
+    const before = keys.map((k) => store.get(k));
+    beforeServerChange();
+    try {
+      store.set('server.url', serverUrl);
+      store.set('server.apiKey', apiKey);
+      if (before[2]) store.set('server.scopeUrl', '');
+    } catch (err) {
+      keys.forEach((k, n) => { if (before[n] !== undefined) { try { store.set(k, before[n]); } catch { /* the first error counts */ } } });
+      throw err;
+    }
+    apiClient.adopt(probe);
+    getUpdater()?.configure(serverUrl, apiKey);
+    if (!before[0] || (toServerOrigin(before[0]) || before[0]) === serverUrl || !wgConfigFile) return;
+    try { await removeConfig(wgConfigFile); } catch (err) { log.error(`The configuration of the server before is still there: ${err.message}`); }
   }
 
   // Writes a (validated) WireGuard config and remembers where it lives.
@@ -499,45 +497,50 @@ function registerBaseHandlers(electronIpc, ctx) {
    * WireGuard config when the server sent one. The existing setup stays
    * untouched until the redeem succeeded.
    */
-  async function enrollWithCode(rawUrl, code) {
+  // What a setup code gave while the device could not be registered with it: kept for another try, until the app ends.
+  let redeemed = null;
+  const enrollWithCode = (rawUrl, code) => oneSetup(() => enroll(rawUrl, code));
+
+  async function enroll(rawUrl, code) {
     const serverUrl = toServerOrigin(rawUrl);
     if (!serverUrl) return { success: false, error: t('server.enrollHttps') };
-    let data;
-    try {
-      data = await ApiClientClass.redeemSetupCode(serverUrl, code, {
-        clientVersion: apiClient.clientVersion,
-        clientPlatform: apiClient.clientPlatform,
-      });
-    } catch (err) {
-      log.warn(`Setup code redeem failed: ${err.message}`);
-      return { success: false, error: enrollErrorMessage(err) };
+    let data = redeemed && redeemed.serverUrl === serverUrl && redeemed.code === code ? redeemed.data : null;
+    if (!data) {
+      try {
+        data = await ApiClientClass.redeemSetupCode(serverUrl, code, {
+          clientVersion: apiClient.clientVersion,
+          clientPlatform: apiClient.clientPlatform,
+        });
+      } catch (err) {
+        log.warn(`Setup code redeem failed: ${err.message}`);
+        return { success: false, error: enrollErrorMessage(err) };
+      }
+      redeemed = { serverUrl, code, data };
     }
 
-    beforeServerChange();
-    await useServer(serverUrl, data.token).confirm(); // the code is spent: there is no way back
-
+    // The code is spent now. Until the device is registered the server of before stays; the same code goes on from here.
     try {
-      let peerId = data.peerId;
-      if (!peerId) {
-        const info = await apiClient.register();
-        peerId = info.peerId;
-      }
+      const probe = apiClient.probe(serverUrl, data.token);
+      const peerId = data.peerId || (await probe.register()).peerId;
+      await takeServer(serverUrl, data.token, probe);
+      redeemed = null;
       store.set('server.peerId', String(peerId));
       apiClient.setPeerId(peerId);
-
       if (data.config) {
         const validation = validateWgConfig(data.config);
         if (validation.ok) {
-          await writeTunnelConfig(data.config);
+          await writeTunnelConfig(data.config).catch((err) => log.error(`The configuration was not written: ${err.message}`));
         } else {
           log.warn('Setup code config rejected: ' + validation.errors.join(', '));
         }
       }
-      log.info(`Set up via setup code (peer ${peerId})`);
       resetForNewServer();
+      log.info(`Set up via setup code (peer ${peerId})`);
       return { success: true, peerId, enrolled: true };
     } catch (err) {
-      return { success: false, error: err.message };
+      log.warn(`Setup code: the device is not registered yet: ${err.message}`);
+      const error = isRedirected(err) ? t('server.redirected') : err.message;
+      return { success: false, error: t(store.get('server.url') ? 'server.enrollAgain' : 'server.enrollAgainFirst', { error }) };
     }
   }
 
@@ -552,22 +555,20 @@ function registerBaseHandlers(electronIpc, ctx) {
     if (typeof apiKey !== 'string' || !apiKey.trim()) return { success: false, error: t('server.urlAndKeyRequired') };
     apiKey = apiKey.trim();
 
-    beforeServerChange();
-    const now = useServer(serverUrl, apiKey);
-
-    try {
-      await apiClient.ping();
-
-      const info = await apiClient.register();
-      await now.confirm();
-      store.set('server.peerId', String(info.peerId));
-      apiClient.setPeerId(info.peerId);
-      resetForNewServer();
-      return { success: true, peerId: info.peerId };
-    } catch (err) {
-      now.back();
-      return { success: false, error: isRedirected(err) ? t('server.redirected') : err.message };
-    }
+    return oneSetup(async () => {
+      try {
+        const probe = apiClient.probe(serverUrl, apiKey);
+        await probe.ping();
+        const info = await probe.register();
+        await takeServer(serverUrl, apiKey, probe);
+        store.set('server.peerId', String(info.peerId));
+        apiClient.setPeerId(info.peerId);
+        resetForNewServer();
+        return { success: true, peerId: info.peerId };
+      } catch (err) {
+        return { success: false, error: isRedirected(err) ? t('server.redirected') : err.message };
+      }
+    });
   });
 
   handle('server:test', async (_, { url, apiKey } = {}) => {

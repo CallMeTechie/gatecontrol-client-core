@@ -171,6 +171,8 @@
     "enrollFingerprint": "Der Server verlangt eine Gerätebindung, aber das Gerät konnte nicht erkannt werden.",
     "enrollRateLimited": "Zu viele Versuche. Bitte in ein paar Minuten erneut versuchen.",
     "enrollFailed": "Einrichtung fehlgeschlagen: {{ error }}",
+    "enrollAgain": "Der Code ist eingelöst, aber dieses Gerät ließ sich noch nicht registrieren: {{ error }}. Der bisherige Server gilt weiter. Versuch es mit demselben Code noch einmal, solange die App offen ist.",
+    "enrollAgainFirst": "Der Code ist eingelöst, aber dieses Gerät ließ sich noch nicht registrieren: {{ error }}. Versuch es mit demselben Code noch einmal, solange die App offen ist.",
     "enrolled": "Gerät eingerichtet (Peer-ID: {{ peerId }})",
     "signin": {
       "invalidInput": "Bitte Benutzername und Passwort eingeben (Bestätigungscode: 6 Ziffern).",

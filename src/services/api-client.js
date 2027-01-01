@@ -19,6 +19,10 @@ const { sameOrigin, isRedirected, isHttpsOnly, redirectTarget } = require('../ut
 // opens the plain portal URL instead of keeping the user waiting.
 const PORTAL_LINK_TIMEOUT_MS = 5000;
 
+// How many answers of its own, and how long after the last redirect, until „redirects“ is taken back.
+const REDIRECT_GOOD = 3;
+const REDIRECT_MS = 60 * 1000;
+
 class ApiClient {
   /**
    * @param {string} serverUrl
@@ -43,7 +47,9 @@ class ApiClient {
     this._asksHttps = new WeakMap();
     this._secured = null; // { from, to }: clients of the same server
     this.redirectedTo = null;
+    this._redirectSeen = null;
     this.onRedirect = null;
+    this.now = Date.now;
     this.configHash = null;
     // Internal DNS from the last config answer: { domain, server }, null
     // (off on the server), or undefined (not known / older server).
@@ -72,18 +78,23 @@ class ApiClient {
    * Konfiguration aktualisieren
    */
   /**
-   * While another server is only being tried (server:setup), the plugin services go on with the access of before (`held`, read by
-   * MessengerApi): hold() before configure(), release() once the new one counts or the one before is back.
+   * Another server to be tried (server:setup): a client of its own, this one and everything that asks it stay as they are.
+   * adopt(): from now on it is the server.
    */
-  hold() { this.held = { client: this.client, serverUrl: this.serverUrl, scopeUrl: this.scopeUrl, apiKey: this.apiKey }; }
+  probe(url, apiKey) {
+    return new this.constructor(url, apiKey, this.log, this.peerId, { clientVersion: this.clientVersion, clientPlatform: this.clientPlatform, clientType: this.clientType });
+  }
 
-  release() { this.held = null; }
+  adopt(probe) {
+    this.configure(probe.serverUrl, probe.apiKey, probe.peerId);
+    this.configHash = probe.configHash;
+  }
 
   configure(url, apiKey, peerId = null) {
     this.serverUrl = url;
     this.apiKey = apiKey;
     this.scopeUrl = null;
-    this.redirectedTo = null;
+    this._setRedirect(null);
     if (peerId) this.peerId = peerId;
     this._createClient();
   }
@@ -189,9 +200,24 @@ class ApiClient {
   /** Is this (earlier) client still one of the server of now? Also when that one only became https meanwhile. */
   _sameServer(client) { return this.client === client || (!!this._secured && this._secured.from === client && this._secured.to === this.client); }
 
-  /** Where the server of now sends the app although it does not follow (an origin), null: nowhere. onRedirect(origin | null). */
+  /**
+   * Where the server of now sends the app although it does not follow (an origin), null: nowhere. onRedirect(origin | null).
+   * It counts until the server has answered itself for a while: one that redirects only some requests would make it flicker.
+   */
   _noteRedirect(client, to) {
-    if (!this._sameServer(client) || this.redirectedTo === to) return;
+    if (!this._sameServer(client)) return;
+    if (to) {
+      this._redirectSeen = { at: this.now(), good: 0 };
+      this._setRedirect(to);
+    } else if (this.redirectedTo) {
+      const seen = this._redirectSeen;
+      seen.good += 1;
+      if (seen.good >= REDIRECT_GOOD && this.now() - seen.at >= REDIRECT_MS) this._setRedirect(null);
+    }
+  }
+
+  _setRedirect(to) {
+    if (this.redirectedTo === to) return;
     this.redirectedTo = to;
     try { this.onRedirect?.(to); } catch (err) { this.log.warn(`onRedirect: ${err.message}`); }
   }

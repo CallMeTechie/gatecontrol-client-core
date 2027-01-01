@@ -20,7 +20,7 @@ Module._resolveFilename = function found(request, ...rest) {
   return request === 'electron' ? require.resolve('./fixtures/electron-stub') : resolve.call(this, request, ...rest);
 };
 const Updater = require('../src/system/updater');
-const { isRedirected, sameServer } = require('../src/utils/same-origin');
+const { isRedirected, redirectTarget, sameServer } = require('../src/utils/same-origin');
 const { makeSelfSigned } = require('./fixtures/self-signed');
 const { API } = require('./fixtures/messenger-server');
 
@@ -62,7 +62,19 @@ describe('same origin', () => {
     assert.deepEqual(other.seen, []);
     assert.deepEqual(told, [other.url], 'the app hears once where to');
     assert.deepEqual((await api.client.get('/stays')).data, { ok: true });
+    // taken back after a while of its own answers, or with another server
+    let now = Date.now();
+    api.now = () => now;
+    for (let i = 0; i < 5; i++) await api.client.get('/stays');
+    assert.equal(api.redirectedTo, other.url);
+    now += 61 * 1000;
+    await api.client.get('/stays');
     assert.deepEqual([told, api.redirectedTo], [[other.url, null], null]);
+    await assert.rejects(api.ping(), redirected);
+    api.configure(own.url, 'gc_token');
+    assert.deepEqual(told, [other.url, null, other.url, null]);
+    const name = (n) => `https://${`${'a'.repeat(63)}.`.repeat(4).slice(0, n)}`;
+    assert.deepEqual([redirectTarget({ to: name(250) }), redirectTarget({ to: name(254) })], [name(250), null]);
   });
 
   it('the same host from http to https is the one step that is fine', () => {
@@ -128,14 +140,16 @@ describe('same origin', () => {
       await Promise.all(asked);
       assert.deepEqual([api.serverUrl, api.peerId, api.configHash, api.scopeUrl, told], ['https://other.test', 77, null, null, []]);
 
-      // while another server is only tried, the services keep their account
+      // while another server is only tried, the services keep their account; then it is the new one
       const again = (await gate()).api;
       await again.ping();
       const plugins = new MessengerApi({ apiClient: again, log });
       const scope = plugins.scope();
-      again.hold();
-      again.configure('https://other.test', 'gc_other');
-      assert.equal(plugins.scope(), scope);
+      const probe = again.probe('https://other.test', 'gc_other');
+      assert.deepEqual([plugins.scope(), probe.serverUrl, probe.buildHeaders()['X-API-Token']], [scope, 'https://other.test', 'gc_other']);
+      Object.assign(probe, { peerId: 9, configHash: 'n' });
+      again.adopt(probe);
+      assert.deepEqual([plugins.scope(), again.peerId, again.configHash, again.scopeUrl], ['https://other.test\ngc_other', 9, 'n', null]);
     });
 
     it('not without a valid certificate, nor when something else answers there', async () => {
