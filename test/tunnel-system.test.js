@@ -54,6 +54,20 @@ describe('tunnel through src/system', () => {
     assert.equal((await make({ config: () => CONFIG }).connect()).code, 'dll');
   });
 
+  it('a configuration that only turns out bad on the way: an error, and nothing is left up', async () => {
+    const key = /PrivateKey = .*/;
+    for (const text of [CONFIG.replace('10.8.0.5/24', '10.8.0.999/24'), CONFIG.replace(key, 'PrivateKey = AAAA'), CONFIG.replace('10.8.0.5/24', 'x/24')]) {
+      fake.log.length = 0;
+      const t = make({ config: () => text });
+      const a = await t.connect();
+      assert.deepEqual([a.ok, a.code], [false, 'bad_config'], text);
+      assert.deepEqual(await t.state(), { ok: true, up: false });
+      assert.equal((await t.stats()).stats, null);
+      const count = (name) => fake.log.filter((l) => l.startsWith(name)).length;
+      assert.equal(count('WireGuardCreateAdapter'), count('WireGuardCloseAdapter'), 'the adapter is closed');
+    }
+  });
+
   it('the app: what it shows about the tunnel, without any key; errors as before', async () => {
     const area = make({ config: () => CONFIG });
     const app = new TunnelControl(area);
