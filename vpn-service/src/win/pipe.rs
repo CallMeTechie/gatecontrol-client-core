@@ -19,7 +19,8 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::System::IO::*;
 
 // 0x12019b: lesen und schreiben ohne FILE_CREATE_PIPE_INSTANCE. OW: das Konto des Dienstes, auch wenn es nicht SYSTEM ist.
-const RIGHTS: &str = "D:P(D;;GA;;;NU)(D;;GA;;;BG)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12019b;;;IU)";
+// WR: derselbe Dienst mit eingeschränkter SID; für sich allein gibt es niemandem etwas.
+const RIGHTS: &str = "D:P(D;;GA;;;NU)(D;;GA;;;BG)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GA;;;WR)(A;;0x12019b;;;IU)";
 pub const INSTANCES: u32 = 4;
 const READ_MS: u32 = 3000;
 const ANSWER_MS: u32 = 2000;

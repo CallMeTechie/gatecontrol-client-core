@@ -94,6 +94,7 @@ impl Control {
             "tx": stats.map(|s| s.1),
             "rx": stats.map(|s| s.2),
             "killswitch": self.block,
+            "privileges": super::privileges(),
             "log": LOG.lock().map(|l| l.clone()).unwrap_or_default(),
         })
     }

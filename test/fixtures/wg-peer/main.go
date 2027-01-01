@@ -50,7 +50,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "peer: "))
+	level := device.LogLevelError
+	if os.Getenv("GC_WG_PEER_VERBOSE") == "1" {
+		level = device.LogLevelVerbose
+	}
+	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(level, "peer: "))
 	if err := dev.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=%d\npublic_key=%s\npreshared_key=%s\nallowed_ip=%s/32\n",
 		s.PrivateKey, port, s.ClientPublicKey, s.PresharedKey, s.ClientAddress)); err != nil {
 		log.Fatal(err)

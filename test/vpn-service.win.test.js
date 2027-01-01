@@ -112,7 +112,7 @@ describe('service for the VPN (trial)', { skip }, () => {
     for (let i = 0; i < 300; i++) {
       const q = query();
       if (q.state === 4) return null;
-      if (q.state === 1) return `ended ${q.exit}`;
+      if (q.state === 1) return `ended ${q.exit} ${/SERVICE_EXIT_CODE\s*:\s*(\d+)/.exec(sc('queryex', SERVICE).stdout)?.[1]}`;
       await sleep(200);
     }
     return 'does not start';
@@ -159,12 +159,12 @@ describe('service for the VPN (trial)', { skip }, () => {
   }
 
   /** Another other end with new keys, and the configuration for it in the folder of the service. */
-  async function newPeer() {
+  async function newPeer({ verbose = false } = {}) {
     const [server, client] = [keyPair(), keyPair()];
     const psk = crypto.randomBytes(32).toString('base64');
     tunnelAddress = '10.98.7.1';
     peerProc?.kill();
-    const proc = spawn(peerExe, [], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const proc = spawn(peerExe, [], { env: { ...process.env, GC_WG_PEER_VERBOSE: verbose ? '1' : '' }, stdio: ['pipe', 'pipe', 'inherit'] });
     peerProc = proc;
     const port = await new Promise((resolve, reject) => {
       let out = '';
@@ -285,6 +285,7 @@ describe('service for the VPN (trial)', { skip }, () => {
   });
 
   it('the other end of the test after a tunnel that ended without a word', async () => {
+    await newPeer({ verbose: true }); // its log says what it does with the packets
     assert.equal(await start(), null);
     assert.ok(order({ order: 'connect' }).ok);
     assert.equal(await echoes(tunnelAddress), true);
@@ -364,6 +365,10 @@ describe('service for the VPN (trial)', { skip }, () => {
       const r = sc('privs', SERVICE, ['SeChangeNotifyPrivilege', ...names].join('/'));
       assert.equal(r.status, 0, r.stdout);
       await withoutDriver();
+      assert.equal(await start(), null);
+      const has = order({ order: 'status' }).privileges.sort();
+      await stop();
+      assert.deepEqual(has, ['SeChangeNotifyPrivilege', ...names].sort(), 'the token has just these');
       return cycle();
     };
     assert.equal(await keep(all), 'ok', 'with all of them');
@@ -401,19 +406,20 @@ describe('service for the VPN (trial)', { skip }, () => {
       sc('delete', SERVICE);
       let c;
       for (let i = 0; i < 20; i++) {
-        c = sc('create', SERVICE, 'binPath=', `"${EXE}"`, 'start=', 'demand', 'obj=', account, ...(account === 'LocalSystem' ? [] : ['password=', '']));
+        c = sc('create', SERVICE, 'binPath=', `"${EXE}"`, 'start=', 'demand', 'obj=', 'LocalSystem');
         if (c.status === 0) break;
         await sleep(500);
       }
       assert.equal(c.status, 0, `${name}: ${c.stdout}`);
+      const as = (who) => { const r = sc('config', SERVICE, 'obj=', who, ...(who.startsWith('NT AUTHORITY') ? ['password=', ''] : [])); assert.equal(r.status, 0, r.stdout); };
       sc('sidtype', SERVICE, sidType);
+      as(account);
       run('icacls', [DATA, '/grant', `${virtual}:(OI)(CI)M`]);
       if (member) group(member, 'Add');
       try {
         await withoutDriver();
         result(`${name}, first time`, await cycle());
         // the installer has put the driver there: once as LocalSystem, then this account
-        const as = (who) => assert.equal(sc('config', SERVICE, 'obj=', who, ...(who === 'LocalSystem' ? [] : ['password=', ''])).status, 0);
         as('LocalSystem');
         sc('sidtype', SERVICE, 'unrestricted');
         assert.equal(await cycle(), 'ok');

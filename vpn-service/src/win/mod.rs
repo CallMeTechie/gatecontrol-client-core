@@ -34,6 +34,37 @@ pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
+/// Welche Rechte das Token dieses Prozesses hat (für das Ergebnis des Versuchs: Was abgewählt ist, fehlt hier).
+pub fn privileges() -> Vec<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::*;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return vec!["?".into()];
+    }
+    let token = pipe::Event(token);
+    let mut buf = [0u64; 256];
+    let mut n = 0;
+    if unsafe { GetTokenInformation(token.0, TokenPrivileges, Some(buf.as_mut_ptr().cast()), std::mem::size_of_val(&buf) as u32, &mut n) }.is_err() {
+        return vec!["?".into()];
+    }
+    let base = buf.as_ptr().cast::<TOKEN_PRIVILEGES>();
+    // SAFETY: Windows hat so viele Einträge in den Puffer geschrieben, wie es nennt
+    let list = unsafe { std::slice::from_raw_parts(std::ptr::addr_of!((*base).Privileges).cast::<LUID_AND_ATTRIBUTES>(), (*base).PrivilegeCount as usize) };
+    list.iter()
+        .map(|p| {
+            let mut name = [0u16; 64];
+            let mut len = name.len() as u32;
+            match unsafe { LookupPrivilegeNameW(None, &p.Luid, Some(PWSTR(name.as_mut_ptr())), &mut len) } {
+                Ok(()) => String::from_utf16_lossy(&name[..len as usize]),
+                Err(_) => "?".into(),
+            }
+        })
+        .collect()
+}
+
 /// Der Ordner der exe („Programme“, nur Administratoren ändern ihn); darin `data` mit dem Bestand des Dienstes.
 pub fn home() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
