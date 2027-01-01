@@ -146,6 +146,7 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
   state.officeCalls = [];
   const snap = () => new Map([...state.nodes.values()].map((n) => [n.id, { name: n.name, parentId: n.parentId, isDir: n.isDir, deleted: !!n.deleted, mediaId: n.mediaId, size: n.size, sha256: n.sha256, mime: n.mime }]));
   const logChange = (op, n, device = '42', areaId = n.areaId) => {
+    if (state.jump) { state.seq = Math.max(state.seq, state.jump); state.jump = 0; }
     state.log.push({ seq: ++state.seq, op, areaId, nodeId: n.id, at: Date.now(), device });
     if (features && features.includes('timeTravel')) state.history.push({ at: Date.now(), nodes: snap() });
   };
@@ -283,6 +284,21 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
       logChange('delete', n, '77');
       return n;
     },
+  };
+
+  // Drive 1.37.4: a backup of Drive, and putting it back: everything is as it was then, new numbers go on far above all
+  // that were ever given, and GET changes says `reset` to who was further than the backup
+  state.gaps = [];
+  srv.backup = () => ({ nodes: structuredClone([...state.nodes]), log: structuredClone(state.log), seq: state.seq });
+  srv.putBack = (b) => {
+    const hi = Math.max(state.seq, state.jump || 0);
+    state.gaps.push({ lo: b.seq, hi });
+    state.nodes.clear();
+    for (const [id, n] of structuredClone(b.nodes)) state.nodes.set(id, n);
+    state.log = structuredClone(b.log);
+    state.seq = b.seq;
+    state.jump = hi + 1000000;
+    nextId += 1000000;
   };
 
   // Drive 1.12 'bulk': jobs (state.ops; srv.opAsync = true: a job runs until srv.finishOps() / srv.progressOp()),
@@ -1623,7 +1639,7 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
         const n = state.nodes.get(c.nodeId);
         return { seq: c.seq, op: c.op, areaId: c.areaId, nodeId: c.nodeId, at: iso(c.at), by: 2, device: c.device, node: n && n.areaId === c.areaId ? view(n) : null };
       });
-      return json(res, 200, { ok: true, changes, next: page.length ? page[page.length - 1].seq : Math.max(since, state.seq), more: rows.length > limit });
+      return json(res, 200, { ok: true, changes, next: page.length ? page[page.length - 1].seq : Math.max(since, state.seq), more: rows.length > limit, ...(state.gaps.some((g) => since > g.lo && since <= g.hi) ? { reset: true } : {}) });
     }
     if (req.method === 'GET' && route === 'nodes/by-path') {
       const area = areas.find((a) => a.id === url.searchParams.get('area'));

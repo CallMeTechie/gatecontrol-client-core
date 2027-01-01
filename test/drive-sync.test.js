@@ -840,6 +840,134 @@ describe('DriveSync: "Abgleichen"', () => {
   });
 });
 
+describe('DriveSync: Drive is put back to a backup of three days ago', () => {
+  const copiesOf = (root, name) => fs.readdirSync(root).filter((x) => x.startsWith(`${name} (Konflikt `));
+  const bytes = (srv, n) => srv.state.media.get(n.mediaId).data.toString();
+  const calls = (srv, re) => srv.state.requests.filter((r) => re.test(`${r.method} ${r.path}`)).length;
+
+  /** A folder in step with Drive, the backup, and then three days of work on both sides. */
+  async function threeDays(mode, { news = 2 } = {}) {
+    const env = await syncSetup();
+    const { srv, sync } = env;
+    const root = tmpDir('pc-older-');
+    for (const n of ['gleich', 'geaendert', 'pcweg', 'driveweg']) write(root, `${n}.txt`, `${n} alt`, Date.now() - 4 * DAY);
+    for (let i = 0; i < 20; i++) write(root, `viel/${i}.txt`, `viel ${i}`, Date.now() - 4 * DAY);
+    const { folder } = await env.sync.addFolder(mode === 'sync' ? { path: root, mode, targetId: 10 } : { path: root, mode });
+    await sync.idle();
+    const top = sync._cfg.folders[0].target.nodeId;
+    const at = (name) => childNamed(srv, top, name);
+    const saved = srv.backup();
+
+    for (let i = 0; i < news; i++) write(root, `neu${i}.txt`, `neu ${i}`);
+    write(root, 'geaendert.txt', 'geaendert neu');
+    fs.rmSync(path.join(root, 'pcweg.txt'));
+    if (mode === 'sync') srv.mutate.remove(at('driveweg.txt').id);
+    sync.sync(folder.id);
+    await sync.idle();
+    assert.equal(bytes(srv, at('geaendert.txt')), 'geaendert neu');
+    if (mode === 'sync') assert.equal(exists(root, 'driveweg.txt'), false);
+
+    srv.putBack(saved);
+    srv.state.requests.length = 0;
+    return { ...env, root, folder, at, saved };
+  }
+
+  it('"Abgleichen": nothing is deleted on either side, two versions both stay, and it says it once', async () => {
+    const { srv, sync, root, folder, at, trashed } = await threeDays('sync');
+    const before = trashed.length;
+    sync.sync(folder.id, { full: false, remote: true });
+    await sync.idle();
+    const f = sync.status().folders[0];
+    assert.deepEqual([f.state, f.older], ['idle', null]);
+    // new since then: still here, and in Drive again
+    for (const i of [0, 1]) { assert.equal(read(root, `neu${i}.txt`), `neu ${i}`); assert.equal(bytes(srv, at(`neu${i}.txt`)), `neu ${i}`); }
+    // changed since then: both
+    assert.equal(read(root, 'geaendert.txt'), 'geaendert alt');
+    const [copy] = copiesOf(root, 'geaendert');
+    assert.equal(read(root, copy), 'geaendert neu');
+    assert.equal(bytes(srv, at(copy)), 'geaendert neu');
+    // deleted since then, here or there: back again
+    for (const n of ['pcweg', 'driveweg']) assert.equal(read(root, `${n}.txt`), `${n} alt`);
+    assert.deepEqual([trashed.length - before, calls(srv, /^DELETE |trash/)], [0, 0]);
+    // what was the same is not carried again
+    assert.equal(uploads(srv), 3);
+    const resets = () => calls(srv, /^GET .*changes/);
+    const n = resets();
+    sync.sync(folder.id);
+    await sync.idle();
+    assert.deepEqual([uploads(srv), resets() - n, sync.status().folders[0].state], [3, 2, 'idle']);
+    // and from here on deletes count again
+    fs.rmSync(path.join(root, 'neu0.txt'));
+    sync.sync(folder.id);
+    await sync.idle();
+    assert.equal(at('neu0.txt'), undefined);
+  });
+
+  it('"Nur sichern": the PC stays as it is, its files go up again, the older ones stay as versions', async () => {
+    const { srv, sync, root, folder, at, trashed } = await threeDays('backup');
+    sync.sync(folder.id);
+    await sync.idle();
+    assert.equal(sync.status().folders[0].state, 'idle');
+    assert.deepEqual(fs.readdirSync(root).sort(), ['driveweg.txt', 'geaendert.txt', 'gleich.txt', 'neu0.txt', 'neu1.txt', 'viel']);
+    assert.equal(read(root, 'geaendert.txt'), 'geaendert neu');
+    assert.deepEqual(['geaendert.txt', 'neu0.txt', 'neu1.txt', 'pcweg.txt'].map((x) => bytes(srv, at(x))), ['geaendert neu', 'neu 0', 'neu 1', 'pcweg alt']);
+    assert.equal(uploads(srv), 3);
+    assert.equal(trashed.length, 0);
+    assert.equal(sync.status().folders[0].pendingDeletes, 0, 'what was deleted here then does not go in Drive later');
+  });
+
+  for (const mode of ['sync', 'backup']) {
+    it(`many files (${mode}): asked first, also after a new start; until then nothing moves`, async () => {
+      const env = await threeDays(mode, { news: 15 });
+      const { srv, root, folder, store, stateDir } = env;
+      const here = fs.readdirSync(root).sort();
+      let { sync } = env;
+      const asks = async () => {
+        sync.sync(folder.id);
+        await sync.idle();
+        const f = sync.status().folders[0];
+        assert.deepEqual([f.state, f.reason], ['confirm', 'older']);
+        assert.deepEqual(f.older, mode === 'sync' ? { up: 15, down: 2, both: 1, total: 40 } : { up: 15, down: 0, both: 1, total: 39 });
+        assert.deepEqual([uploads(srv), fs.readdirSync(root).sort()], [0, here]);
+      };
+      await asks();
+      await asks();
+      sync.stop();
+      ({ sync } = await syncSetup({ srv, store, dir: stateDir }));
+      await asks();
+      assert.throws(() => sync.confirmOlder(folder.id, 'ja'), (e) => e.code === 'invalid');
+      sync.confirmOlder(folder.id, 'keep');
+      assert.equal(sync.status().folders[0].state, 'paused');
+      assert.throws(() => sync.confirmOlder(folder.id, 'go'), (e) => e.code === 'not_found');
+      sync.setPaused(folder.id, false);
+      await sync.idle();
+      assert.equal(sync.status().folders[0].reason, 'older');
+      sync.confirmOlder(folder.id, 'go');
+      await sync.idle();
+      const f = sync.status().folders[0];
+      assert.deepEqual([f.state, f.older, uploads(srv)], ['idle', null, 16]);
+      for (let i = 0; i < 15; i++) assert.equal(read(root, `neu${i}.txt`), `neu ${i}`);
+    });
+  }
+
+  it('the app ends before the comparison: it is made at the next start', async () => {
+    const { srv, sync, root, folder, store, stateDir } = await threeDays('sync');
+    const real = sync._compareAnew;
+    sync._compareAnew = async () => { throw new Error('the app ends here'); };
+    sync.sync(folder.id);
+    await sync.idle();
+    sync._compareAnew = real;
+    sync.stop();
+    const again = await syncSetup({ srv, store, dir: stateDir });
+    again.sync.sync(folder.id);
+    await again.sync.idle();
+    assert.equal(again.sync.status().folders[0].state, 'idle');
+    assert.equal(read(root, 'neu0.txt'), 'neu 0');
+    assert.equal(copiesOf(root, 'geaendert').length, 1);
+    assert.equal(again.trashed.length, 0);
+  });
+});
+
 describe('DriveSync: Drive 1.5 (devices, empty files)', () => {
   it('registers the PC and backs up below its own device folder; a second PC of the same name gets its own', async () => {
     const srv = await driveServer({ features: ['devices', 'deleteAfter', 'emptyFiles'] });
@@ -1386,6 +1514,7 @@ describe('drive:sync:* IPC', () => {
       sync: (id) => { calls.push(['run', id]); return { ok: true }; },
       syncAll: () => { calls.push(['runAll']); return { ok: true }; },
       confirmDeletes: (id, d) => { calls.push(['deletes', id, d]); return { ok: true }; },
+      confirmOlder: (id, d) => { calls.push(['older', id, d]); return { ok: true }; },
       openFolder: async (id) => { calls.push(['open', id]); return { ok: true }; },
       continueFolder: async (id, o) => { calls.push(['continue', id, o]); return { ok: true }; },
     });
@@ -1410,6 +1539,9 @@ describe('drive:sync:* IPC', () => {
     assert.deepEqual(calls.splice(-2), [['continue', id, { area: null }], ['continue', id, { area: 'family:1' }]]);
     assert.equal((await handlers['drive:sync:deletes'](null, { id, decision: 'all' })).code, 'invalid');
     await handlers['drive:sync:deletes'](null, { id, decision: 'restore' });
+    assert.equal((await handlers['drive:sync:older'](null, { id, decision: 'upload' })).code, 'invalid');
+    for (const decision of ['go', 'keep']) await handlers['drive:sync:older'](null, { id, decision });
+    assert.deepEqual(calls.splice(-2), [['older', id, 'go'], ['older', id, 'keep']]);
     await handlers['drive:sync:open'](null, { id });
     assert.deepEqual(calls, [
       ['add', { path: 'C:\\X', mode: 'sync', targetId: 10 }], ['remove', id], ['pause', null, true],

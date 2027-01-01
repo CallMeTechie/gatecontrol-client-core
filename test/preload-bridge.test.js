@@ -71,7 +71,7 @@ describe('createBridgeApi', () => {
       'drive:photos', 'drive:photos:geo:delete', 'drive:photos:map', 'drive:photos:memories', 'drive:photos:months', 'drive:photos:places', 'drive:photos:settings', 'drive:photos:settings:set', 'drive:photos:suggest',
       'drive:pick', 'drive:pick-folders', 'drive:portal', 'drive:preview', 'drive:preview:node', 'drive:purge',
       'drive:remove', 'drive:rename', 'drive:restore', 'drive:save-as', 'drive:scan:discard', 'drive:scan:prepare', 'drive:scan:save', 'drive:scan:status', 'drive:search', 'drive:show', 'drive:status', 'drive:storage', 'drive:storage:prune', 'drive:stream', 'drive:stream:end',
-      'drive:sync:add', 'drive:sync:continue', 'drive:sync:deletes', 'drive:sync:home', 'drive:sync:open', 'drive:sync:pause', 'drive:sync:pick',
+      'drive:sync:add', 'drive:sync:continue', 'drive:sync:deletes', 'drive:sync:home', 'drive:sync:older', 'drive:sync:open', 'drive:sync:pause', 'drive:sync:pick',
       'drive:sync:remove', 'drive:sync:run', 'drive:sync:settings', 'drive:sync:status', 'drive:sync:suspect',
       'drive:timetravel', 'drive:timetravel:preview',
       'drive:transfers', 'drive:transfers:clear', 'drive:trash', 'drive:tree', 'drive:upload', 'drive:upload:cancel', 'drive:upload:resolve',
