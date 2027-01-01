@@ -195,6 +195,21 @@ describe('Vault: the personal vault keeps its key', () => {
 });
 
 describe('Vault: a shared vault gets a new key', () => {
+  it('members to compare: the page is told, also when nothing else changes', async () => {
+    const { srv, marc, fam } = await family();
+    // it reads the vaults when `dataRev` changes, and only then
+    let rev = null;
+    let seen = null;
+    marc.on('state', (st) => { if (st.dataRev !== rev) { rev = st.dataRev; seen = marc._checkOf(marc._vault(fam)); } });
+    srv.vaults.get(fam).members.delete(4);
+    srv.vaults.get(fam).needsRekey = true;
+    srv.seq++;
+    await marc.sync();
+    for (let i = 0; i < 100 && (await marc.keyCheck(fam)).check !== 'members'; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.equal((await marc.keyCheck(fam)).check, 'members');
+    assert.equal(seen, 'members');
+  });
+
   it('made by another manager: taken over without a question, also half way', async () => {
     const { srv, anna, marc, lena, fam, item } = await family();
     // Marc removes Lena; he never compared Anna's key

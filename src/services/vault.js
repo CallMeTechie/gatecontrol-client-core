@@ -2199,7 +2199,10 @@ class VaultService extends EventEmitter {
         if (known !== publicKey) ask.push({ userId: m.userId, name: m.name, safetyNumber: vc.safetyNumber(publicKey), changed: !!known, publicKey });
       }
       if (ask.length) {
+        const before = JSON.stringify(this._asks.get(vaultId) || null);
         this._asks.set(vaultId, ask);
+        // the page reads the vaults again (the question is part of them)
+        if (JSON.stringify(ask) !== before) this._rebuild();
         this._emit();
         return false;
       }
