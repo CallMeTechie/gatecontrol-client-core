@@ -6,6 +6,7 @@
  *
  *   await openOnDesktop(target)                     the program Windows has for it
  *   await openOnDesktop(program, { args: '…' })     a program with its arguments
+ *   await runOnDesktop(program, [arg, …])           the same with each argument as a value of its own
  *   → nothing; throws { code }: no_desktop (no Explorer runs) | timeout | busy | failed. There is no other way instead.
  *
  * The target is a value of its own, never part of a command line. That the program really started is not told; when it cannot,
@@ -60,4 +61,14 @@ async function openOnDesktop(target, { args = null, limitMs = LIMIT_MS, start = 
   }
 }
 
-module.exports = { openOnDesktop, startChild };
+/**
+ * Starts a program with its arguments on the desktop: each one arrives there as it is. Throws { code: 'failed' } for one that
+ * could be read as more than itself (quotation marks, control characters).
+ */
+async function runOnDesktop(program, args = [], o = {}) {
+  if (!path.win32.isAbsolute(String(program)) || args.some((a) => typeof a !== 'string' || /["\u0000-\u001f]/.test(a))) throw fault('failed', 'arguments'); // eslint-disable-line no-control-regex
+  // a backslash before the closing quotation mark would take it in
+  await openOnDesktop(program, { ...o, args: args.map((a) => `"${a.replace(/\\+$/, '$&$&')}"`).join(' ') });
+}
+
+module.exports = { openOnDesktop, runOnDesktop, startChild };

@@ -18,6 +18,7 @@ const nodePath = require('path');
 const { Readable } = require('stream');
 const { mimeOf } = require('../utils/media-share');
 const { openForeign } = require('../utils/foreign-file');
+const { runOnDesktop } = require('../utils/desktop-open');
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{24}$/;
 const MAX_TOKENS = 16;
@@ -26,8 +27,7 @@ function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
 
 /** Where VLC may be: the registry's InstallDir first, then the usual folders (also the Store app's alias). */
 /**
- * Only below „Program Files“, wherever the registry says VLC is: this app runs as administrator, and a program it starts
- * does as well. Other folders may belong to the person.
+ * Only below „Program Files“, wherever the registry says VLC is: other folders may belong to somebody else.
  */
 function vlcCandidates(programs, registryDir = null) {
   const out = [];
@@ -62,17 +62,17 @@ class MediaExternal {
    * @param {string} [o.platform]
    * @param {() => string[]} [o.programs] - the folders of „Program Files“ (tests)
    * @param {object} [o.fs] - node:fs (tests)
-   * @param {Function} [o.spawn] - child_process.spawn (tests)
+   * @param {(program: string, args: string[]) => Promise<void>} [o.run] - utils/desktop-open.js (tests)
    * @param {Function} [o.execFile] - child_process.execFile (tests)
    * @param {object} [o.log]
    */
-  constructor({ stream, openPath = null, platform = process.platform, programs = () => programFolders(), fs = null, spawn = null, execFile = null, log = null }) {
+  constructor({ stream, openPath = null, platform = process.platform, programs = () => programFolders(), fs = null, run = runOnDesktop, execFile = null, log = null }) {
     this.stream = stream;
     this.openPath = typeof openPath === 'function' ? openPath : null;
     this.platform = platform;
     this.programs = programs;
     this.fs = fs || require('fs');
-    this.spawn = spawn || require('child_process').spawn;
+    this.run = run;
     this.execFile = execFile || require('child_process').execFile;
     this.log = log || noopLog();
     this._vlc = undefined;   // the path once looked for (null: none)
@@ -161,11 +161,11 @@ class MediaExternal {
     const url = await this.relay(gcmediaUrl);
     if (!url) return { ok: false, code: 'failed' };
     const args = [url];
-    if (title) args.push(`:meta-title=${String(title).replace(/[\u0000-\u001f]/g, ' ').slice(0, 200)}`); // eslint-disable-line no-control-regex
+    // one value for VLC, whatever the title holds: no quotation marks, no control characters
+    const name = title ? String(title).replace(/"/g, "'").replace(/[\u0000-\u001f]/g, ' ').slice(0, 200) : ''; // eslint-disable-line no-control-regex
+    if (name) args.push(`:meta-title=${name}`);
     try {
-      const child = this.spawn(vlc, args, { detached: true, stdio: 'ignore', windowsHide: false });
-      if (child && typeof child.on === 'function') child.on('error', (err) => this.log.warn(`VLC could not be started: ${err.code || err.message}`));
-      if (child && typeof child.unref === 'function') child.unref();
+      await this.run(vlc, args);
       return { ok: true, app: 'vlc' };
     } catch (err) {
       this.log.warn(`VLC could not be started: ${err.code || err.message}`);

@@ -10,7 +10,9 @@
  *   const shell = explorerShell(require('electron').shell, { log, onError });
  *   await shell.openPath(file)        → '' | the reason, as Electron's
  *   await shell.openExternal(url)     throws; only http(s), tel and the pages of the Windows settings the apps use
- *   shell.showItemInFolder(file)      the Explorer with the file selected; what fails goes to onError(err)
+ *   shell.showItemInFolder(file)      the Explorer with the file selected
+ *   onError(err)                      for the app to say: a file could not be shown, a link not be opened, or the desktop does not
+ *                                     answer (err.code no_desktop, timeout, busy)
  *   everything else                   Electron's own
  *
  * test/reveal.test.js keeps Electron's own shell out of the rest of the code.
@@ -23,6 +25,8 @@ const { isSafeExternalUrl, isAllowedSettingsUri } = require('./external-url');
 const { openOnDesktop } = require('./desktop-open');
 
 const W = path.win32;
+/** The desktop itself does not answer, whatever is to be opened */
+const DESKTOP = new Set(['no_desktop', 'timeout', 'busy']);
 const TEL_RE = /^tel:\+?\d{3,40}$/;
 
 /** The link as it is handed on, or null: http(s) as the URL parser writes it, tel and the pages of the settings exactly. */
@@ -68,12 +72,16 @@ function explorerShell(shell, { platform = process.platform, log = null, onError
   const said = (what, err) => log?.warn(`${what}: ${err.code || 'error'} (${err.message})`);
   const own = {
     async openPath(file) {
-      try { await open(pathFor(file, io)); return ''; } catch (err) { said('Opening a file', err); return err.message || 'failed'; }
+      try { await open(pathFor(file, io)); return ''; } catch (err) {
+        said('Opening a file', err);
+        if (DESKTOP.has(err.code)) onError?.(err); // the caller only says that it did not open
+        return err.message || 'failed';
+      }
     },
     async openExternal(url) {
       const link = linkFor(url);
       if (!link) throw Object.assign(new Error('this link is not opened'), { code: 'refused' });
-      try { await open(link); } catch (err) { said('Opening a link', err); throw err; }
+      try { await open(link); } catch (err) { said('Opening a link', err); onError?.(err); throw err; }
     },
     showItemInFolder(file) {
       revealItem(file, { open }).catch((err) => { said('Showing a file', err); onError?.(err); });

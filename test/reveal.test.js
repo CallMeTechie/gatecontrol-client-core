@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { revealItem, explorerShell, linkFor } = require('../src/utils/reveal');
-const { openOnDesktop, startChild } = require('../src/utils/desktop-open');
+const { openOnDesktop, runOnDesktop, startChild } = require('../src/utils/desktop-open');
 const { runAs } = require('../src/utils/session-user');
 const { systemExe } = require('../src/utils/windows-paths');
 
@@ -82,7 +82,13 @@ describe('explorerShell: files, folders and links through the desktop of the per
     await assert.rejects(shell.openExternal('https://example.com'), (e) => e.code === 'no_desktop');
     shell.showItemInFolder('C:\\a.txt');
     await new Promise((r) => setImmediate(r));
-    assert.deepEqual([errors, electron.calls], [['no_desktop'], []]);
+    assert.deepEqual([errors, electron.calls], [['no_desktop', 'no_desktop', 'no_desktop'], []]);
+    const one = make({ open: async () => { throw Object.assign(new Error('x'), { code: 'failed' }); }, onError: (e) => errors.push(e.code) });
+    errors.length = 0;
+    await one.shell.openPath('C:\\a.txt');
+    await one.shell.openPath('C:\\missing.txt');
+    await assert.rejects(one.shell.openExternal('file:///C:/x'));
+    assert.deepEqual(errors, [], 'the caller says it');
   });
 
   it('the rest is Electron\'s own; other systems: all of it', () => {
@@ -114,6 +120,16 @@ describe('explorerShell: files, folders and links through the desktop of the per
     await assert.rejects(openOnDesktop('x', { start: child(() => {}) }), (e) => e.code === 'busy');
     assert.deepEqual(await Promise.all(hanging), ['timeout', 'timeout', 'timeout', 'timeout']);
     await openOnDesktop('x', { start: child((c) => c.emit('message', { ok: true })) });
+  });
+
+  it('a program with arguments: each stays one, what could be more is refused', async () => {
+    const lines = [];
+    const start = () => { const c = new EventEmitter(); c.kill = () => {}; c.send = (m) => { lines.push(m); setImmediate(() => c.emit('message', { ok: true })); }; return c; };
+    await runOnDesktop('C:\\Program Files\\VideoLAN\\VLC\\vlc.exe', ['http://127.0.0.1:1/a', ":meta-title=it's --intf x \\\\"], { start });
+    assert.deepEqual(lines, [{ target: 'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe', args: '"http://127.0.0.1:1/a" ":meta-title=it\'s --intf x \\\\\\\\"' }]);
+    for (const bad of [['a" --x'], ['a\n'], [null]]) await assert.rejects(runOnDesktop('C:\\a.exe', bad, { start }), (e) => e.code === 'failed');
+    await assert.rejects(runOnDesktop('vlc.exe', [], { start }), (e) => e.code === 'failed');
+    assert.equal(lines.length, 1);
   });
 
   it('a process that hangs is really ended, and keeps nobody from ending', async () => {

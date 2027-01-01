@@ -10,7 +10,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { explorerShell } = require('../src/utils/reveal');
-const { openOnDesktop } = require('../src/utils/desktop-open');
+const { openOnDesktop, runOnDesktop } = require('../src/utils/desktop-open');
 const { systemExe, powershellEnv } = require('../src/utils/windows-paths');
 
 const id = `gcopen${crypto.randomBytes(3).toString('hex')}`;
@@ -73,8 +73,10 @@ describe('openOnDesktop', { skip: process.platform === 'win32' && process.env.GC
   });
 
   it('a program with arguments, as for „show in folder“', async () => {
-    await openOnDesktop(systemExe('powershell'), { args: `-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${dir}\\say.ps1" "a, b"` });
-    as(await said('a, b'));
+    for (const arg of ['a, b', "it's --x /y %TEMP% & c\\"]) {
+      await runOnDesktop(systemExe('powershell'), ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', `${dir}\\say.ps1`, arg]);
+      as(await said(arg));
+    }
   });
 
   it('the desktop is still the one of the beginning', () => assert.equal(desktop(), first));
