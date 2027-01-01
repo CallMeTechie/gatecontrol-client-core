@@ -35,7 +35,7 @@ function linkFor(raw) {
   const url = raw.trim();
   if (isAllowedSettingsUri(url) || TEL_RE.test(url)) return url;
   if (!isSafeExternalUrl(url)) return null;
-  const { href } = new URL(url);
+  const href = new URL(url).href.replace(/\\/g, '%5C'); // the parser leaves it in a query and behind the #
   return /["\\\s\u0000-\u0020\u007f]/.test(href) ? null : href; // eslint-disable-line no-control-regex
 }
 

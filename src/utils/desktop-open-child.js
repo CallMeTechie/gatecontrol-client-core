@@ -4,7 +4,7 @@
  * The part of desktop-open.js that talks to the Explorer, in a process of its own: one order, one answer, then it is ended from
  * outside. An Explorer that does not answer holds up only this process.
  *
- *   in:  { target, args }      out: { ok: true } | { code, detail }
+ *   in:  { target, args }      out: { given: true } when the Explorer gets it, then { ok: true } | { code, detail }
  */
 
 const { systemDll, guid } = require('./windows-paths');
@@ -59,7 +59,8 @@ function load() {
 }
 
 /** Nothing is given back to Windows here: the process ends right after its answer. */
-function execute(target, args) {
+/** → give(): the Explorer gets the order; it answers when its own questions to the person are answered */
+function prepare(target, args) {
   const w = load();
   const take = (what, run) => {
     const out = [null];
@@ -83,13 +84,23 @@ function execute(target, args) {
   const application = take('Application', (out) => w.call(as(background, IID_IShellFolderViewDual), 7, w.P.get, out));
   const shell = as(application, IID_IShellDispatch2);
   w.foreground(0xffffffff); // the program may come to the front
-  const hr = w.call(shell, 31, w.P.execute, string(target), args ? text(string(args)) : empty(), empty(), empty(), int(SW_SHOWNORMAL));
-  if (hr < 0) throw fault('failed', `ShellExecute: 0x${(hr >>> 0).toString(16)}`);
+  const values = [string(target), args ? text(string(args)) : empty(), empty(), empty(), int(SW_SHOWNORMAL)];
+  return () => {
+    const hr = w.call(shell, 31, w.P.execute, ...values);
+    if (hr < 0) throw fault('failed', `ShellExecute: 0x${(hr >>> 0).toString(16)}`);
+  };
 }
 
 const port = process.parentPort || null; // Electron's utilityProcess; else child_process.fork
 const answer = (m) => { if (port) port.postMessage(m); else if (process.send) process.send(m); };
-const order = (m) => {
-  try { execute(m.target, m.args); answer({ ok: true }); } catch (err) { answer({ code: typeof err.code === 'string' ? err.code : 'failed', detail: err.message }); }
+const order = async (m) => {
+  try {
+    const give = prepare(m.target, m.args);
+    answer({ given: true });
+    // on its way before the call, which may hold this process up until the person has answered
+    await new Promise((r) => { setTimeout(r, 30); });
+    give();
+    answer({ ok: true });
+  } catch (err) { answer({ code: typeof err.code === 'string' ? err.code : 'failed', detail: err.message }); }
 };
 if (port) port.on('message', (e) => order(e.data)); else if (process.send) process.on('message', order);

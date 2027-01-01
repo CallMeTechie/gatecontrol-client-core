@@ -45,9 +45,15 @@ async function openOnDesktop(target, { args = null, limitMs = LIMIT_MS, start = 
   let child = null;
   try {
     await new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(fault('timeout', 'the Explorer does not answer')), limitMs);
+      let given = false;
+      // The Explorer has the order and says nothing yet: it may be asking the person something. That is no error.
+      timer = setTimeout(() => (given ? resolve() : reject(fault('timeout', 'the Explorer does not answer'))), limitMs);
       child = start();
-      child.on('message', (m) => (m && m.ok === true ? resolve() : reject(fault((m && m.code) || 'failed', m && m.detail))));
+      child.on('message', (m) => {
+        if (m && m.given === true) given = true;
+        else if (m && m.ok === true) resolve();
+        else reject(fault((m && m.code) || 'failed', m && m.detail));
+      });
       child.on('error', (err) => reject(fault('failed', err && err.message)));
       child.on('exit', () => reject(fault('failed', 'no answer')));
       child.send({ target, args });
