@@ -83,6 +83,8 @@ const FEATURES = Object.freeze(['mail', 'ai', 'microsoft', 'drive', 'familyCalen
   'copy', 'swipeV2', 'undo', 'bulkAll', 'threadScope',
   // Mail 1.20.4: messages/delete { purge } — for good only what the person chose in the trash
   'purge',
+  // Mail 1.23: a change to many mails as a job (`job: true`, ≤ 2000 ids), its state at GET messages/jobs/<id>
+  'jobs',
   // Mail 1.19.0: the AI's to-dos are suggestions — POST ai/<id>/todo/<n> { action: 'task' | 'untask' }, `taken` per to-do
   'todoTasks',
   // Mail 1.21.0: GET search?stage=quick|text|far — the search while typing
@@ -968,6 +970,7 @@ function chunks(ids, size = IDS_MAX) {
   return out;
 }
 
+const DONE_MAX = 10000; // what one change may do: the selection with its conversations
 const idsOf = (v, max = BULK_MAX) => arr(v).map(posId).filter(Boolean).slice(0, max);
 
 /** A bulk answer's `undo` → { token, kind, count, expiresAt, items: [{ id, newId, accountId, fromFolderId, toFolderId }] }, or null. */
@@ -993,10 +996,25 @@ function normalizeBulk(v) {
     ok: true,
     items: Array.isArray(o.items) ? o.items.map(normalizeSummary).filter(Boolean) : null,
     count: count(o.count),
-    ids: Array.isArray(o.ids) ? idsOf(o.ids) : null,
+    ids: Array.isArray(o.ids) ? idsOf(o.ids, DONE_MAX) : null,
     undo: normalizeUndo(o.undo),
-    purged: idsOf(o.purged),
+    purged: idsOf(o.purged, DONE_MAX),
   };
+}
+
+const JOB_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+/** The `job` of an answer → { id, running, total, done, failed }, or null. */
+function normalizeJob(v) {
+  const o = obj(v);
+  if (!o || typeof o.id !== 'string' || !JOB_ID_RE.test(o.id)) return null;
+  return { id: o.id, running: o.state === 'running', total: count(o.total) || 0, done: count(o.done) || 0, failed: count(o.failed) || 0 };
+}
+
+/** The `partial` of an answer: the mails that stayed as they were → { code, ids }, or null. */
+function normalizePartial(v) {
+  const o = obj(v);
+  const ids = o ? idsOf(o.ids, DONE_MAX) : [];
+  return ids.length ? { code: codeOf(o.code) ? o.code : 'error', ids } : null;
 }
 
 /**
@@ -1324,6 +1342,8 @@ module.exports = {
   UNDO_KINDS,
   IDS_MAX,
   BULK_MAX,
+  normalizeJob,
+  normalizePartial,
   ROLES,
   TABS,
   MODES,

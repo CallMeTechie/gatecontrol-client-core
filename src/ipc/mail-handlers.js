@@ -136,6 +136,7 @@
  *   mail:booking:cancel    ({ id }) → { ok }
  *
  * Events to the main window: mail:state, mail:changed ({ accountId, folderId, messageId, threadId, attachmentId }),
+ * mail:progress ({ op, done, total, ids: done so far }) of a change named with `op` (mail:act, mail:flags, mail:undo; Mail `jobs`),
  * mail:outbox, mail:loading ({ messageId, attachmentId, retryAfter }) an embedded picture still on its way,
  * mail:calendar ({ kind, … }), mail:contacts ({ kind, … }) and mail:resources ({ kind, bookingId, resourceId, state }
  * | { kind: 'resources' }, Mail 1.9.0) of the live events.
@@ -146,6 +147,8 @@ const SC = require('../utils/scan');
 const MAIL_EVENTS = {
   state: 'mail:state',
   changed: 'mail:changed',
+  // { op, done, total, ids }: how far a change to many mails is (Mail 1.23)
+  progress: 'mail:progress',
   outbox: 'mail:outbox',
   loading: 'mail:loading',
   calendar: 'mail:calendar',
@@ -167,6 +170,8 @@ const invalid = () => ({ ok: false, code: 'invalid', error: 'invalid argument', 
 const isId = (v) => Number.isSafeInteger(v) && v > 0;
 // a selection of the list: ≤ 2000 (Mail 1.13 GET messages/ids), the service sends it in parts of 500
 const isIds = (v) => Array.isArray(v) && v.length > 0 && v.length <= 2000 && v.every(isId);
+/** The page's name for a change it wants to hear the progress of (mail:progress). */
+const opOf = (a) => (typeof a.op === 'string' && /^[A-Za-z0-9-]{1,40}$/.test(a.op) ? a.op : null);
 const isStr = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max;
 const optStr = (v, max) => v === undefined || v === null || (typeof v === 'string' && v.length <= max);
 
@@ -229,7 +234,7 @@ function registerMailHandlers(handle, { mail: s, getMainWindow, log }) {
   handle('mail:images', byId(async (a) => (a.allow === 'once' || a.allow === 'sender' ? s.allowImages(a.id, a.allow) : invalid())));
   handle('mail:flags', wrap(async (a) => {
     if (!isIds(a.ids) || (typeof a.unread !== 'boolean' && typeof a.flagged !== 'boolean')) return invalid();
-    return s.flags(a.ids, { unread: a.unread, flagged: a.flagged, threads: a.threads === true });
+    return s.flags(a.ids, { unread: a.unread, flagged: a.flagged, threads: a.threads === true, op: opOf(a) });
   }));
   handle('mail:act', wrap(async (a) => {
     if (!isIds(a.ids) || !['archive', 'delete', 'junk', 'move', 'copy', 'tab'].includes(a.action)) return invalid();
@@ -237,11 +242,11 @@ function registerMailHandlers(handle, { mail: s, getMainWindow, log }) {
     if (a.action === 'tab' && a.tab !== 'relevant' && a.tab !== 'other') return invalid();
     const purge = a.purge === undefined || a.purge === null ? [] : a.purge;
     if (!Array.isArray(purge) || (purge.length && !isIds(purge))) return invalid();
-    return s.act(a.action, a.ids, { folderId: a.folderId || null, tab: a.tab || null, threads: a.threads === true, purge });
+    return s.act(a.action, a.ids, { folderId: a.folderId || null, tab: a.tab || null, threads: a.threads === true, purge, op: opOf(a) });
   }));
   handle('mail:undo', wrap(async (a) => {
     const ok = Array.isArray(a.tokens) && a.tokens.length > 0 && a.tokens.length <= 4 && a.tokens.every((x) => isStr(x, 64));
-    return ok ? s.undo(a.tokens) : invalid();
+    return ok ? s.undo(a.tokens, { op: opOf(a) }) : invalid();
   }));
   handle('mail:ids', wrap(async (a) => s.ids({
     box: a.box, folder: a.folder, tab: a.tab, unread: a.unread === true, flagged: a.flagged === true, attachments: a.attachments === true,
