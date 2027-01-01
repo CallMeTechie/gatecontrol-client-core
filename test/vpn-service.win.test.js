@@ -526,10 +526,21 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.deepEqual(await one('connect'), refused('app'));
       for (let i = 0; i < 100 && app.value() !== 'app'; i++) await sleep(200);
       assert.deepEqual([app.value(), adapters()], ['app', 1]);
+      const since = Date.now();
+      const say = (what) => console.log(`after the older app, ${Date.now() - since} ms: ${what}`);
       old.stdin.end();
       await none();
+      say('its adapter is gone');
       assert.equal(await app.handOver(async () => {}), 'app');
-      assert.equal((await one('connect')).ok, true);
+      const last = await one('connect');
+      say(JSON.stringify(last));
+      if (!last.ok) {
+        for (let i = 0; i < 20; i++) {
+          say(`${JSON.stringify(await vpn())} ${app.value()} ${powershell("(Get-NetAdapter -IncludeHidden | Where-Object { $_.InterfaceDescription -like 'GateControl*' } | ForEach-Object { \"$($_.Name) $($_.InterfaceGuid) $($_.Status)\" }) -join ', '")}`);
+          await sleep(1500);
+        }
+      }
+      assert.equal(last.ok, true, JSON.stringify(last));
     } finally {
       old?.kill();
       peer.kill();

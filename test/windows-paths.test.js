@@ -144,7 +144,7 @@ describe('a folder only administrators can change', () => {
     let n = 0;
     hold('x', { platform: 'win32', api: { hold: () => () => { n++; } } })();
     assert.equal(n, 1);
-    assert.throws(() => hold('x', { platform: 'win32', api: { hold: () => null } }));
+    for (const [error, code] of [[32, 'EBUSY'], [33, 'EBUSY'], [2, 'EHOLD'], [5, 'EHOLD']]) assert.throws(() => hold('x', { platform: 'win32', api: { hold: () => error } }), { code });
     hold('x', { platform: 'linux' })();
   });
 });
