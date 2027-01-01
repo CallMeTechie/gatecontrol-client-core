@@ -273,7 +273,7 @@ test('another access: the switches stay on only for certainly the same person', 
     const { host, s } = await c.run();
     assert.deepEqual([what, s.enabled, s.screen.enabled, s.status], [what, stays, stays, stays ? 'ready' : 'off']);
     assert.equal(c.api.calls.some((x) => x[0] === 'register'), stays, what);
-    assert.deepEqual(host.off_, stays ? [] : [{ rdp: true, screen: true }], what);
+    assert.deepEqual(host.off_, stays ? [] : [{ rdp: true, screen: true, answered: /^another/.test(what) }], what);
     // the person switches it on again: it is theirs then
     if (!stays) {
       c.api.person = async () => ({ ...ME, user: 9 });
@@ -302,7 +302,7 @@ test('another access: while it is not known who it is nothing is registered and 
   go({ ...ME, user: 4 });
   await reset;
   const s = await on;
-  assert.deepEqual([host.off_, s.enabled, s.status], [[{ rdp: true, screen: false }], true, 'ready']);
+  assert.deepEqual([host.off_, s.enabled, s.status], [[{ rdp: true, screen: false, answered: true }], true, 'ready']);
 });
 
 test('a server without the plugin: kept as well for whom it is on', async () => {
@@ -434,7 +434,7 @@ test('app exit: the rules go, also one that is just being opened', async () => {
   fw.open = async (...a) => { await gate; return open(...a); };
   host._signal({ type: 'remote.firewall.open', sessionKey: `${KEY}2`, allow: '10.8.0.5', port: 3389, until: new Date(Date.now() + 60000).toISOString() });
   await settled();
-  assert.equal(host.holdsRules, true);
+  assert.deepEqual([host.holdsRules, host.connected], [true, true]);
   const quit = host.stop();
   await settled();
   go();

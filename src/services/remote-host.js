@@ -32,7 +32,8 @@
  * stillOpen: a rule could not be closed; it is tried again until it is gone
  * screen: { enabled, status: 'off' | 'ready' | 'unavailable', session: ScreenShare.status() | null }
  * Events: 'state' (status()), 'request' ({ requestId, from: { userId, name }, mode, via, kind, expiresAt } | null),
- *   'switchedOff' ({ rdp, screen }: these were on for somebody else, or that is not certain, see resetForNewServer())
+ *   'switchedOff' ({ rdp, screen, answered }: these were on for somebody else, or that is not certain, see resetForNewServer();
+ *                 answered: the server said who is signed in)
  */
 
 const { EventEmitter } = require('events');
@@ -318,7 +319,7 @@ class RemoteHost extends EventEmitter {
       this.store.set(OWNER_KEY, { access: this.api.access(), owner: now });
       return true;
     }
-    const was = { rdp: this._state.enabled, screen: this._state.screenEnabled };
+    const was = { rdp: this._state.enabled, screen: this._state.screenEnabled, answered: !!now };
     if (this.store) this.store.set(OWNER_KEY, null);
     this.log.info('Remote host: off, it is not certain that it is the same person');
     this._update({ enabled: false, screenEnabled: false, screenStatus: 'off', status: 'off' });
@@ -625,6 +626,9 @@ class RemoteHost extends EventEmitter {
     };
     return Promise.race([all(), quit]).then(() => {});
   }
+
+  /** Is somebody connected to this PC now (or being let in)? */
+  get connected() { return this._rules.size > 0 || this._opening > 0 || !!(this.screenShare && this.screenShare.busy); }
 
   /** Is a rule open, being opened or not closed yet? */
   get holdsRules() { return this._rules.size > 0 || this._opening > 0 || this._open.size > 0 || this._openAll; }

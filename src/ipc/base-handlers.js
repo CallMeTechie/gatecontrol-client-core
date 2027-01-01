@@ -136,6 +136,7 @@ const NOTIFY_EVENTS = {
  * @param {Function} ctx.getMainWindow - Returns the BrowserWindow or null
  * @param {object} ctx.shell - explorerShell (utils/reveal.js)
  * @param {() => string} [ctx.openedDir] - where opened copies lie (utils/admin-dir.js openedDir); else the temp folder
+ * @param {() => boolean} [ctx.remoteSession] - somebody is connected to this PC: asked before another server is set up
  * @param {Function} [ctx.onServerChanged] - the device was set up at a server (again): the app's own part
  * @param {object} ctx.store - electron-store instance
  * @param {object} ctx.wgService - WireGuardNative instance
@@ -391,6 +392,17 @@ function registerBaseHandlers(electronIpc, ctx) {
     return n ? [t(n === 1 ? 'enroll.unsentOne' : 'enroll.unsent', { n })] : [];
   }
 
+  /** Somebody is connected to this PC from elsewhere (ctx.remoteSession, Pro): another access ends that, perhaps for good. */
+  const remoteSession = () => { try { return typeof ctx.remoteSession === 'function' && ctx.remoteSession() === true; } catch { return false; } };
+  async function mayEndRemote() {
+    if (!remoteSession()) return true;
+    const { response } = await dialog.showMessageBox(getMainWindow(), {
+      type: 'warning', buttons: [t('enroll.connect'), t('enroll.cancel')], defaultId: 1, cancelId: 1, noLink: true,
+      message: t('enroll.remoteTitle'), detail: t('enroll.remote'),
+    });
+    return response === 0;
+  }
+
   // One setup at a time: two at once would leave what one of them has stored with the access of the other.
   let settingUp = Promise.resolve();
   function oneSetup(fn) {
@@ -573,6 +585,7 @@ function registerBaseHandlers(electronIpc, ctx) {
   handle('server:setup', async (_, { url, apiKey } = {}) => {
     // The API key field also takes a setup code (XXXX-XXXX-XXXX-XXXX).
     const code = normalizeCode(apiKey);
+    if (!(await mayEndRemote())) return { success: false, cancelled: true };
     if (code) return enrollWithCode(url, code);
 
     // The API token travels in a header — never over plain http.
@@ -650,6 +663,7 @@ function registerBaseHandlers(electronIpc, ctx) {
     if (!serverUrl) return { success: false, error: t('server.enrollHttps') };
     const creds = readSigninCredentials(opts);
     if (!creds) return { success: false, error: t('server.signin.invalidInput') };
+    if (!(await mayEndRemote())) return { success: false, cancelled: true, code: 'cancelled' };
     let result;
     try {
       result = await appSignin.password(serverUrl, creds);
@@ -665,6 +679,7 @@ function registerBaseHandlers(electronIpc, ctx) {
     if (!serverUrl) return { success: false, error: t('server.enrollHttps') };
     const id = opts && typeof opts === 'object' ? opts.id : undefined;
     if (!isDirectoryId(id)) return { success: false, error: t('server.signin.invalidInput') };
+    if (!(await mayEndRemote())) return { success: false, cancelled: true, code: 'cancelled' };
     let result;
     try {
       result = await appSignin.microsoft(serverUrl, id);
@@ -736,13 +751,14 @@ function registerBaseHandlers(electronIpc, ctx) {
       // confirmed the server — a foreign QR must not repoint the client.
       const link = parseEnrollmentLink(code.data);
       if (link) {
+        const remote = remoteSession();
         const { response } = await dialog.showMessageBox(getMainWindow(), {
           type: 'question',
           buttons: [t('enroll.connect'), t('enroll.cancel')],
-          defaultId: 0,
+          defaultId: remote ? 1 : 0,
           cancelId: 1,
           message: t('enroll.confirmTitle'),
-          detail: [t('enroll.confirmBody', { host: new URL(link.serverUrl).host }), ...unsentLine()].join('\n\n'),
+          detail: [t('enroll.confirmBody', { host: new URL(link.serverUrl).host }), ...(remote ? [`${t('enroll.remoteTitle')}. ${t('enroll.remote')}`] : []), ...unsentLine()].join('\n\n'),
         });
         // enrollment:true tells the renderer's scan loop to stop — otherwise
         // the next camera frame would detect the same QR and ask again.

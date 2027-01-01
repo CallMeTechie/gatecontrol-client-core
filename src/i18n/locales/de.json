@@ -224,6 +224,8 @@
     "open": "Portal öffnen"
   },
   "enroll": {
+    "remoteTitle": "Gerade ist jemand mit diesem PC verbunden",
+    "remote": "Mit einem anderen Zugang endet diese Verbindung. Ist nicht sicher, dass dieselbe Person angemeldet ist, bleibt der Fernzugriff danach aus. Bist du selbst aus der Ferne verbunden, kommst du dann nicht mehr auf diesen PC.",
     "confirmTitle": "Mit Server verbinden?",
     "unsentOne": "1 Nachricht, Änderung oder Datei ist noch nicht gesendet. Mit einem anderen Zugang kann sie verloren gehen.",
     "unsent": "{{ n }} Nachrichten, Änderungen oder Dateien sind noch nicht gesendet. Mit einem anderen Zugang können sie verloren gehen.",

@@ -224,6 +224,8 @@
     "open": "Open portal"
   },
   "enroll": {
+    "remoteTitle": "Somebody is connected to this PC right now",
+    "remote": "With another sign-in that connection ends. When it is not certain that the same person is signed in, remote access stays off afterwards. If you are connected from elsewhere yourself, you cannot get back to this PC then.",
     "confirmTitle": "Connect to server?",
     "unsentOne": "1 message, change or file has not been sent yet. With another sign-in it may be lost.",
     "unsent": "{{ n }} messages, changes or files have not been sent yet. With another sign-in they may be lost.",
