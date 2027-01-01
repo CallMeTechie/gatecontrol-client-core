@@ -11,6 +11,7 @@ use crate::rules::Rules;
 use crate::store::{Memory, Store};
 use crate::tunnel::{Net, News, State, Tunnel, PATIENCE};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,8 @@ struct Known {
     set_up: bool,
     conf: Option<Arc<Conf>>,
     rules: Rules,
+    /// Richtlinie: beim Hochfahren von selbst verbinden
+    boot: bool,
     /// Woran es gerade hängt
     problem: Option<&'static str>,
     /// Muss neu eingerichtet werden, weil der Ordner davor beiseitekam
@@ -46,6 +49,16 @@ pub type Open<A> = Box<dyn Fn(bool) -> Result<Access<A>, &'static str> + Send + 
 struct Notes(Mutex<(Option<Store>, Memory)>);
 
 impl Notes {
+    /// Ein Schalter für den ganzen PC: gilt nur, wenn er auch gespeichert ist.
+    fn set(&self, f: impl FnOnce(&mut Memory)) -> Result<(), &'static str> {
+        let mut n = lock(&self.0);
+        let mut next = n.1.clone();
+        f(&mut next);
+        n.0.as_ref().ok_or("store")?.remember(&next).map_err(|_| "store")?;
+        n.1 = next;
+        Ok(())
+    }
+
     fn change(&self, f: impl FnOnce(&mut Memory)) {
         let mut n = lock(&self.0);
         let before = n.1.clone();
@@ -65,6 +78,8 @@ pub struct Device<A, N> {
     notes: Arc<Notes>,
     reach: Arc<Reach>,
     ledger: Arc<Ledger>,
+    /// Der PC ist gerade hochgefahren, und das ist noch nicht berücksichtigt
+    booted: AtomicBool,
     tunnel: Tunnel<N>,
 }
 
@@ -93,11 +108,13 @@ impl<A: Ask, N: Net> Device<A, N> {
         let n = notes.clone();
         let d = Device {
             open,
+            booted: AtomicBool::new(net.booted()),
             access: Mutex::new(None),
             known: Mutex::new(Known {
                 set_up: false,
                 conf: None,
                 rules: Rules::default(),
+                boot: false,
                 problem: None,
                 moved: false,
                 due: Instant::now(),
@@ -135,6 +152,10 @@ impl<A: Ask, N: Net> Device<A, N> {
                     let n = self.notes.clone();
                     self.ledger.keeps(memory.route, Box::new(move |r| n.change(|m| m.route = r)));
                     *lock(&self.notes.0) = (Some(now.store().clone()), memory);
+                    if self.booted.swap(false, Ordering::Relaxed) {
+                        let boot = now.kept().policy.unwrap_or_default().boot;
+                        self.notes.change(|m| m.on = boot || (m.on && !m.no_boot));
+                    }
                     self.note(&now);
                     lock(&self.known).problem = None;
                     *a = Some(now);
@@ -153,7 +174,7 @@ impl<A: Ask, N: Net> Device<A, N> {
         k.set_up = a.is_set_up();
         k.conf = conf;
         k.moved = a.kept().moved;
-        (k.rules.always_on, k.rules.kill_switch) = (p.always_on, p.kill_switch);
+        (k.rules.always_on, k.rules.kill_switch, k.boot) = (p.always_on, p.kill_switch, p.boot);
         drop(k);
         self.settle();
     }
@@ -242,7 +263,8 @@ impl<A: Ask, N: Net> Device<A, N> {
 
 impl<A: Ask, N: Net> Engine for Device<A, N> {
     fn rules(&self) -> Rules {
-        lock(&self.known).rules
+        let admin_only = lock(&self.notes.0).1.admin_only;
+        Rules { admin_only, ..lock(&self.known).rules }
     }
     fn status(&self) -> Value {
         let k = lock(&self.known);
@@ -264,7 +286,11 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
             v["blocked"] = true.into();
         }
         if k.set_up {
-            let said = [("kill_switch", lock(&self.notes.0).1.kill_switch), ("suspended", self.tunnel.suspended())];
+            let m = lock(&self.notes.0).1.clone();
+            if let Some(b) = if k.boot { Some("required") } else { m.no_boot.then_some("off") } {
+                v["boot"] = b.into();
+            }
+            let said = [("kill_switch", m.kill_switch), ("suspended", self.tunnel.suspended())];
             for (name, _) in said.into_iter().filter(|(_, is)| *is) {
                 v[name] = true.into();
             }
@@ -279,6 +305,15 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
         v
     }
     fn access(&self, order: &Order) -> Result<(), &'static str> {
+        if let Order::Set(s) = order {
+            if s.boot == Some(false) && lock(&self.known).boot {
+                return Err("policy");
+            }
+            return self.notes.set(|m| {
+                m.no_boot = s.boot.map_or(m.no_boot, |b| !b);
+                m.admin_only = s.admin_only.unwrap_or(m.admin_only);
+            });
+        }
         self.of_access(order).map_err(Why::code)
     }
     fn run(&self, order: &Order, ended: &dyn Fn() -> bool) -> Result<(), &'static str> {
@@ -357,13 +392,20 @@ mod tests {
 
     /// Ein Netz, in dem der Server sofort antwortet, und was damit geschah
     #[derive(Default)]
-    struct Line(Mutex<Vec<String>>, std::sync::atomic::AtomicBool, Arc<std::sync::atomic::AtomicBool>);
+    struct Line(Mutex<Vec<String>>, AtomicBool, bool, Arc<AtomicBool>);
     impl Line {
         fn silent() -> Line {
-            Line(Mutex::default(), true.into(), Arc::default())
+            Line(Mutex::default(), true.into(), false, Arc::default())
+        }
+        /// Der PC ist gerade hochgefahren
+        fn booted() -> Line {
+            Line(Mutex::default(), false.into(), true, Arc::default())
         }
     }
     impl Net for Line {
+        fn booted(&self) -> bool {
+            self.2
+        }
         fn resolve(&self, _: &str, _: bool) -> Vec<IpAddr> {
             vec!["192.0.2.1".parse().unwrap()]
         }
@@ -389,10 +431,10 @@ mod tests {
             Vec::new()
         }
         fn blocked(&self) -> Option<bool> {
-            Some(self.2.load(std::sync::atomic::Ordering::SeqCst))
+            Some(self.3.load(std::sync::atomic::Ordering::SeqCst))
         }
         fn block(&self, b: Option<&Block>) -> Result<(), &'static str> {
-            self.2.store(b.is_some(), std::sync::atomic::Ordering::SeqCst);
+            self.3.store(b.is_some(), std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
     }
@@ -453,13 +495,13 @@ mod tests {
         // ohne Antwort gilt sie weiter
         lock(&f.server).status = 500;
         assert_eq!(d.access(&Order::Look), Err("unreachable"));
-        assert_eq!((d.status(), d.rules().always_on), (json!({ "state": "off", "problem": "unreachable" }), true));
+        assert_eq!((d.status(), d.rules().always_on), (json!({ "state": "off", "boot": "required", "problem": "unreachable" }), true));
         // ein abgelehnter neuer Schlüssel sagt nichts über den, der gilt
         lock(&f.server).status = 200;
         assert_eq!(d.access(&Order::Look), Ok(()));
         lock(&f.server).status = 401;
         assert_eq!(d.access(&Order::Renew { key: key() }), Err("refused"));
-        assert_eq!(d.status(), json!({ "state": "off" }));
+        assert_eq!(d.status(), json!({ "state": "off", "boot": "required" }));
     }
 
     #[test]
@@ -605,13 +647,68 @@ mod tests {
         }
     }
 
+    /// Die Schalter für den ganzen PC, über das Hochfahren und über einen Absturz hinaus
+    #[test]
+    fn what_holds_for_the_whole_pc() {
+        let (d, f, dir) = device();
+        let set = |boot, admin_only| Order::Set(crate::protocol::Settings { boot, admin_only });
+        d.access(&set_up()).unwrap();
+        let on = |d: &Device<Fake, Line>| lock(&d.notes.0).1.on;
+        let anew = |line| Device::new(opens(&f, &dir.0), line, Arc::default(), Arc::default());
+        d.notes.change(|m| m.on = true);
+        assert!(on(&anew(Line::booted())), "verbunden gelassen: von selbst, wie bisher");
+        d.access(&set(Some(false), None)).unwrap();
+        assert_eq!((d.status()["boot"].as_str(), d.rules().admin_only), (Some("off"), false));
+        assert!(on(&d), "was steht, bleibt");
+        assert!(on(&anew(Line::default())), "ein Absturz oder ein Update ist kein Hochfahren");
+        assert!(!on(&anew(Line::booted())));
+        assert!(!on(&anew(Line::default())), "und dabei bleibt es, bis jemand verbindet");
+        // der andere Schalter ändert daran nichts
+        let d = anew(Line::default());
+        d.access(&set(None, Some(true))).unwrap();
+        let d = anew(Line::default());
+        assert_eq!((d.status()["boot"].as_str(), d.rules().admin_only), (Some("off"), true));
+        // der Server schreibt es vor: auch wenn jemand getrennt hatte, trennen darf man danach wieder
+        lock(&f.server).auto = "required";
+        d.access(&Order::Look).unwrap();
+        assert_eq!((d.status()["boot"].as_str(), on(&d), d.rules().always_on), (Some("required"), false, false));
+        assert_eq!(d.access(&set(Some(false), Some(false))), Err("policy"));
+        assert!(d.rules().admin_only, "nichts davon");
+        assert!(!on(&anew(Line::default())) && on(&anew(Line::booted())));
+    }
+
+    #[test]
+    fn a_switch_that_cannot_be_kept_does_not_hold() {
+        let (d, _f, dir) = device();
+        d.access(&set_up()).unwrap();
+        std::fs::remove_dir_all(&dir.0).unwrap();
+        assert_eq!(d.access(&Order::Set(crate::protocol::Settings { boot: None, admin_only: Some(true) })), Err("store"));
+        assert!(!d.rules().admin_only);
+    }
+
+    /// Nach einem Absturz ohne „beim Hochfahren“: Der Tunnel kommt zurück, also bleibt auch die gewünschte Sperre
+    #[test]
+    fn a_crash_opens_nothing() {
+        let (d, f, dir) = device();
+        lock(&f.server).kill = "user";
+        d.access(&set_up()).unwrap();
+        d.access(&Order::Set(crate::protocol::Settings { boot: Some(false), admin_only: None })).unwrap();
+        d.notes.change(|m| (m.on, m.kill_switch) = (true, true));
+        let d = Arc::new(Device::new(opens(&f, &dir.0), Line::default(), Arc::default(), Arc::default()));
+        let h = held(&d);
+        until(&d, "connected");
+        assert_eq!(d.status()["blocked"], true);
+        d.end();
+        h.join().unwrap();
+    }
+
     /// Was Windows an Filtern hat, übersteht den Dienst. Kann er beim Start nicht lesen, was gilt, hebt er es nicht auf.
     #[test]
     fn what_cannot_be_read_opens_nothing() {
         let stands = Arc::new(AtomicBool::new(false));
         let (_, f, dir) = device();
         let run = |check: &dyn Fn(&Device<Fake, Line>)| {
-            let line = Line(Mutex::default(), false.into(), stands.clone());
+            let line = Line(Mutex::default(), false.into(), false, stands.clone());
             let d = Arc::new(Device::new(opens(&f, &dir.0), line, Arc::default(), Arc::default()));
             let h = held(&d);
             check(&d);

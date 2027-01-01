@@ -32,7 +32,7 @@ pub fn may(order: &Order, caller: &Caller, rules: Rules) -> Result<(), &'static 
     if !caller.active {
         return Err("session");
     }
-    if matches!(order, Order::SetUp { .. }) && !caller.admin {
+    if matches!(order, Order::SetUp { .. } | Order::Set(_)) && !caller.admin {
         return Err("admin_needed");
     }
     let prescribed = match order {
@@ -61,9 +61,11 @@ mod tests {
         let set_up = SetUp { server: "s".into(), key: key() };
         // auch eine Richtlinie ändert daran nichts
         for rules in [Rules::default(), Rules { always_on: true, kill_switch: true, admin_only: true }] {
-            assert_eq!(may(&set_up, &who(false, true), rules), Err("admin_needed"));
-            assert_eq!(may(&set_up, &who(true, false), rules), Err("session"));
-            assert_eq!(may(&set_up, &who(true, true), rules), Ok(()));
+            for o in [&set_up, &Set(Default::default())] {
+                assert_eq!(may(o, &who(false, true), rules), Err("admin_needed"));
+                assert_eq!(may(o, &who(true, false), rules), Err("session"));
+                assert_eq!(may(o, &who(true, true), rules), Ok(()));
+            }
             assert_eq!(may(&Renew { key: key() }, &who(false, true), rules), Ok(()));
             assert_eq!(may(&Renew { key: key() }, &who(false, false), rules), Err("session"));
             assert_eq!(may(&Look, &who(false, false), rules), Ok(()));
