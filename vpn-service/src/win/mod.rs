@@ -1,5 +1,6 @@
 //! Windows: die Pipe, wer am anderen Ende ist, das Ereignisprotokoll.
 
+pub mod block;
 pub mod caller;
 pub mod folder;
 pub mod http;
