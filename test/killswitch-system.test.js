@@ -70,6 +70,36 @@ describe('killSwitch through src/system', () => {
   const failing = (what) => { fw.failOn = (args) => (what(args) ? new Error('failed') : null); };
   const blocks = () => Object.values(fw.policy).every((p) => p.endsWith(',blockoutbound'));
 
+  it('the GateControl server stands elsewhere: let through as soon as it blocks, also when its name is asked no more', async () => {
+    let url = 'https://vpn.example.com';
+    let asks = async (host) => [{ address: host === 'new.example.com' ? '198.51.100.7' : '203.0.113.10', family: 4 }];
+    const ks = createSystem({
+      edition: 'pro', source: { config: async () => CONFIG, server: async () => ({ url, key: 'k' }) },
+      parts: { killSwitch: { ...parts, netsh: fw.netsh, stateFile: path.join(dir, 'pro.json'), dnsLookup: (host) => asks(host) } },
+    }).killSwitch;
+    const found = () => fw.rules.find((r) => r.name === 'GateControl_Pro_KS_Allow_API_Server');
+    const there = () => !!found();
+    await ks.enable();
+    await ks.enable();
+    assert.equal(there(), false, 'the same server');
+    url = 'https://new.example.com:8443/';
+    await ks.enable();
+    assert.deepEqual(found().args.filter((x) => /^(remoteip|remoteport|protocol|dir)=/.test(x)).sort(), ['dir=out', 'protocol=tcp', 'remoteip=198.51.100.7', 'remoteport=8443']);
+    asks = async () => { throw new Error('blocked'); };
+    await ks.enable();
+    assert.equal(there(), true);
+    for (const bad of ['', 'x', 'https://127.0.0.1', 'https://unknown.example.com']) {
+      url = bad;
+      assert.deepEqual(await ks.enable(), { ok: true, enabled: true }, bad);
+      assert.equal(there(), false, bad);
+    }
+    url = 'https://198.51.100.9';
+    await ks.enable();
+    assert.equal(there(), true);
+    await ks.disable();
+    assert.equal(there(), false);
+  });
+
   it('off, but one rule stays: not on any more, and on again really blocks', async () => {
     const app = new KillSwitchControl(make());
     await app.enable();

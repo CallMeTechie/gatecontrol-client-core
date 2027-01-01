@@ -41,9 +41,10 @@ function possible(ip) {
 }
 
 class ServerAddress {
-  /** @param {{ log: object, lookup?: Function, file?: string|null, limitMs?: number }} o - lookup: like dns.promises.lookup; file: null keeps nothing */
-  constructor({ log, lookup = (host, opts) => dns.lookup(host, opts), file, limitMs = LIMIT_MS }) {
-    Object.assign(this, { log, lookup, file, limitMs });
+  /** @param {{ log: object, lookup?: Function, file?: string|null, limitMs?: number }} o - lookup: like dns.promises.lookup; file: null keeps nothing;
+   *   hurry: never wait longer than limitMs, also with no address at hand */
+  constructor({ log, lookup = (host, opts) => dns.lookup(host, opts), file, limitMs = LIMIT_MS, hurry = false }) {
+    Object.assign(this, { log, lookup, file, limitMs, hurry });
     this.onAnswered = null;  // (ip) => void
     this._good = undefined;  // { host, ip } the server has answered at; null: none yet
     this._said = null;       // { host, ips } what the name server said last, in this run
@@ -62,7 +63,7 @@ class ServerAddress {
     let err = null;
     if (known.length > 0 && last && last.host === host && Date.now() - last.at < SAME_CONNECT_MS) err = last.err;
     else {
-      try { await this._ask(host, known.length > 0); } catch (e) { err = e; }
+      try { await this._ask(host, this.hurry || known.length > 0); } catch (e) { err = e; }
       if (!recent) this._asked = { host, at: Date.now(), err };
     }
     this.onlyOld = !!err;
@@ -126,5 +127,7 @@ class ServerAddress {
     return this._good && this._good.host === host ? this._good.ip : null;
   }
 }
+
+ServerAddress.possible = possible;
 
 module.exports = ServerAddress;

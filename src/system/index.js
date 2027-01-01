@@ -73,7 +73,7 @@
  * 'source', its own text stays out.
  *   names() → { internalDns, wgConfig } | null   (as utils/dns-rules.js rulesFor takes it; null: not connected)
  *   config() → the text of the WireGuard configuration | null
- *   server() → { url, key } | null   where the update is asked for
+ *   server() → { url, key } | null   where the update is asked for; the kill switch lets it through
  *   split()  → networks and names for the tunnel, one in each line | null (what the configuration says)
  */
 
@@ -174,7 +174,7 @@ function killSwitch(log, edition, source, addresses, parts) {
     log,
     name: 'killSwitch',
     orders: {
-      enable: { codes, run: answer((ks) => ks.enable(() => ask(source, 'config', log))) },
+      enable: { codes, run: answer((ks) => ks.enable(() => ask(source, 'config', log), async () => (await ask(source, 'server', log))?.url)) },
       disable: { codes, run: answer((ks) => ks.disable()) },
       recover: { takes: { keep: 'flag' }, codes, run: answer(async (ks, { keep }) => ({ result: await ks.recoverStaleState({ keepActive: keep }) })) },
       state: { codes, run: answer(async (ks) => ({ active: await ks.isActive() })) },

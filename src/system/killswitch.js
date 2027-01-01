@@ -188,6 +188,7 @@ class KillSwitch {
     this._applied = new Map();     // Regelname → specOf(), was wir gesetzt haben
     this._netsh = options.netsh || runNetsh;
     this._addresses = options.addresses || new ServerAddress({ log, lookup: options.dnsLookup });
+    this._apiAddresses = new ServerAddress({ log, lookup: options.dnsLookup, file: null, hurry: true });
     this._networkInterfaces = options.networkInterfaces || (() => os.networkInterfaces());
     this._stateFileOption = options.stateFile;
     this._queue = Promise.resolve();
@@ -201,9 +202,10 @@ class KillSwitch {
   /**
    * Kill-Switch aktivieren
    * @param {string|(() => Promise<string|null>)} from - Pfad der WireGuard-Konfiguration oder wer sie liefert
+   * @param {() => Promise<string|null>} [server] - die Adresse (URL) des GateControl-Servers, an dem das Gerät eingerichtet ist
    */
-  enable(from) {
-    return this._serialize(() => this._enable(from));
+  enable(from, server = null) {
+    return this._serialize(() => this._enable(from, server));
   }
 
   /**
@@ -310,7 +312,7 @@ class KillSwitch {
     return run;
   }
 
-  async _enable(from) {
+  async _enable(from, server) {
     // Erst nachsehen, was noch gilt: Auch andere können die Firewall ändern.
     let current = null;
     const state = await this._loadState();
@@ -322,7 +324,7 @@ class KillSwitch {
       current = await this._look(state);
     }
 
-    const wanted = await this._plan(from);
+    const wanted = await this._plan(from, server);
     if (this._blocked.size > 0) await this._complete(wanted, current);
     else await this._engage(wanted, current, state);
   }
@@ -344,7 +346,7 @@ class KillSwitch {
   }
 
   /** Aus der Konfiguration: alle Regeln, die gelten sollen, in der Reihenfolge, in der sie angelegt werden. */
-  async _plan(from) {
+  async _plan(from, serverUrl) {
     this.log.info('Enabling kill-switch...');
 
     const config = typeof from === 'function' ? await from() : await readConfig(from);
@@ -397,6 +399,10 @@ class KillSwitch {
     allow('WG_Endpoint_In', 'in', { protocol: 'udp', remoteip: server, remoteport: port });
     // 2. GateControl API (TCP/HTTPS zum Server)
     allow('API', 'out', { protocol: 'tcp', remoteip: server, remoteport: '443' });
+    // Steht der GateControl-Server woanders, etwa nach dem Einrichten an einem neuen, kommt auch er durch: Von ihm kommt die
+    // neue Konfiguration. Nur, wenn schon gesperrt ist: Auf seinen Namen wartet das Sperren nicht.
+    const api = this._blocked.size > 0 ? await this._apiServer(serverUrl, endpoint.host) : null;
+    if (api) allow('API_Server', 'out', { protocol: 'tcp', remoteip: api.ips || server, remoteport: api.port });
     // 3. Aller ausgehende Traffic von der lokalen VPN-IP (Internet durch den Tunnel)
     if (vpnLocalIp) allow('VPN_Out', 'out', { localip: vpnLocalIp });
     if (vpnSubnet) {
@@ -617,6 +623,22 @@ class KillSwitch {
       for (const p of PROFILES) if (blocksOut(current[p]) && !(state.savedPolicy && blocksOut(state.savedPolicy[p]))) this._blocked.add(p);
     } catch {
       if (state.blocking === true || state.rules.length > 0) for (const p of PROFILES) this._blocked.add(p);
+    }
+  }
+
+  /** → { ips, port } | null (die Regel API deckt ihn ab, oder er ist nicht bekannt); ips: null, wenn es der VPN-Server ist */
+  async _apiServer(serverUrl, vpnHost) {
+    try {
+      const url = new URL(await serverUrl());
+      const port = validatePortStrict(url.port || (url.protocol === 'http:' ? '80' : '443'));
+      if (url.hostname === vpnHost.toLowerCase()) return port === '443' ? null : { ips: null, port };
+      const ips = IPV4_RE.test(url.hostname) ? [url.hostname] : await this._apiAddresses.all(url.hostname);
+      for (const ip of ips) validateIp(ip);
+      if (!ips.every(ServerAddress.possible)) return null;
+      return { ips: [...new Set(ips)].sort().join(','), port };
+    } catch (err) {
+      if (serverUrl) this.log.warn(`Kill-switch: the GateControl server is not let through (${err.code || err.name})`);
+      return null;
     }
   }
 
@@ -844,7 +866,7 @@ class KillSwitch {
     return [
       `${p}_Allow_Loopback`, `${p}_Allow_Loopback_In`,
       `${p}_Allow_WG_Endpoint`, `${p}_Allow_WG_Endpoint_In`,
-      `${p}_Allow_API`,
+      `${p}_Allow_API`, `${p}_Allow_API_Server`,
       `${p}_Allow_VPN_Subnet`, `${p}_Allow_VPN_Out`,
       `${p}_Allow_VPN_DNS`, `${p}_Allow_VPN_DNS_TCP`, `${p}_Allow_VPN_In`,
       `${p}_Allow_DHCP`, `${p}_Allow_DHCP_In`,
