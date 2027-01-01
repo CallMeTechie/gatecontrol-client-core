@@ -178,8 +178,11 @@ mod win {
 
     pub fn just_open() {
         let c = code(open());
+        // gestartet von `container`: nur als Ergebnis, sonst stünde es zweimal da
+        if std::env::args().nth(2).is_some() {
+            std::process::exit(c);
+        }
         println!("{c}");
-        std::process::exit(if std::env::args().nth(2).is_some() { c } else { 0 });
     }
 
     pub fn container() {
