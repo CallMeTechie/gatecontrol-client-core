@@ -415,9 +415,10 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       srv.config = () => wg();
       assert.equal((await one('look')).ok, true);
       await switches({ targets: '' });
-      await sleep(500);
-      await wait('connected');
+      // the tunnel is made anew, and until that is done the state is still the one before
+      for (let i = 0; i < 30 && through() !== '10.98.7.0/24'; i++) await sleep(300);
       assert.equal(through(), '10.98.7.0/24');
+      await wait('connected');
 
       // everything through the tunnel, to a server that does not answer: the way to it stays beside the tunnel
       const router = powershell("(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).NextHop");
