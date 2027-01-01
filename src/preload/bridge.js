@@ -853,7 +853,7 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
         settings: (patch) => ipcRenderer.invoke('drive:sync:settings', { ...(patch || {}) }),
         home:     (on) => ipcRenderer.invoke('drive:sync:home', { on: !!on }),
         run:      (id) => ipcRenderer.invoke('drive:sync:run', { id: id || null }),
-        deletes:  (id, decision, both) => ipcRenderer.invoke('drive:sync:deletes', { id, decision, ...(both ? { both: true } : {}) }),
+        deletes:  (id, decision, both, sum) => ipcRenderer.invoke('drive:sync:deletes', { id, decision, ...(both ? { both: true } : {}), ...(sum ? { sum } : {}) }),
         // "ungewöhnliche Änderungen": 'upload' | 'keep' (paused)
         suspect:  (id, decision) => ipcRenderer.invoke('drive:sync:suspect', { id, decision }),
         open:     (id) => ipcRenderer.invoke('drive:sync:open', { id }),

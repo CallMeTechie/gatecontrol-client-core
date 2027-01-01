@@ -161,7 +161,7 @@
  *   drive:sync:settings   ({ skipDev?, maxFileBytes?, upKBs?, downKBs?, homeOnly?, vpnOnly?, paused? }) → status
  *   drive:sync:home       ({ on }) → status                     this network is a home network / forget them
  *   drive:sync:run        ({ id? }) → { ok }                    a run now (all folders without id)
- *   drive:sync:deletes    ({ id, decision: 'apply' | 'restore', both? }) → status
+ *   drive:sync:deletes    ({ id, decision: 'apply' | 'restore', both?, sum? }) → status
  *   drive:sync:suspect    ({ id, decision: 'upload' | 'keep' }) → status   the answer to "ungewöhnliche Änderungen"
  *   drive:sync:open       ({ id }) → { ok }                     the folder in the Explorer
  *
@@ -573,7 +573,7 @@ function registerDriveHandlers(handle, { drive: s, sync = null, maps = null, str
       if (a.id === undefined || a.id === null) return sync.syncAll({ full: true, byHand: true });
       return isFolderId(a.id) ? sync.sync(a.id, { full: true, byHand: true }) : invalid();
     }));
-    handle('drive:sync:deletes', wrap(async (a) => (isFolderId(a.id) && (a.decision === 'apply' || a.decision === 'restore') ? sync.confirmDeletes(a.id, a.decision, { both: a.both === true }) : invalid())));
+    handle('drive:sync:deletes', wrap(async (a) => (isFolderId(a.id) && (a.decision === 'apply' || a.decision === 'restore') ? sync.confirmDeletes(a.id, a.decision, { both: a.both === true, sum: typeof a.sum === 'string' ? a.sum : null }) : invalid())));
     handle('drive:sync:open', wrap(async (a) => (isFolderId(a.id) ? sync.openFolder(a.id) : invalid())));
     handle('drive:sync:suspect', wrap(async (a) => (isFolderId(a.id) && (a.decision === 'upload' || a.decision === 'keep') ? sync.confirmSuspect(a.id, a.decision) : invalid())));
   }

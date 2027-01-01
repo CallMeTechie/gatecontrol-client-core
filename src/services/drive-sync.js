@@ -273,7 +273,7 @@ class DriveSync extends EventEmitter {
       const fresh = !!f && !f.lastSyncAt;
       this._rt.set(id, {
         state: fresh ? 'syncing' : 'idle', reason: fresh ? 'queued' : null, dirty: true, total: 0, done: 0, current: null, failed: 0, failure: null, blocked: 0, blockedName: null,
-        confirm: null, allowDeletes: false, restore: false, files: null, bytes: null, skipped: 0, named: [], apart: [], pendingDeletes: 0, pendingUntil: null,
+        confirm: null, asks: null, allowDeletes: false, restore: false, files: null, bytes: null, skipped: 0, named: [], apart: [], waits: 0, pendingDeletes: 0, pendingUntil: null,
         conflicts: 0, watching: false, suspect: null, allowSuspect: false, held: 0, timeTravel: 0,
       });
     }
@@ -414,6 +414,8 @@ class DriveSync extends EventEmitter {
       pendingUntil: rt.pendingUntil,
       // files new / differing on the PC after "Rückgängig machen", not uploaded
       held: rt.held,
+      // files that come back from Drive only when the folder above has a name again that goes there (`apart` names it)
+      waits: rt.waits,
       conflicts: rt.conflicts,
       watching: rt.watching,
       lastSyncAt: f.lastSyncAt,
@@ -593,14 +595,16 @@ class DriveSync extends EventEmitter {
   /**
    * The answer to "Viele Dateien gelöscht": 'apply' (delete on the other side too) | 'restore' (bring them back).
    * 'apply' is for what the question named (`confirm.count`, `from`), with `both` also for the other direction (`also`).
+   * sum: `confirm.sum` of the question the page showed; it is another one by now: 'changed', nothing is done.
    */
-  confirmDeletes(id, decision, { both = false } = {}) {
+  confirmDeletes(id, decision, { both = false, sum = null } = {}) {
     const f = this._folder(id);
     const rt = f && this._rt.get(id);
     if (!f || !rt || !rt.confirm) throw new DriveError('nothing to confirm', { code: 'not_found' });
     if (decision !== 'apply' && decision !== 'restore') throw new DriveError('invalid decision', { code: 'invalid' });
-    const { count, from, also = 0 } = rt.confirm;
-    const named = { pc: 0, drive: 0, [from]: count, [from === 'pc' ? 'drive' : 'pc']: both ? also : 0 };
+    if (sum && sum !== rt.confirm.sum) throw new DriveError('another question by now', { code: 'changed' });
+    const { from } = rt.confirm;
+    const named = { pc: new Set(), drive: new Set(), ...(both ? rt.asks : { [from]: rt.asks[from] }) };
     rt.confirm = null;
     rt.allowDeletes = decision === 'apply' ? named : false;
     rt.restore = decision === 'restore';
@@ -1400,6 +1404,7 @@ class DriveSync extends EventEmitter {
     ctx.rt.skipped = unread.skipped + more;
     ctx.rt.named = [...named.values()].map((p) => S.baseName(p));
     ctx.rt.apart = apart;
+    ctx.rt.waits = Object.entries(st.owed).filter(([k, o]) => !o.dir && parted.some((u) => S.under(k, u))).length;
     const base = {};
     const keep = [...back];
     for (const [k, e] of Object.entries(st.base)) {
@@ -1436,9 +1441,10 @@ class DriveSync extends EventEmitter {
     const next = {};
     const gone = (k) => !!st.base[k] && !local.has(k);
     // a folder by what is in it: one file as it was, or half of the names (some may have been changed or deleted since)
-    const sameFolder = (k, mine, inside) => {
+    const sameFolder = (k, mine, bad, inside) => {
+      if (bad.some((o) => { const s = inside.get(S.keyOf(o.pc).slice(k.length + 1)); return s && s.size === o.bad.size && s.mtime === o.bad.mtime; })) return true;
       const pairs = mine.map((x) => [st.base[x], inside.get(x.slice(k.length + 1))]).filter(([, s]) => s);
-      return pairs.some(([b, s]) => b.size > 0 && s.size === b.size && s.mtime === b.mtime) || 2 * pairs.length >= mine.length;
+      return pairs.some(([b, s]) => b.size > 0 && s.size === b.size && s.mtime === b.mtime) || (pairs.length > 0 && 2 * pairs.length >= mine.length);
     };
     const known = new Set(Object.values(st.parted).flat().map((p) => p.key)); // by their names
     const taken = new Set(known);
@@ -1463,12 +1469,14 @@ class DriveSync extends EventEmitter {
         if (Object.keys(next).some((x) => S.under(k, x))) continue;
         const b = st.base[k];
         const mine = b.dir ? missing.filter((x) => x !== k && S.under(x, k) && !st.base[x].dir && !st.owed[x]) : [];
-        if (b.dir && !mine.length) continue;
+        // what still waits to be replaced after "Rückgängig machen", as it was then
+        const bad = b.dir ? Object.values(st.owed).filter((o) => o.undo && o.bad && S.under(S.keyOf(o.pc), k)) : [];
+        if (b.dir && !mine.length && !bad.length) continue;
         for (const [hk, h] of fresh) {
           if (h.dir !== b.dir) continue;
           if (h.dir && !dirs.has(hk)) dirs.set(hk, await filesIn(h.abs));
           const same = h.dir
-            ? sameFolder(k, mine, dirs.get(hk))
+            ? sameFolder(k, mine, bad, dirs.get(hk))
             : h.size === b.size && h.mtime === b.mtime;
           // several that went, or several that came, may look the same: not sure which is which, Drive keeps them all
           if (same) (next[k] = next[k] || []).push({ key: hk, id: h.id, name: h.name });
@@ -1551,23 +1559,33 @@ class DriveSync extends EventEmitter {
     const other = deletes > 0 && !!ctx.place && st.place !== ctx.place;
     // asked and not answered yet: still a question when there are fewer now
     const open = st.asked;
-    // the answer „Löschen übertragen“ is for what the question named: not for the other direction, nor for more than that
-    const yes = rt.allowDeletes === true ? { pc: Infinity, drive: Infinity } : rt.allowDeletes || { pc: -1, drive: -1 };
-    const ask = !rt.restore && ((deletes > yes.pc && deletes > 0 && (open || massPc || other)) || (driveDeletes > yes.drive && driveDeletes > 0 && (open || (massDrive && !tt))));
+    // the answer „Löschen übertragen“ is for the files the question was about: not for the other direction, nor for others
+    const gone = { pc: new Set(), drive: new Set() };
+    for (const a of actions) {
+      const to = isDelete(a) ? gone.pc : a.op === 'deleteLocal' ? gone.drive : null;
+      if (!to) continue;
+      if (!a.dir) { to.add(a.key); continue; }
+      for (const [k, x] of a.op === 'deleteLocal' ? v.local : v.remote) if (!x.dir && S.under(k, a.key)) to.add(k);
+    }
+    const yes = rt.allowDeletes;
+    const covered = (from) => yes === true || (!!yes && [...gone[from]].every((k) => yes[from].has(k)));
+    const ok = { pc: covered('pc'), drive: covered('drive') };
+    const ask = !rt.restore && ((!ok.pc && deletes > 0 && (open || massPc || other)) || (!ok.drive && driveDeletes > 0 && (open || (massDrive && !tt))));
     if (ask) {
       // what waits for the answer stays as it is on both sides, also the few of the other direction
-      const waits = { pc: deletes > yes.pc ? deletes : 0, drive: driveDeletes > yes.drive ? driveDeletes : 0 };
-      actions = actions.filter((a) => !(deletes > yes.pc && isDelete(a)) && !(driveDeletes > yes.drive && a.op === 'deleteLocal'));
+      const waits = { pc: ok.pc ? 0 : deletes, drive: ok.drive ? 0 : driveDeletes };
+      actions = actions.filter((a) => !(!ok.pc && isDelete(a)) && !(!ok.drive && a.op === 'deleteLocal'));
       st.asked = true;
       const from = waits.drive && (!waits.pc || (massDrive && !massPc && !other)) ? 'drive' : 'pc';
       const also = waits[from === 'pc' ? 'drive' : 'pc']; // so many in the other direction
-      rt.confirm = { count: waits[from], total: p.files, from, ...(also ? { also } : {}) };
+      rt.asks = { pc: ok.pc ? new Set() : gone.pc, drive: ok.drive ? new Set() : gone.drive };
+      rt.confirm = { count: waits[from], total: p.files, from, ...(also ? { also } : {}), sum: sumOf(rt.asks) };
       this.log.info(`Drive sync: ${deletes} of ${p.files} files deleted on this PC, ${driveDeletes} in Drive — waiting for the person`);
     } else {
       rt.confirm = null;
       st.asked = false;
     }
-    if (ctx.place && (!ask || deletes <= yes.pc)) st.place = ctx.place;
+    if (ctx.place && (!ask || ok.pc)) st.place = ctx.place;
     rt.allowDeletes = false;
     if (rt.restore) {
       rt.restore = false;
@@ -2374,6 +2392,13 @@ class DriveSync extends EventEmitter {
 
 function freshState(scope) {
   return { v: 1, scope: scope || null, rootId: null, cursor: null, tree: null, base: {}, pending: {}, quarantine: {}, owed: {}, unseen: [], parted: {}, outside: [], undo: false, asked: false, place: null, lastSyncAt: null, reassert: false };
+}
+
+/** A short name of a question: which files it is about, on which side they were deleted. */
+function sumOf({ pc, drive }) {
+  const h = crypto.createHash('sha256');
+  for (const [from, keys] of [['pc', pc], ['drive', drive]]) h.update(`${from}\n${[...keys].sort().join('\n')}\n`);
+  return h.digest('hex').slice(0, 16);
 }
 
 /** Is `k` (or a folder above it) something this PC could not look at in this scan? */
