@@ -2624,6 +2624,19 @@ class VaultService extends EventEmitter {
   async importParse(text, opts = {}) {
     await this._ensureLoaded();
     this._needKeys();
+    const own = vault.encryptedExport(text);
+    if (own) {
+      // the app's own encrypted export: opened with the password it was made with
+      if (!opts.password) throw fail('import_password');
+      await this._ready;
+      let list;
+      try { list = vc.exportOpen(own, opts.password); } catch { throw fail('wrong_password'); }
+      const entries = list.map((x) => (x && x.data ? vault.normalizeEntry(x.data) : null)).filter(Boolean);
+      if (!entries.length) throw fail('import_unknown');
+      this._importDraft = { source: 'Vault', entries, tagsFrom: [], recycledFlags: [] };
+      const { password: _password, ...rest } = opts;
+      return this.importPreview(rest);
+    }
     const r = vault.parseImport(text);
     // 1.8.0 'import_backup_codes': no export, but a file of backup codes — the page opens the backup code import
     if (!r.ok) throw fail(r.code === 'encrypted' ? 'import_encrypted' : r.code === 'backup_codes' ? 'import_backup_codes' : 'import_unknown');
@@ -3302,6 +3315,33 @@ class VaultService extends EventEmitter {
       if (out.secret) out.bytes.fill(0);
     }
     return { path: r.filePath };
+  }
+
+  /**
+   * Every entry readable here (the trash left out) as an encrypted file, saved where the person picks → { path, count }.
+   * `password`: this account's master password (checked); it opens the file again (importParse()).
+   */
+  async exportEncrypted(password) {
+    await this._ensureLoaded();
+    this._needKeys();
+    if (typeof password !== 'string' || !password) throw fail('invalid');
+    if (!this.dialog || typeof this.dialog.showSaveDialog !== 'function') throw fail('unsupported');
+    await this._ready;
+    const ok = [this._state.account, this._state.kept].some((a) => {
+      if (!a) return false;
+      try { vc.wipe(vc.unlock(a, password)); return true; } catch { return false; }
+    });
+    if (!ok) throw fail('wrong_password');
+    const names = new Map(this._views.map((x) => [x.vault.id, x.name || '']));
+    const entries = this._entries.filter((e) => !e.trashed).map((e) => ({ vaultName: names.get(e.vaultId) || '', data: e.data }));
+    if (!entries.length) throw fail('empty');
+    const text = vc.exportSeal(entries, password, this.kdfOpts);
+    const win = this.getMainWindow();
+    const opts = { defaultPath: `Vault-${new Date(this.now()).toISOString().slice(0, 10)}.gcvault`, filters: [{ name: '.gcvault', extensions: ['gcvault'] }, { name: t('vault.backupFileAll'), extensions: ['*'] }] };
+    const r = win ? await this.dialog.showSaveDialog(win, opts) : await this.dialog.showSaveDialog(opts);
+    if (!r || r.canceled || !r.filePath) throw fail('cancelled');
+    try { await fs.promises.writeFile(r.filePath, text, { mode: 0o600 }); } catch { throw fail('failed'); }
+    return { path: r.filePath, count: entries.length };
   }
 
   strength(password) {

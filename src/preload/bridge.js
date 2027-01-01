@@ -562,7 +562,9 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       emergencyStep:    (id, step) => ipcRenderer.invoke('vault:emergencyStep', { id, step }),
       emergencyOpen:    (id) => ipcRenderer.invoke('vault:emergencyOpen', { id }),
       // opts: { vaultId?, keepTags?, extraTag?, takeRecycled? } (tags from folders / groups, one more tag, KeePass's recycle bin)
-      importParse:      (text, opts) => ipcRenderer.invoke('vault:import:parse', { text, ...importOpts(opts), vaultId: opts && opts.vaultId }),
+      importParse:      (text, opts) => ipcRenderer.invoke('vault:import:parse', { text, ...importOpts(opts), vaultId: opts && opts.vaultId, password: opts && opts.password }),
+      // every entry as a file encrypted with the master password (Save dialog); importParse(text, { password }) reads it
+      exportEncrypted:  (password) => ipcRenderer.invoke('vault:export:encrypted', { password }),
       importPreview:    (opts) => ipcRenderer.invoke('vault:import:preview', { ...importOpts(opts), vaultId: opts && opts.vaultId }),
       importSave:       (vaultId, opts) => ipcRenderer.invoke('vault:import:save', { vaultId, skipDuplicates: !(opts && opts.skipDuplicates === false), ...importOpts(opts) }),
       // "Tags verwalten": the tags outside the trash; rename (to: name) / remove (to: null), opts: { scope?, dryRun? }

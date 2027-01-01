@@ -419,6 +419,27 @@ describe('Vault: the server does not know the account any more', () => {
     await s.unlock({ password: 'Ganz-anderes-Passwort-9' });
   });
 
+  it('an encrypted export of the copy, read again with its password', async () => {
+    const { marc, drop } = await lostAccount();
+    drop();
+    await marc.sync().catch(() => {});
+    const file = path.join(marc.dir, 'x.gcvault');
+    marc.dialog = { showSaveDialog: async () => ({ filePath: file }) };
+    await assert.rejects(marc.exportEncrypted('falsch-falsch-1'), code('wrong_password'));
+    assert.equal(fs.existsSync(file), false);
+    assert.equal((await marc.exportEncrypted(PW)).count, 4);
+    const text = fs.readFileSync(file, 'utf8');
+    assert.doesNotMatch(text, /Eigenes|Eigen-1|Familie/);
+    const srv = vaultServer();
+    const anna = await setUp(device(srv, 2));
+    await assert.rejects(anna.importParse(text), code('import_password'));
+    await assert.rejects(anna.importParse(text, { password: 'falsch-falsch-1' }), code('wrong_password'));
+    await anna.importParse(text, { password: PW, vaultId: personal(anna) });
+    await anna.importSave(personal(anna));
+    await anna.sync();
+    assert.deepEqual(await passwords(anna, personal(anna)), [...ALL, 'Eigenes=Eigen-1'].sort());
+  });
+
   it('the same account with a wrap that does not open: the one that opened stays', async () => {
     const { srv, marc } = await lostAccount();
     const acc = srv.accounts.get(3);

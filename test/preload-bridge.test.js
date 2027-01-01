@@ -122,7 +122,7 @@ describe('createBridgeApi', () => {
       'vault:account:drop-copy', 'vault:account:restore', 'vault:addMember', 'vault:backup:files', 'vault:backup:mark', 'vault:backup:offer', 'vault:backup:parse', 'vault:backup:pick',
       'vault:backup:save', 'vault:backup:takeover', 'vault:backup:trash', 'vault:changePassword', 'vault:check', 'vault:completeRecovery', 'vault:confirmKeys', 'vault:convert-note', 'vault:copy', 'vault:createVault',
       'vault:deleteAccount', 'vault:deleteVault', 'vault:detect', 'vault:emergency', 'vault:emergencyAdd', 'vault:emergencyOpen',
-      'vault:emergencyRemove', 'vault:emergencyStep', 'vault:entries', 'vault:entry', 'vault:generate', 'vault:hello:check',
+      'vault:emergencyRemove', 'vault:emergencyStep', 'vault:entries', 'vault:entry', 'vault:export:encrypted', 'vault:generate', 'vault:hello:check',
       'vault:hello:set', 'vault:history', 'vault:import:parse', 'vault:import:preview', 'vault:import:save', 'vault:keyCheck', 'vault:keys:check', 'vault:keys:clear', 'vault:keys:export', 'vault:keys:files', 'vault:keys:pick', 'vault:keys:rows', 'vault:keys:save', 'vault:lock', 'vault:lost:remove', 'vault:lost:take', 'vault:match', 'vault:note-secrets', 'vault:notices:clear', 'vault:people', 'vault:purge',
       'vault:recover', 'vault:removeMember', 'vault:renameVault', 'vault:restore', 'vault:retag', 'vault:save', 'vault:setRole',
       'vault:settings:get', 'vault:settings:set', 'vault:setup', 'vault:setup:cancel', 'vault:setup:confirm', 'vault:status',

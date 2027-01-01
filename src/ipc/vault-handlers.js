@@ -43,6 +43,7 @@
  *   vault:setRole          ({ vaultId, userId, role }) → { ok, vault }
  *   vault:removeMember     ({ vaultId, userId }) → { ok, vault }   (vault null after leaving)
  *   vault:keyCheck         ({ vaultId }) → { ok, check: null | 'key' | 'members', code, denied, members: [{ userId, name, safetyNumber, changed }] }
+ *   vault:export:encrypted ({ password }) → { ok, path, count }   every entry as an encrypted file (Save dialog); vault:import:parse takes it with { password }
  *   vault:account:restore  () → { ok, status }   status().gone 'none': the account set up again from the copy (same password)
  *   vault:account:drop-copy ({ confirmed: true }) → { ok, status }   status().gone: the copy on this device goes
  *   vault:lost:take        ({ vaultId }) → { ok, vaultId }   a vault the server does not list any more (vaults()[].lost): its entries into a new one
@@ -232,6 +233,7 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
   handle('vault:createVault', wrap(async (a) => (name(a.name) ? { vault: await s.createVault(a.name) } : invalid())));
   handle('vault:renameVault', wrap(async (a) => (vault.isId(a.id) && name(a.name) ? { vault: await s.renameVault(a.id, a.name) } : invalid())));
   handle('vault:deleteVault', wrap(async (a) => (vault.isId(a.id) ? s.deleteVault(a.id) : invalid())));
+  handle('vault:export:encrypted', wrap(async (a) => (typeof a.password === 'string' && a.password && a.password.length <= 1024 ? s.exportEncrypted(a.password) : invalid())));
   handle('vault:account:restore', wrap(async () => ({ status: await s.restoreAccount() })));
   handle('vault:account:drop-copy', wrap(async (a) => (a.confirmed === true ? { status: await s.dropCopy({ confirm: true }) } : invalid())));
   handle('vault:lost:take', wrap(async (a) => (vault.isId(a.vaultId) ? s.takeLost(a.vaultId) : invalid())));
@@ -267,7 +269,8 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
   handle('vault:import:parse', wrap(async (a) => {
     const o = importOpts(a);
     if (typeof a.text !== 'string' || !a.text || a.text.length > MAX_IMPORT || (a.vaultId != null && !vault.isId(a.vaultId)) || !o) return invalid();
-    return s.importParse(a.text, { vaultId: a.vaultId || null, ...o });
+    if (a.password != null && (typeof a.password !== 'string' || a.password.length > 1024)) return invalid();
+    return s.importParse(a.text, { vaultId: a.vaultId || null, ...o, ...(a.password ? { password: a.password } : {}) });
   }));
   handle('vault:import:preview', wrap(async (a) => {
     const o = importOpts(a);

@@ -1694,6 +1694,17 @@ function parseImport(text) {
   return r;
 }
 
+/** The app's own encrypted export (vault-crypto.js exportSeal()) → { kdf, data }, or null when the text is none. */
+function encryptedExport(text) {
+  if (typeof text !== 'string' || !text.includes('"gatecontrolVault"')) return null;
+  let o = null;
+  try { o = JSON.parse(text.replace(/^\uFEFF/, '')); } catch { return null; }
+  if (!isObj(o) || o.gatecontrolVault !== 1) return null;
+  const kdf = parseKdf(o.kdf);
+  const data = b64(o.data);
+  return kdf && data ? { kdf, data } : null;
+}
+
 /** Counts of an import for the preview. */
 function importCounts(entries) {
   return {
@@ -2560,7 +2571,7 @@ module.exports = {
   generatorOptions, generatePassword, passwordBits, passwordStrength, wordCount, goodMasterPassword,
   MATCH_EXACT, MATCH_DOMAIN, entryMatch,
   urlHost, exactHost, siteOf, hostFit, fitsDomain, fitsApp, byHostFit, matchEntries,
-  csvRows, parseImport, importCounts, withoutDuplicates, duplicateFlags, EXPORT_COLUMNS, exportCsv,
+  csvRows, parseImport, encryptedExport, importCounts, withoutDuplicates, duplicateFlags, EXPORT_COLUMNS, exportCsv,
   MAX_TAGS, MAX_TAG_CHARS, cleanTag, tagKey, compareTags, normalizeTags, tagsEditable, entryTags, tagIndex, topTags,
   canonicalTag, tagSuggestions, addTag, tagMatch, retagEntry, retagPlan, splitTags, keepassGroup, importTags, importWithTags,
   pushContext,

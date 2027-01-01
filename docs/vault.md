@@ -569,14 +569,17 @@ stays readable with its own master password, also after a restart. Is the accoun
 - `restoreAccount()` (`'none'`, unlocked): the same record and personal vault are set up again, so the master password and
   the recovery key stay; the entries follow, shared vaults stay as below. Emergency access has to be set up anew.
 - `dropCopy({ confirm: true })`: the copy on this device goes, after the page asked. Only this and `deleteAccount()` remove it.
+- `exportEncrypted(password)`: every entry (the trash left out) as a `.gcvault` file, encrypted with the master password
+  (Argon2id, XChaCha20-Poly1305, AD `gcv1:export`); `importParse(text, { password })` reads it. The page offers it before the copy goes.
 - A record of the same account that replaces the one that last opened here keeps that one beside it (`kept`); it opens the
   copy as long as the server's is not newer.
 
 ### A vault the server does not list any more
 
-`GET sync` names the vaults that ended for this person (`ended: [{ id, at }]`, plugin 1.8.2: deleted, or no member any
+`GET sync` names the vaults that ended for this person (`ended: [{ id, created, at }]`, plugin 1.8.2: deleted, or no member any
 more). Those go from the copy; changes never sent stay until the person has seen them (only these, nothing else of the
-vault). A vault missing **without** that (a backup from before it was made, an earlier plugin) stays: `lost` in the copy,
+vault). It counts only for the very vault known here: the same `created`, seen with a key known here (`sure` in
+the copy). Another vault under a known id is left out. A vault missing **without** that (a backup from before it was made, an earlier plugin) stays: `lost` in the copy,
 `vaults()[].lost` = `{ ended, unsent, taking }`, its entries readable, not writable. Is it listed again, it goes back to
 its place and is compared (`back`).
 
