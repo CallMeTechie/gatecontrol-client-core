@@ -162,6 +162,7 @@
     "qrSuccess": "QR-Code erfolgreich gescannt",
     "qrTimeout": "QR-Code-Scan abgelaufen",
     "cameraError": "Kamerafehler: {{ error }}",
+    "killSwitchHint": "Der Kill-Switch sperrt gerade alles außer dem VPN, vielleicht liegt es daran.",
     "redirected": "Der Server leitet auf eine andere Adresse um, dem folgt die App nicht. Prüfe die Server-Adresse, zum Beispiel ob sie mit https beginnt.",
     "httpsRequired": "Die Server-URL muss https verwenden (z. B. https://gate.example.com).",
     "enrollHttps": "Für einen Einrichtungscode ist eine https-Server-URL nötig.",

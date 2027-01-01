@@ -255,6 +255,7 @@ class MessengerOutbox extends EventEmitter {
     } catch (err) {
       if (!this._items.includes(e)) return;
       if (err && err.code === 'server_changed') {
+        if (err.done) { await this._remove(e, { silent: true }); return; } // it was sent before the change
         // not sent to anybody: it waits with the others of its account
         e.state = 'queued';
         e.attempts = Math.max(0, e.attempts - 1);

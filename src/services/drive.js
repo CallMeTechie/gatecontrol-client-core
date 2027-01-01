@@ -181,7 +181,7 @@ const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 const { buildSearchablePdf, pagesText } = require('../utils/searchable-pdf');
-const { accountJob } = require('../utils/account-job');
+const { accountJob, sharedCheck } = require('../utils/account-job');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -465,9 +465,7 @@ class DriveService extends EventEmitter {
   }
 
   check() {
-    if (this._checking) return this._checking;
-    this._checking = this._check().finally(() => { this._checking = null; });
-    return this._checking;
+    return sharedCheck(this, () => this._scopeNow(), () => this._check());
   }
 
   async _check() {
@@ -488,6 +486,7 @@ class DriveService extends EventEmitter {
         }
       }
     } catch (err) {
+      if (err && err.code === 'server_changed') throw err;
       if (err && err.status === 404) {
         this._retry = 0;
         this._setState({ state: 'unavailable', reason: 'unsupported', version: null, checkedAt: this.now() });

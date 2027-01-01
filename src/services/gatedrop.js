@@ -75,7 +75,7 @@ const { isSafeExternalUrl } = require('../utils/external-url');
 const SC = require('../utils/scan');
 const { unsafeToOpen, visibleName, openForeign, openFolder, markInternet, markedStream } = require('../utils/foreign-file');
 const { userPath } = require('../utils/user-folders');
-const { accountJob } = require('../utils/account-job');
+const { accountJob, sharedCheck } = require('../utils/account-job');
 
 const { GateDropError } = GateDropApi;
 
@@ -374,9 +374,7 @@ class GateDropService extends EventEmitter {
   }
 
   check() {
-    if (this._checking) return this._checking;
-    this._checking = this._check().finally(() => { this._checking = null; });
-    return this._checking;
+    return sharedCheck(this, () => this.api.scope(), () => this._check());
   }
 
   async _check() {
@@ -390,6 +388,7 @@ class GateDropService extends EventEmitter {
       if (!p) this._setState({ state: 'unavailable', reason: 'not_installed', version: null, checkedAt: this.now() });
       else this._setState({ state: 'available', reason: null, version: typeof p.version === 'string' ? p.version.slice(0, 40) : null, checkedAt: this.now() });
     } catch (err) {
+      if (err && err.code === 'server_changed') throw err;
       if (err && err.status === 404) {
         this._setState({ state: 'unavailable', reason: 'unsupported', version: null, checkedAt: this.now() });
       } else if (err && (err.status === 401 || err.status === 403)) {

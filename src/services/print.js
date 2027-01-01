@@ -56,7 +56,7 @@ const { PLUGINS_PATH, posInt } = require('../utils/messenger');
 const SC = require('../utils/scan');
 const print = require('../utils/print');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
-const { accountJob } = require('../utils/account-job');
+const { accountJob, sharedCheck } = require('../utils/account-job');
 
 const { MessengerError } = MessengerApi;
 
@@ -179,6 +179,7 @@ class PrintService extends EventEmitter {
 
   _dropAll() {
     this._overview = null;
+    this._overviewRun = null;
     this._printerNames.clear();
     this._jobRoute = null;
     this._tokens.clear();
@@ -204,9 +205,7 @@ class PrintService extends EventEmitter {
 
   /** Ask the plugin list now → status(). */
   check() {
-    if (this._checking) return this._checking;
-    this._checking = this._check().finally(() => { this._checking = null; });
-    return this._checking;
+    return sharedCheck(this, () => this._scopeNow(), () => this._check());
   }
 
   async _check() {
@@ -223,6 +222,7 @@ class PrintService extends EventEmitter {
       if (!p) gone('not_installed');
       else this._setState({ state: 'available', reason: null, version: typeof p.version === 'string' ? p.version.slice(0, 40) : null, checkedAt: this.now() });
     } catch (err) {
+      if (err && err.code === 'server_changed') throw err;
       if (err && err.status === 404) {
         this._retry = 0;
         gone('unsupported');
@@ -294,7 +294,7 @@ class PrintService extends EventEmitter {
         if (e.status === 404) throw new MessengerError('print is not available', { status: 404, code: 'unavailable' });
         throw e;
       } finally {
-        this._overviewRun = null;
+        if (this._overviewRun === run) this._overviewRun = null;
       }
     })();
     this._overviewRun = run;

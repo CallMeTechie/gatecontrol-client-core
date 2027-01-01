@@ -38,6 +38,7 @@
 const EventEmitter = require('events');
 const MessengerApi = require('./messenger-api');
 const dns = require('../utils/dns-protect');
+const { sharedCheck } = require('../utils/account-job');
 
 const { MessengerError } = MessengerApi;
 
@@ -131,6 +132,7 @@ class DnsProtectService extends EventEmitter {
   }
 
   _forget() {
+    this._refreshing = null;
     this._data = null;
     this._fetchedAt = null;
     this._stale = false;
@@ -213,9 +215,7 @@ class DnsProtectService extends EventEmitter {
 
   /** Ask GET permissions now → snapshot(). */
   check() {
-    if (this._checking) return this._checking;
-    this._checking = this._check().finally(() => { this._checking = null; });
-    return this._checking;
+    return sharedCheck(this, () => this._scopeNow(), () => this._check());
   }
 
   async _check() {
@@ -249,6 +249,7 @@ class DnsProtectService extends EventEmitter {
         next = 0; // while it runs, `status` is the clock
       }
     } catch (err) {
+      if (err && err.code === 'server_changed') throw err;
       const e = err instanceof MessengerError ? err : MessengerApi.toMessengerError(err);
       if (e.status === 401 || e.status === 403) none('auth');
       else if (e.code === 'not_configured') none('not_configured');
@@ -283,8 +284,9 @@ class DnsProtectService extends EventEmitter {
 
   _refreshNow() {
     if (this._refreshing) return this._refreshing;
-    this._refreshing = this._refresh().finally(() => { this._refreshing = null; });
-    return this._refreshing;
+    const run = this._refresh().finally(() => { if (this._refreshing === run) this._refreshing = null; });
+    this._refreshing = run;
+    return run;
   }
 
   async _refresh() {

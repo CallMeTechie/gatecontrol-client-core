@@ -149,6 +149,8 @@ function names(log, source, parts) {
   });
 }
 
+const HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
+
 const quiet = { info() {}, warn() {}, error() {}, debug() {} };
 
 /** Made when it is first needed: most of who asks for an area does not ask for these. */
@@ -178,6 +180,9 @@ function killSwitch(log, edition, exePath, source, addresses, parts) {
       disable: { codes, run: answer((ks) => ks.disable()) },
       recover: { takes: { keep: 'flag' }, codes, run: answer(async (ks, { keep }) => ({ result: await ks.recoverStaleState({ keepActive: keep }) })) },
       state: { codes, run: answer(async (ks) => ({ active: await ks.isActive() })) },
+      // a server this PC is being set up at; HOST_RE: a name or an IPv4 address, nothing netsh could read as more
+      letTry: { takes: { host: 'text', port: 'number' }, codes: [...codes, 'invalid'], run: async (o) => (HOST_RE.test(o.host) ? answer(async (ks) => ({ open: await ks.letTry(o.host, String(o.port)) }))(o) : { ok: false, code: 'invalid' }) },
+      endTry: { takes: { taken: 'flag' }, codes, run: answer((ks, { taken }) => ks.endTry({ taken })) },
     },
   });
 }

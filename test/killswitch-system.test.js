@@ -124,6 +124,63 @@ describe('killSwitch through src/system', () => {
     assert.equal(there(), false, 'not for every program');
   });
 
+  it('a server this PC is being set up at: only the app, only that port, only while it is tried', async () => {
+    const exe = path.join(dir, 'The App.exe');
+    fs.writeFileSync(exe, '');
+    let found = async () => [{ address: '198.51.100.7', family: 4 }, { address: '198.51.100.8', family: 4 }];
+    const create = () => new KillSwitchControl(createSystem({
+      edition: 'pro', exePath: exe, source: { config: async () => CONFIG },
+      parts: { killSwitch: { ...parts, netsh: fw.netsh, stateFile: path.join(dir, 'pro.json'), dnsLookup: (host) => (host === 'vpn.example.com' ? Promise.resolve([{ address: '203.0.113.10', family: 4 }]) : found(host)) } },
+    }).killSwitch);
+    const app = create();
+    const rule = () => fw.rules.filter((r) => r.name === 'GateControl_Pro_KS_Allow_API_Try');
+    assert.equal(await app.letTry('https://new.example.com'), false, 'nothing is blocked');
+    assert.equal(rule().length, 0);
+    await app.enable();
+    const before = fw.ksRules().length;
+    assert.equal(await app.letTry('https://new.example.com:8443'), true);
+    assert.deepEqual(rule()[0].args.filter((x) => /^(remoteip|remoteport|protocol|dir|program)=/.test(x)).sort(),
+      ['dir=out', `program=${fs.realpathSync.native(exe)}`, 'protocol=tcp', 'remoteip=198.51.100.7,198.51.100.8', 'remoteport=8443']);
+    await app.letTry('https://198.51.100.9');
+    assert.deepEqual(rule().map((r) => r.args.find((x) => /^remoteip=/.test(x))), ['remoteip=198.51.100.9'], 'one at a time');
+    await app.endTry();
+    await app.endTry();
+    assert.equal(fw.ksRules().length, before);
+
+    // no address, nothing netsh could read as more
+    found = async () => { throw new Error('blocked'); };
+    await assert.rejects(app.letTry('https://new.example.com'), (e) => e.code === 'endpoint');
+    for (const host of ['a b', 'x" name=y', '1.2.3.4,0.0.0.0/0', '']) assert.equal((await make().letTry({ host, port: 443 })).code, 'invalid', host);
+    assert.equal(rule().length, 0);
+
+    // it goes with the next connect, with switching off, and when the app starts after it ended in the middle
+    await app.letTry('https://198.51.100.9');
+    await app.enable();
+    assert.equal(rule().length, 1, 'a connect meanwhile does not take it');
+    await app.endTry();
+    assert.equal(rule().length, 0);
+    for (const end of [async () => { await app.endTry({ taken: true }); assert.equal(rule().length, 1); await app.enable(); }, () => app.disable(), async () => { await create().recoverStaleState({ keepActive: true }); }, async () => { await create().recoverStaleState(); }]) {
+      if (!app.enabled || fw.ksRules().length === 0) { await app.disable().catch(() => {}); await app.enable(); }
+      await app.letTry('https://198.51.100.9');
+      assert.equal(rule().length, 1);
+      await end();
+      assert.equal(rule().length, 0);
+    }
+
+    // ended between making the rule and noting it
+    for (const keepActive of [true, false]) {
+      await create().disable().catch(() => {});
+      const before = create();
+      await before.enable();
+      const noted = fs.readFileSync(path.join(dir, 'pro.json'));
+      await before.letTry('https://198.51.100.9');
+      fs.writeFileSync(path.join(dir, 'pro.json'), noted);
+      assert.equal(rule().length, 1);
+      assert.equal(await create().recoverStaleState({ keepActive }), keepActive ? 'kept' : 'cleaned');
+      assert.equal(rule().length, 0);
+    }
+  });
+
   it('off, but one rule stays: not on any more, and on again really blocks', async () => {
     const app = new KillSwitchControl(make());
     await app.enable();

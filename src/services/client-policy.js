@@ -45,6 +45,7 @@ class ClientPolicyService {
     this._started = false;
     this._pollOverride = null;
     this.listeners = new Set();
+    this._resets = 0;
     this._inflight = null;
     this.cached = this._load();
   }
@@ -115,19 +116,22 @@ class ClientPolicyService {
    */
   refresh() {
     if (this._inflight) return this._inflight;
-    this._inflight = this._refresh().finally(() => { this._inflight = null; });
-    return this._inflight;
+    const run = this._refresh().finally(() => { if (this._inflight === run) this._inflight = null; });
+    this._inflight = run;
+    return run;
   }
 
   async _refresh() {
     if (!this.apiClient || typeof this.apiClient.getClientPolicy !== 'function') return 'unavailable';
     let res;
+    const resets = this._resets;
     try {
       res = await this.apiClient.getClientPolicy(this.getVersion());
     } catch (err) {
       this.log.debug(`Client policy fetch failed (keeping last known): ${err.message}`);
       return 'unavailable';
     }
+    if (resets !== this._resets) return 'unavailable'; // of the server before
     if (!res) return 'unavailable';
     if (res.notModified) return 'unchanged';
     const data = res.data;
@@ -163,6 +167,9 @@ class ClientPolicyService {
 
   /** Drop the cached policy (server changed / reset). Emits a change. */
   reset() {
+    // a question under way is for the server before: the next one asks anew, its answer counts for nothing
+    this._resets += 1;
+    this._inflight = null;
     if (!this.cached) return;
     const previous = this.cached.policy;
     this.cached = null;

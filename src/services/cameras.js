@@ -46,6 +46,7 @@ const { Readable } = require('stream');
 const MessengerApi = require('./messenger-api');
 const { PLUGINS_PATH, isNotifyMediaPath } = require('../utils/messenger');
 const cam = require('../utils/cameras');
+const { sharedCheck } = require('../utils/account-job');
 
 const { MessengerError } = MessengerApi;
 
@@ -135,7 +136,7 @@ class CamerasService extends EventEmitter {
   resetForNewServer() {
     this._list = null;
     this._clips.clear();
-    this._inflight.clear();
+    this._inflight = new Map();
     this._retry = 0;
     this._scope = this._scopeNow();
     this._setState({ state: 'unknown', reason: null, version: null, checkedAt: null, count: 0, minGatecontrol: null });
@@ -159,9 +160,7 @@ class CamerasService extends EventEmitter {
   }
 
   check() {
-    if (this._checking) return this._checking;
-    this._checking = this._check().finally(() => { this._checking = null; });
-    return this._checking;
+    return sharedCheck(this, () => this._scopeNow(), () => this._check());
   }
 
   async _check() {
@@ -183,6 +182,7 @@ class CamerasService extends EventEmitter {
         await this._loadList(version);
       }
     } catch (err) {
+      if (err && err.code === 'server_changed') throw err;
       if (err && err.status === 404) {
         this._retry = 0;
         this._setState({ state: 'unavailable', reason: 'unsupported', version: this._state.version, checkedAt: this.now() });
@@ -243,6 +243,7 @@ class CamerasService extends EventEmitter {
     this._scope = s;
     this._list = null;
     this._clips.clear();
+    this._inflight = new Map();
   }
 
   _err(err) {
@@ -264,7 +265,8 @@ class CamerasService extends EventEmitter {
     this._ensureScope();
     const hit = this._list;
     if (!refresh && hit && this.now() - hit.at < this.timing.listTtlMs) return { ok: true, ...copy(hit.data), fetchedAt: hit.at, stale: false };
-    if (this._inflight.has('list')) return this._inflight.get('list');
+    const inflight = this._inflight;
+    if (inflight.has('list')) return inflight.get('list');
     const run = (async () => {
       try {
         const r = await this._loadList();
@@ -274,10 +276,10 @@ class CamerasService extends EventEmitter {
         if (this._list && e.transient) return { ok: true, ...copy(this._list.data), fetchedAt: this._list.at, stale: true, error: e.code };
         throw e;
       } finally {
-        this._inflight.delete('list');
+        inflight.delete('list');
       }
     })();
-    this._inflight.set('list', run);
+    inflight.set('list', run);
     return run;
   }
 
@@ -341,7 +343,8 @@ class CamerasService extends EventEmitter {
     const hit = this._clips.get(key);
     if (!refresh && hit && this.now() - hit.at < this.timing.clipsTtlMs) return { ok: true, ...copy(hit.data), fetchedAt: hit.at, stale: false };
     const ik = `clips:${key}`;
-    if (this._inflight.has(ik)) return this._inflight.get(ik);
+    const inflight = this._inflight;
+    if (inflight.has(ik)) return inflight.get(ik);
     const scope = this._scope;
     const run = (async () => {
       try {
@@ -359,10 +362,10 @@ class CamerasService extends EventEmitter {
         if (old && e.transient) return { ok: true, ...copy(old.data), fetchedAt: old.at, stale: true, error: e.code };
         throw e;
       } finally {
-        this._inflight.delete(ik);
+        inflight.delete(ik);
       }
     })();
-    this._inflight.set(ik, run);
+    inflight.set(ik, run);
     return run;
   }
 

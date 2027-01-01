@@ -207,6 +207,38 @@ describe('kill switch on the real Windows firewall', { skip }, () => {
     await assertAsBefore();
   });
 
+  it('a new server is being tried: only the app gets there, nobody after that; a start after the app has ended clears it', async () => {
+    const exe = path.join(dir, 'Another App.exe');
+    fs.copyFileSync(process.execPath, exe);
+    const app = async (host) => (await promisify(execFile)(exe, ['-e', `const s = require('net').connect({ host: '${host}', port: 443 }); s.setTimeout(4000, () => { console.log('timeout'); process.exit(); }); s.once('connect', () => { console.log('open'); process.exit(); }).once('error', (e) => { console.log(e.code); process.exit(); });`])).stdout.trim();
+    const { createSystem } = require('../src/system');
+    const KillSwitchControl = require('../src/services/killswitch-control');
+    const start = () => new KillSwitchControl(createSystem({ edition: 'pro', exePath: exe, source: { config: () => config }, parts: { killSwitch: { stateFile: path.join(dir, 'killswitch-state.json') } } }).killSwitch);
+    const tried = () => [...rules().values()].filter((r) => r.text.startsWith('GateControl_Pro_KS_Allow_API_Try')).length;
+    let ks = start();
+    await ks.enable();
+    assert.notEqual(await app(other), 'open', 'not yet');
+    assert.equal(await ks.letTry(`https://${other}`), true);
+    assert.deepEqual([await app(other), tried()], ['open', 1], 'the app');
+    await assertBlocked('every other program');
+    await ks.endTry();
+    assert.notEqual(await app(other), 'open', 'over');
+    assert.equal(tried(), 0);
+    await assertBlocked('over');
+
+    // the app ended in the middle of it: the next start, with and without the tunnel still up
+    for (const keepActive of [true, false]) {
+      if (!ks.enabled) await ks.enable();
+      await ks.letTry(`https://${other}`);
+      assert.equal(await app(other), 'open');
+      ks = start();
+      assert.equal(await ks.recoverStaleState({ keepActive }), keepActive ? 'kept' : 'cleaned');
+      assert.equal(tried(), 0);
+      if (keepActive) { assert.notEqual(await app(other), 'open'); await assertBlocked('kept'); }
+    }
+    await assertAsBefore();
+  });
+
   it('the app ends without a word: still blocked, the next start cleans up', async () => {
     const app = fork(path.join(__dirname, 'fixtures', 'killswitch-app.js'), [path.join(dir, 'killswitch-state.json'), config]);
     const ended = new Promise((r) => { app.once('exit', r); });

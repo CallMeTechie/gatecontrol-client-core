@@ -36,6 +36,7 @@ const MessengerApi = require('./messenger-api');
 const { PLUGINS_PATH } = require('../utils/messenger');
 const school = require('../utils/school');
 const { savedOf } = require('../utils/drive');
+const { sharedCheck } = require('../utils/account-job');
 
 const { MessengerError } = MessengerApi;
 
@@ -119,7 +120,7 @@ class SchoolService extends EventEmitter {
   resetForNewServer() {
     this._cache.clear();
     this._avatars.clear();
-    this._inflight.clear();
+    this._inflight = new Map();
     this._retry = 0;
     this._scope = this._scopeNow();
     this._setState({ state: 'unknown', reason: null, version: null, checkedAt: null }, { messages: null, absences: null });
@@ -144,9 +145,7 @@ class SchoolService extends EventEmitter {
 
   /** Ask GET /api/v1/client/plugins now → status(). */
   check() {
-    if (this._checking) return this._checking;
-    this._checking = this._check().finally(() => { this._checking = null; });
-    return this._checking;
+    return sharedCheck(this, () => this._scopeNow(), () => this._check());
   }
 
   async _check() {
@@ -168,6 +167,7 @@ class SchoolService extends EventEmitter {
         this._setState({ state: 'available', reason: null, version, checkedAt: this.now() }, sup === null ? this._features : { messages: sup, absences: sup });
       }
     } catch (err) {
+      if (err && err.code === 'server_changed') throw err;
       if (err && err.status === 404) {
         this._retry = 0;
         this._setState({ state: 'unavailable', reason: 'unsupported', version: null, checkedAt: this.now() });
@@ -215,6 +215,7 @@ class SchoolService extends EventEmitter {
     this._scope = s;
     this._cache.clear();
     this._avatars.clear();
+    this._inflight = new Map();
   }
 
   // ── Data ─────────────────────────────────────────────────
@@ -269,7 +270,8 @@ class SchoolService extends EventEmitter {
     this._ensureScope();
     const hit = this._cache.get(key);
     if (!refresh && hit && this.now() - hit.at < this.timing.cacheTtlMs) return { ok: true, ...this._copy(hit.data), fetchedAt: hit.at, stale: false };
-    if (this._inflight.has(key)) return this._inflight.get(key);
+    const inflight = this._inflight;
+    if (inflight.has(key)) return inflight.get(key);
     const scope = this._scope;
     const run = (async () => {
       try {
@@ -287,10 +289,10 @@ class SchoolService extends EventEmitter {
         if (old && e.transient) return { ok: true, ...this._copy(old.data), fetchedAt: old.at, stale: true, error: e.code };
         throw e;
       } finally {
-        this._inflight.delete(key);
+        inflight.delete(key);
       }
     })();
-    this._inflight.set(key, run);
+    inflight.set(key, run);
     return run;
   }
 
@@ -329,13 +331,14 @@ class SchoolService extends EventEmitter {
     const hit = this._avatars.get(url);
     if (hit) return hit;
     const key = `avatar:${url}`;
-    if (this._inflight.has(key)) return this._inflight.get(key);
+    const inflight = this._inflight;
+    if (inflight.has(key)) return inflight.get(key);
     const run = this.api.avatar(url).then((r) => {
       this._avatars.set(url, r);
       while (this._avatars.size > this.timing.avatarCache) this._avatars.delete(this._avatars.keys().next().value);
       return r;
-    }).finally(() => this._inflight.delete(key));
-    this._inflight.set(key, run);
+    }).finally(() => inflight.delete(key));
+    inflight.set(key, run);
     return run;
   }
 

@@ -513,7 +513,7 @@ async function messengerServer({ me = 7, plugin = true, tab = true, people = nul
         extra.hasMoreBefore = older.length > half;
         extra.hasMoreAfter = rest.length > limit - Math.min(half, older.length);
         hasMore = extra.hasMoreBefore || extra.hasMoreAfter;
-      } else if (q.changedSince) { out = list.filter((x) => x.changedAt > Date.parse(q.changedSince)); } else { out = list.slice(-limit); hasMore = list.length > limit; }
+      } else if (q.changedSince) { out = list.filter((x) => x.changedAt > Date.parse(q.changedSince) - 10000); } else { out = list.slice(-limit); hasMore = list.length > limit; }
       const marks = all.map((x) => { const v = convView(x); return { conversationId: x.id, way: wayName(x), lastReadId: v.me.lastReadId, readUpTo: v.readUpTo, deliveredUpTo: v.deliveredUpTo }; });
       return json(res, 200, { ok: true, messages: out.map((x) => msgView(x)), hasMore, ...extra, ways: marks, serverTime: iso(now()) });
     }
@@ -986,7 +986,7 @@ async function messengerServer({ me = 7, plugin = true, tab = true, people = nul
           extra.hasMoreBefore = older.length > before.length;
           extra.hasMoreAfter = rest.length > after.length;
           hasMore = extra.hasMoreBefore || extra.hasMoreAfter;
-        } else if (q.changedSince) { out = vis.filter((x) => x.changedAt > Date.parse(q.changedSince)); } else { out = vis.slice(-limit); hasMore = vis.length > limit; }
+        } else if (q.changedSince) { out = vis.filter((x) => x.changedAt > Date.parse(q.changedSince) - 10000); } else { out = vis.slice(-limit); hasMore = vis.length > limit; }
         const v = convView(conv);
         if (!legacy) extra.serverTime = iso(now());
         return json(res, 200, { ok: true, messages: out.map((x) => msgView(x)), hasMore, readUpTo: v.readUpTo, deliveredUpTo: v.deliveredUpTo, receipts: v.receipts, ...extra });

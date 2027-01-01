@@ -34,4 +34,41 @@ async function accountJob(api, fn, { scope = null, anew = false } = {}) {
   return outer ? work() : jobs.run(job, work);
 }
 
-module.exports = { accountJob, jobOf };
+/** In a job: is another access set up meanwhile? (For what is kept after an answer to a change.) */
+function accountChanged(api) {
+  const http = api && api.http ? api.http : api;
+  const job = http && http.apiClient ? jobOf(http.apiClient) : null;
+  return !!job && job.scope !== http.scope();
+}
+
+/**
+ * check() of a service: one at a time for the access of now (svc._checking). One that is under way for another access is not
+ * shared, and begins anew when nobody else has asked for the new one: run() ends with 'server_changed' then. Each time it is
+ * a job of its own (svc.api), also when it was asked for in the middle of one of the access before. After a few rounds it
+ * gives up: then something else is wrong.
+ */
+const ROUNDS = 5;
+const ROUND_MS = 50;
+
+function sharedCheck(svc, scopeNow, run) {
+  const now = scopeNow();
+  const state = () => (typeof svc.status === 'function' ? svc.status() : null);
+  if (svc._checking && svc._checkingFor === now) return svc._checking;
+  svc._checkingFor = now;
+  const mine = (async () => {
+    for (let round = 1; ; round++) {
+      try { return await accountJob(svc.api, run, { anew: true }); } catch (err) {
+        if (!err || err.code !== 'server_changed') throw err;
+        if (svc._checking !== mine) return svc._checking || state();
+        if (round >= ROUNDS) return state();
+        await new Promise((r) => { setTimeout(r, ROUND_MS * round); });
+        if (svc._checking !== mine) return svc._checking || state(); // somebody else has asked meanwhile
+        svc._checkingFor = scopeNow();
+      }
+    }
+  })().finally(() => { if (svc._checking === mine) svc._checking = null; });
+  svc._checking = mine;
+  return mine;
+}
+
+module.exports = { accountJob, accountChanged, sharedCheck, jobOf };

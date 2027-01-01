@@ -89,7 +89,7 @@ const {
 } = require('../utils/messenger');
 const { savedOf: driveSavedOf } = require('../utils/drive');
 const SC = require('../utils/scan');
-const { accountJob } = require('../utils/account-job');
+const { accountJob, sharedCheck } = require('../utils/account-job');
 
 const { MessengerError } = MessengerApi;
 // Messenger 1.22: the levels of „Wer sieht dein Bild?“ in GateControl's profile
@@ -178,6 +178,7 @@ class MessengerService extends EventEmitter {
     this.timing = { ...DEFAULT_TIMING, ...timing };
     this.isWindowVisible = typeof isWindowVisible === 'function' ? isWindowVisible : () => true;
     this.api = api || new MessengerApi({ apiClient, log: this.log });
+    this.api.strict = true;
     this.outbox = outbox || new MessengerOutbox({ api: this.api, store, dataDir, log: this.log, now });
 
     this._running = false;
@@ -265,6 +266,20 @@ class MessengerService extends EventEmitter {
 
   /** server:setup with another server or token: forget everything of the old one. */
   async resetForNewServer() {
+    this._forget();
+    this._open = { id: null, visible: false };
+    this._avail = { state: 'unknown', reason: null, version: null, label: null, checkedAt: null, stale: false };
+    this._scope = this._hash(this.api.scope());
+    try { this.store.delete ? this.store.delete(CACHE_KEY) : this.store.set(CACHE_KEY, null); } catch { /* ignore */ }
+    await this.outbox.reset().catch(() => {});
+    this._emitState();
+    this.emit('conversations', { ids: null, removed: [] });
+    this._emitUnread();
+    if (this._running) this.check({ force: true }).catch(() => {});
+  }
+
+  /** What was loaded for another account. */
+  _forget() {
     this._convs.clear();
     this._msgs.clear();
     this._typing.clear();
@@ -283,15 +298,10 @@ class MessengerService extends EventEmitter {
     this._me = null;
     this._syncBridged();
     this._lastSync = null;
-    this._open = { id: null, visible: false };
-    this._avail = { state: 'unknown', reason: null, version: null, label: null, checkedAt: null, stale: false };
-    this._scope = this._hash(this.api.scope());
-    try { this.store.delete ? this.store.delete(CACHE_KEY) : this.store.set(CACHE_KEY, null); } catch { /* ignore */ }
-    await this.outbox.reset().catch(() => {});
-    this._emitState();
-    this.emit('conversations', { ids: null, removed: [] });
-    this._emitUnread();
-    if (this._running) this.check({ force: true }).catch(() => {});
+    for (const t of this._convTimers.values()) clearTimeout(t);
+    this._convTimers.clear();
+    this._refreshing = null;
+    this._refreshAgain = false;
   }
 
   _attachPush() {
@@ -320,10 +330,8 @@ class MessengerService extends EventEmitter {
    * Coalesces parallel calls.
    */
   check({ force = false } = {}) {
-    if (this._checking && !force) return this._checking;
-    const run = this._doCheck().finally(() => { if (this._checking === run) this._checking = null; });
-    this._checking = run;
-    return run;
+    if (force) this._checking = null;
+    return sharedCheck(this, () => this.api.scope(), () => this._doCheck());
   }
 
   async _doCheck() {
@@ -351,6 +359,7 @@ class MessengerService extends EventEmitter {
       this.outbox.kick();
     } catch (err) {
       const e = MessengerApi.toMessengerError(err);
+      if (e.code === 'server_changed') throw e;
       if (e.status === 404 || e.status === 403) {
         // Plugin gone between the two calls, licence/kiosk refusal, token without owner.
         this._setAvail({ state: 'unavailable', reason: e.code || `http_${e.status}` });
@@ -631,7 +640,7 @@ class MessengerService extends EventEmitter {
         await this._refreshOnce(wantFull);
         wantFull = this._refreshFull;
       } while (this._refreshAgain);
-    })().finally(() => { this._refreshing = null; });
+    })().finally(() => { if (this._refreshing === run) this._refreshing = null; });
     this._refreshing = run;
     return run;
   }
@@ -2895,16 +2904,7 @@ class MessengerService extends EventEmitter {
     const scope = this._hash(this.api.scope());
     if (!scope || scope === this._scope) return;
     if (this._scope) {
-      this._convs.clear();
-      this._msgs.clear();
-      this._me = null;
-      this._bridgeSeen = false;
-      this._freshBridge.clear();
-      this._chanSum = null;
-      this._chansLoaded = false;
-      this._sugg = { at: 0, list: null };
-      this._syncBridged();
-      this._lastSync = null;
+      this._forget();
       this.emit('conversations', { ids: null, removed: [] });
     }
     this._scope = scope;

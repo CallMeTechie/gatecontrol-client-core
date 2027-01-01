@@ -394,23 +394,43 @@ function registerBaseHandlers(electronIpc, ctx) {
   }
 
   /**
+   * A setup at `serverUrl` while the kill switch blocks: the app may ask that server meanwhile. When it was not taken, the way
+   * there is closed again; else it stays until the next connect, which takes the configuration from there. → fn()'s result,
+   * with the kill switch named when it did not work.
+   */
+  async function letThrough(serverUrl, fn) {
+    const ks = ctx.killSwitch;
+    // with the VPN up it goes through the tunnel
+    if (!ks || ks.enabled !== true || typeof ks.letTry !== 'function' || (getTunnelState() || {}).connected === true) return fn();
+    try { await ks.letTry(serverUrl); } catch (err) { log.warn(`Setup: the kill switch does not let the new server through: ${err.message}`); }
+    let r = { success: false };
+    try { r = await fn(); } finally {
+      await ks.endTry({ taken: r.success === true }).catch((err) => log.error(`Setup: the way to the new server is still open: ${err.message}`));
+    }
+    return r.success ? r : { ...r, error: `${r.error} ${t('server.killSwitchHint')}` };
+  }
+
+  /**
    * This PC asks the server of `probe` (ApiClient.probe) from now on: stored, and used by everything that asks the server. Until
    * then nothing has changed, neither here nor for the next start. The configuration of another server goes: while the new one
    * gives none, a connect would take it and build the tunnel to the old one.
    */
-  async function takeServer(serverUrl, apiKey, probe) {
-    const keys = ['server.url', 'server.apiKey', 'server.scopeUrl'];
+  async function takeServer(serverUrl, apiKey, probe, peerId) {
+    const keys = ['server.url', 'server.apiKey', 'server.scopeUrl', 'server.peerId'];
     const before = keys.map((k) => store.get(k));
     beforeServerChange();
     try {
       store.set('server.url', serverUrl);
       store.set('server.apiKey', apiKey);
       if (before[2]) store.set('server.scopeUrl', '');
+      store.set('server.peerId', String(peerId));
     } catch (err) {
-      keys.forEach((k, n) => { if (before[n] !== undefined) { try { store.set(k, before[n]); } catch { /* the first error counts */ } } });
+      // what was not set before is empty again
+      keys.forEach((k, n) => { if (before[n] !== undefined || store.get(k) !== undefined) { try { store.set(k, before[n] === undefined ? '' : before[n]); } catch { /* the first error counts */ } } });
       throw err;
     }
     apiClient.adopt(probe);
+    apiClient.setPeerId(peerId);
     getUpdater()?.configure(serverUrl, apiKey);
     if (!before[0] || (toServerOrigin(before[0]) || before[0]) === serverUrl || !wgConfigFile) return;
     try { await removeConfig(wgConfigFile); } catch (err) { log.error(`The configuration of the server before is still there: ${err.message}`); }
@@ -499,11 +519,13 @@ function registerBaseHandlers(electronIpc, ctx) {
    */
   // What a setup code gave while the device could not be registered with it: kept for another try, until the app ends.
   let redeemed = null;
-  const enrollWithCode = (rawUrl, code) => oneSetup(() => enroll(rawUrl, code));
-
-  async function enroll(rawUrl, code) {
+  const enrollWithCode = (rawUrl, code) => {
     const serverUrl = toServerOrigin(rawUrl);
-    if (!serverUrl) return { success: false, error: t('server.enrollHttps') };
+    if (!serverUrl) return Promise.resolve({ success: false, error: t('server.enrollHttps') });
+    return oneSetup(() => letThrough(serverUrl, () => enroll(serverUrl, code)));
+  };
+
+  async function enroll(serverUrl, code) {
     let data = redeemed && redeemed.serverUrl === serverUrl && redeemed.code === code ? redeemed.data : null;
     if (!data) {
       try {
@@ -522,10 +544,8 @@ function registerBaseHandlers(electronIpc, ctx) {
     try {
       const probe = apiClient.probe(serverUrl, data.token);
       const peerId = data.peerId || (await probe.register()).peerId;
-      await takeServer(serverUrl, data.token, probe);
+      await takeServer(serverUrl, data.token, probe, peerId);
       redeemed = null;
-      store.set('server.peerId', String(peerId));
-      apiClient.setPeerId(peerId);
       if (data.config) {
         const validation = validateWgConfig(data.config);
         if (validation.ok) {
@@ -555,20 +575,18 @@ function registerBaseHandlers(electronIpc, ctx) {
     if (typeof apiKey !== 'string' || !apiKey.trim()) return { success: false, error: t('server.urlAndKeyRequired') };
     apiKey = apiKey.trim();
 
-    return oneSetup(async () => {
+    return oneSetup(() => letThrough(serverUrl, async () => {
       try {
         const probe = apiClient.probe(serverUrl, apiKey);
         await probe.ping();
         const info = await probe.register();
-        await takeServer(serverUrl, apiKey, probe);
-        store.set('server.peerId', String(info.peerId));
-        apiClient.setPeerId(info.peerId);
+        await takeServer(serverUrl, apiKey, probe, info.peerId);
         resetForNewServer();
         return { success: true, peerId: info.peerId };
       } catch (err) {
         return { success: false, error: isRedirected(err) ? t('server.redirected') : err.message };
       }
-    });
+    }));
   });
 
   handle('server:test', async (_, { url, apiKey } = {}) => {
