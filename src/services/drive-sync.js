@@ -87,10 +87,15 @@
  *   it, and the folder list goes to Drive (PUT devices/<id>/folders) for the
  *   portal page "Geräte". Older Drives: the folder Geräte › <PC> by name.
  *
+ * Still to fetch: what is to come back from Drive (the answer "Wiederherstellen", "Rückgängig machen") is noted in the
+ * state (`owed`) before the first file is loaded and goes off the list when it is there, or gone in Drive. A missing file
+ * on it was not deleted by the person, whatever ended the run. The same holds for what this PC could not look at: files
+ * that could not be read, links, files left out now, another folder in the place of this one (asked first).
+ *
  * Stored: the folder list and the settings in the electron-store key
  * `driveSync` (no tokens), the state of each folder (the last agreed files
  * with size / time / SHA-256 / node / rev, Drive's tree below the folder,
- * the change-log cursor, pending deletes) in <dir>/<folder id>.json (written
+ * the change-log cursor, pending deletes, what is still to fetch) in <dir>/<folder id>.json (written
  * to a temporary file, then renamed). A broken state file starts the folder
  * fresh: everything is compared by content, nothing is deleted.
  *
@@ -140,6 +145,7 @@ const isNetwork = (err) => !!err && (err.code === 'network' || err.code === 'tim
   || err.status === 502 || err.status === 503 || err.status === 504 || err.status === 429);
 // no space left on this PC: nothing more is loaded in this run
 const isFull = (err) => !!err && (err.code === 'disk_full' || err.code === 'ENOSPC' || err.code === 'EDQUOT');
+const isLoad = (a) => a.op === 'download' || a.op === 'merge';
 // Drive 1.6 'guard': Drive stopped this device – the run ends at once
 const isLocked = (err) => !!err && err.status === 423 && err.code === 'device_locked';
 
@@ -215,6 +221,8 @@ class DriveSync extends EventEmitter {
     this._cfg = S.normalizeConfig(null);
     this._rt = new Map();          // folder id → runtime status
     this._states = new Map();      // folder id → loaded state
+    this._loading = new Map();     // folder id → the state being read
+    this._writes = new Map();      // folder id → the last write (one after the other)
     this._watchers = new Map();
     this._debounce = new Map();
     this._queue = new Map();       // folder id → { full, remote }
@@ -628,7 +636,7 @@ class DriveSync extends EventEmitter {
     const was = this._isLocked();
     this._guard = g.locked ? { locked: true, incident: g.incident || null } : null;
     if (g.decided === 'undo') {
-      for (const f of this._cfg.folders) this._runtime(f.id).undo = true;
+      for (const f of this._cfg.folders) { this._runtime(f.id).undo = true; this._noteUndo(f); }
       this.log.info('Drive sync: Drive undid the changes of this PC – the files come back from Drive');
     }
     this._emit(true);
@@ -636,6 +644,16 @@ class DriveSync extends EventEmitter {
       this._retry = 0;
       this.syncAll({ full: true });
     }
+  }
+
+  /** "Rückgängig machen" is to be done in this folder, also after a restart. */
+  async _noteUndo(f) {
+    try {
+      const st = await this._state(f);
+      if (!this._runtime(f.id).undo) return; // done meanwhile
+      st.undo = true;
+      await this._writeState(f.id);
+    } catch (err) { this.log.warn(`Drive sync state not written: ${err.code || err.message}`); }
   }
 
   /** A write was refused because Drive stopped this device (423 device_locked). */
@@ -856,8 +874,13 @@ class DriveSync extends EventEmitter {
     return path.join(this.dir, `${id}.json`);
   }
 
-  async _state(f) {
-    if (this._states.has(f.id)) return this._states.get(f.id);
+  _state(f) {
+    if (this._states.has(f.id)) return Promise.resolve(this._states.get(f.id));
+    if (!this._loading.has(f.id)) this._loading.set(f.id, this._readState(f).finally(() => this._loading.delete(f.id)));
+    return this._loading.get(f.id);
+  }
+
+  async _readState(f) {
     let st = null;
     if (this.dir) {
       try {
@@ -871,14 +894,24 @@ class DriveSync extends EventEmitter {
     return st;
   }
 
-  async _writeState(id) {
-    const st = this._states.get(id);
-    if (!st || !this.dir) return;
-    await fs.promises.mkdir(this.dir, { recursive: true });
-    const file = this._statePath(id);
-    const tmp = `${file}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    await fs.promises.writeFile(tmp, JSON.stringify(st));
-    await fs.promises.rename(tmp, file);
+  _writeState(id) {
+    const write = async () => {
+      const st = this._states.get(id);
+      if (!st || !this.dir) return;
+      await fs.promises.mkdir(this.dir, { recursive: true });
+      const file = this._statePath(id);
+      const tmp = `${file}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      try {
+        await fs.promises.writeFile(tmp, JSON.stringify(st));
+        await fs.promises.rename(tmp, file);
+      } catch (err) {
+        await fs.promises.rm(tmp, { force: true }).catch(() => {});
+        throw err;
+      }
+    };
+    const run = (this._writes.get(id) || Promise.resolve()).then(write);
+    this._writes.set(id, run.catch(() => {}));
+    return run;
   }
 
   // ── A run ────────────────────────────────────────────────
@@ -919,7 +952,7 @@ class DriveSync extends EventEmitter {
       ctx.geo = typeof this.api.geoAllowed === 'function' ? await this.api.geoAllowed().catch(() => false) : false;
       await this._ensureTarget(ctx);
       const touched = await this._pullRemote(ctx);
-      if (q.remote && !q.full && !touched && !rt.dirty && rt.watching && st.base && Object.keys(st.base).length) {
+      if (q.remote && !q.full && !touched && !rt.dirty && rt.watching && !rt.undo && !st.undo && !Object.keys(st.owed).length && st.base && Object.keys(st.base).length) {
         rt.state = 'idle';
         rt.reason = null;
         return;
@@ -973,6 +1006,25 @@ class DriveSync extends EventEmitter {
     let st;
     try { st = await fs.promises.stat(ctx.root); } catch { st = null; }
     if (!st || !st.isDirectory()) throw new DriveError('folder missing', { code: 'folder_missing' });
+    ctx.place = await placeOf(ctx.root);
+  }
+
+  /** The folder went away during the run (a disk unplugged, renamed): nothing is made in its place. */
+  async _stillThere(ctx) {
+    const s = await this._stat(ctx.root);
+    if (!s || !s.isDirectory()) throw new DriveError('folder missing', { code: 'folder_missing' });
+  }
+
+  /** Is `rel` really not on this PC? Not sure (no access, the disk is away) is no. */
+  async _gone(ctx, rel) {
+    try {
+      await fs.promises.lstat(this._abs(ctx, rel));
+      return false;
+    } catch (err) {
+      if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') return false;
+    }
+    await this._stillThere(ctx);
+    return true;
   }
 
   async _me(ctx) {
@@ -1173,6 +1225,8 @@ class DriveSync extends EventEmitter {
     const settings = this._cfg.settings;
     const out = new Map();
     const unreadable = [];
+    const left = new Set(); // here, but left out
+    const unsure = [];      // here, but not looked at: they (and what is below) stay as they are on both sides
     let skipped = 0;
     let bytes = 0;
     let files = 0;
@@ -1187,69 +1241,140 @@ class DriveSync extends EventEmitter {
       }
       for (const e of entries) {
         const r = S.joinRel(rel, e.name.normalize('NFC'));
-        if (e.isSymbolicLink()) continue;
+        if (e.isSymbolicLink()) { unsure.push(S.keyOf(r)); continue; }
         if (e.isDirectory()) {
           if (S.excluded(r, { dir: true }, settings)) { skipped++; continue; }
           out.set(S.keyOf(r), { path: r, dir: true, size: 0, mtime: 0 });
           await walk(path.join(abs, e.name), r);
         } else if (e.isFile()) {
           let s;
-          try { s = await fs.promises.stat(path.join(abs, e.name)); } catch { continue; }
+          try { s = await fs.promises.stat(path.join(abs, e.name)); } catch { unsure.push(S.keyOf(r)); rt.dirty = true; continue; }
           const why = S.excluded(r, { dir: false, size: s.size }, settings) || (s.size === 0 && !ctx.emptyOk ? 'empty' : null);
-          if (why) { if (why !== 'temp') skipped++; continue; }
+          if (why) { left.add(S.keyOf(r)); if (why !== 'temp') skipped++; continue; }
           files++;
           bytes += s.size;
           out.set(S.keyOf(r), { path: r, dir: false, size: s.size, mtime: Math.floor(s.mtimeMs) });
-        }
+        } else unsure.push(S.keyOf(r));
       }
     };
     await walk(root, '');
+    await this._stillThere(ctx);
     rt.skipped = skipped;
     rt.files = files;
     rt.bytes = bytes;
-    return { local: out, unreadable };
+    return { local: out, unread: { dirs: unreadable, unsure, left } };
   }
 
-  /** The views the planner sees: what is left out goes from all three (it stays as it is on both sides). */
-  _views(ctx, local, unreadable) {
-    const settings = this._cfg.settings;
+  /**
+   * The list of what is still to fetch, compared with both sides: a file that moved in Drive is fetched to its new place,
+   * one that is gone there or here already goes off the list.
+   */
+  _settleOwed(ctx, local, remote, unread) {
     const { st } = ctx;
+    if (!Object.keys(st.owed).length) return;
+    const at = new Map();
+    for (const [k, r] of remote) at.set(r.nodeId, k);
+    const unsure = (k) => unread.dirs.some((u) => S.under(k, u)) || unread.unsure.some((u) => S.under(k, u));
+    const next = {};
+    for (const [k, o] of Object.entries(st.owed)) {
+      const key = at.has(o.nodeId) ? at.get(o.nodeId) : k;
+      const r = remote.get(key);
+      if (!r || r.dir !== o.dir) {
+        if (o.undo) this._holdBack(ctx, local, S.keyOf(o.pc));
+        continue;
+      }
+      if (!o.undo && local.has(key) && !unsure(key)) continue;
+      // another file of the same name in Drive now
+      if (r.nodeId !== o.nodeId) Object.assign(o, { nodeId: r.nodeId, rev: r.rev, size: r.size, mtime: r.mtime, sha256: r.sha256 });
+      o.path = r.path;
+      next[key] = o;
+    }
+    st.owed = next;
+  }
+
+  /** The PC's file that has nothing in Drive after "Rückgängig machen": not uploaded while unchanged. */
+  _holdBack(ctx, local, key) {
+    const l = local.get(key);
+    if (!l || l.dir) return;
+    ctx.st.quarantine[key] = { size: l.size, mtime: l.mtime };
+    delete ctx.st.base[key];
+  }
+
+  /**
+   * The views the planner sees: what is left out goes from all three (it stays as it is on both sides), and what this PC
+   * could not look at or still has to get back after "Rückgängig machen". keep: those of them both sides had; owed: what
+   * is to be fetched.
+   */
+  _views(ctx, local, unread) {
+    const settings = this._cfg.settings;
+    const { st, f } = ctx;
+    const all = S.remoteByPath(st.tree, st.rootId);
+    this._settleOwed(ctx, local, all, unread);
+    const back = new Set();
+    for (const [k, o] of Object.entries(st.owed)) if (o.undo) { back.add(k); back.add(S.keyOf(o.pc)); }
+    const out = (k) => unread.left.has(k) || back.has(k) || unread.unsure.some((u) => S.under(k, u));
+    const big = new Set(); // in Drive, but left out now
+    const remote = new Map();
+    for (const [k, r] of all) {
+      if (S.excluded(r.path, { dir: r.dir, size: r.size }, settings) || (!r.dir && !r.size && !ctx.emptyOk)) {
+        if (f.mode === 'sync' && st.base[k]) big.add(k);
+        continue;
+      }
+      if (!out(k)) remote.set(k, r);
+    }
     const base = {};
+    const keep = [...back];
     for (const [k, e] of Object.entries(st.base)) {
       if (S.excluded(e.path, { dir: e.dir, size: e.size }, settings)) continue;
+      if (out(k) || big.has(k)) { keep.push(k); continue; }
       // a folder the PC could not read: its files count as unchanged
-      if (unreadable.some((u) => S.under(k, u))) { if (!local.has(k)) local.set(k, { path: e.path, dir: e.dir, size: e.size, mtime: e.mtime }); }
+      if (unread.dirs.some((u) => S.under(k, u))) { if (!local.has(k)) local.set(k, { path: e.path, dir: e.dir, size: e.size, mtime: e.mtime }); }
       base[k] = e;
     }
-    const remote = new Map();
-    for (const [k, r] of S.remoteByPath(st.tree, st.rootId)) {
-      if (S.excluded(r.path, { dir: r.dir, size: r.size }, settings) || (!r.dir && !r.size && !ctx.emptyOk)) continue;
-      remote.set(k, r);
-    }
     // held back after "Rückgängig machen" (not uploaded while unchanged)
-    const view = new Map(local);
+    const view = new Map();
+    for (const [k, l] of local) if (!out(k) && !big.has(k)) view.set(k, l);
     for (const [k, q] of Object.entries(st.quarantine || {})) {
-      const l = view.get(k);
+      const l = local.get(k);
       if (!l || l.dir || l.size !== q.size || l.mtime !== q.mtime || st.base[k]) { delete st.quarantine[k]; continue; }
       view.delete(k);
     }
     ctx.rt.held = Object.keys(st.quarantine || {}).length;
-    return { base, local: view, remote };
+    return { base, local: view, remote, keep, owed: Object.keys(st.owed).filter((k) => !st.owed[k].undo) };
+  }
+
+  /** What is to come back from Drive is not going to be deleted there: a delete it waits for is called off. */
+  async _callOff(ctx) {
+    const { st } = ctx;
+    const owed = Object.keys(st.owed);
+    if (!owed.length) return;
+    for (const [k, p] of Object.entries(st.pending)) {
+      if (!owed.some((x) => S.under(x, k))) continue;
+      if (p.server && p.nodeId) {
+        try { await this.api.unmark(p.nodeId); } catch (err) { if (!(err && err.status === 404)) throw err; }
+      }
+      delete st.pending[k];
+    }
   }
 
   async _reconcile(ctx) {
     const { f, st, rt } = ctx;
-    let { local, unreadable } = await this._scanLocal(ctx);
+    let { local, unread } = await this._scanLocal(ctx);
     // after "Rückgängig machen" (Drive 1.6 'guard'): the files come back from Drive first
-    if (rt.undo) {
-      rt.undo = false;
-      await this._restoreAfterUndo(ctx, local);
-      ({ local, unreadable } = await this._scanLocal(ctx));
+    if (rt.undo || st.undo) await this._listUndo(ctx, local);
+    if (Object.values(st.owed).some((o) => o.undo)) {
+      this._settleOwed(ctx, local, S.remoteByPath(st.tree, st.rootId), unread);
+      await this._callOff(ctx);
+      await this._fetchUndo(ctx);
+      ({ local, unread } = await this._scanLocal(ctx));
     }
     // Moves first (as moves: nothing is uploaded or downloaded again)
     for (let round = 0; round < 50; round++) {
-      const v = this._views(ctx, local, unreadable);
-      const moves = S.planMoves({ base: v.base, local: v.local, remote: v.remote, mode: f.mode });
+      const v = this._views(ctx, local, unread);
+      // what is still to be fetched was not moved
+      const known = { ...v.base };
+      for (const k of v.owed) delete known[k];
+      const moves = S.planMoves({ base: known, local: v.local, remote: v.remote, mode: f.mode });
       if (!moves.length) break;
       let moved = false;
       for (const m of moves) {
@@ -1261,10 +1386,11 @@ class DriveSync extends EventEmitter {
       if (!moved) break;
     }
 
-    const v = this._views(ctx, local, unreadable);
+    const v = this._views(ctx, local, unread);
+    await this._callOff(ctx);
     // after a time travel ("Nur sichern"): the PC's files go up again where Drive has another one now
     const reassert = f.mode === 'backup' && st.reassert === true;
-    const p = S.plan({ mode: f.mode, base: v.base, local: v.local, remote: v.remote, restoreDeleted: rt.restore, reassert });
+    const p = S.plan({ mode: f.mode, base: v.base, local: v.local, remote: v.remote, restoreDeleted: rt.restore, reassert, owed: v.owed, keep: v.keep });
     let actions = p.actions;
     const isDelete = (a) => a.op === 'trashRemote' || (a.op === 'pendingDelete' && !st.pending[a.key]);
     const deletes = actions.filter(isDelete).reduce((n, a) => n + (a.files || 0), 0);
@@ -1276,15 +1402,21 @@ class DriveSync extends EventEmitter {
     // a time travel of this person (Drive 1.7) moved many files into Drive's trash: no question for that run
     const tt = rt.timeTravel && ctx.started >= rt.timeTravel && this.now() - rt.timeTravel < 30 * 60 * 1000;
     if (rt.timeTravel && ctx.started >= rt.timeTravel) rt.timeTravel = 0;
-    if (!rt.allowDeletes && !rt.restore && (massPc || (massDrive && !tt))) {
+    // another folder in its place (another disk under the same letter, a new one of the same name): asked however few
+    const other = deletes > 0 && !!st.place && !!ctx.place && st.place !== ctx.place;
+    if (!rt.allowDeletes && !rt.restore && (massPc || other || (massDrive && !tt))) {
       actions = actions.filter((a) => !isDelete(a) && a.op !== 'deleteLocal');
-      rt.confirm = massDrive && !massPc ? { count: driveDeletes, total: p.files, from: 'drive' } : { count: deletes, total: p.files, from: 'pc' };
+      rt.confirm = massDrive && !massPc && !other ? { count: driveDeletes, total: p.files, from: 'drive' } : { count: deletes, total: p.files, from: 'pc' };
       this.log.info(`Drive sync: ${rt.confirm.count} of ${p.files} files deleted ${rt.confirm.from === 'drive' ? 'in Drive' : 'on this PC'} at once — waiting for the person`);
     } else {
       rt.confirm = null;
+      if (ctx.place) st.place = ctx.place;
     }
     rt.allowDeletes = false;
-    rt.restore = false;
+    if (rt.restore) {
+      rt.restore = false;
+      await this._noteRestore(ctx, v, actions);
+    }
 
     // Ransomware: many existing files changed into encrypted-looking content (or renamed to a
     // ransomware extension) → nothing of this run goes to Drive; the person decides.
@@ -1302,14 +1434,24 @@ class DriveSync extends EventEmitter {
     rt.suspect = null;
     rt.allowSuspect = false;
 
+    // small files first: where the free space is short, it is the smallest one that is tried
+    const loaded = actions.filter(isLoad).sort((a, b) => (a.size || 0) - (b.size || 0));
+    actions = actions.map((a) => (isLoad(a) ? loaded.shift() : a));
+
     const transfers = actions.filter((a) => a.op === 'upload' || a.op === 'download' || a.op === 'merge');
     rt.total = transfers.length;
     rt.done = 0;
     rt.reason = transfers.length ? 'transfer' : null;
     this._emit();
+    // a new file that did not go up may be one of those that went, under another name: these stay in Drive until it is there
+    const unsent = (a) => {
+      const waiting = transfers.filter((u) => u.op === 'upload' && !u.nodeId && !st.base[u.key]).map((u) => v.local.get(u.key)).filter(Boolean);
+      return waiting.length > 0 && Object.entries(v.base).some(([k, b]) => !b.dir && S.under(k, a.key) && waiting.some((l) => l.size === b.size && l.mtime === b.mtime));
+    };
     for (const a of actions) {
       this._check(f);
-      const loads = a.op === 'download' || a.op === 'merge';
+      if ((a.op === 'trashRemote' || a.op === 'pendingDelete') && unsent(a)) { rt.dirty = true; continue; }
+      const loads = isLoad(a);
       if (loads && ctx.full) { rt.done++; continue; }
       const room = loads ? await this._room(ctx, a) : null;
       if (room === 'no') { this._waits(ctx); continue; }
@@ -1318,7 +1460,7 @@ class DriveSync extends EventEmitter {
         if (room === 'try') rt.hintWrong = true; // the drive names less than there is
         if (loads) rt.full = null;
       } catch (err) {
-        if (err instanceof SyncStop || isNetwork(err) || isLocked(err)) throw err;
+        if (err instanceof SyncStop || isNetwork(err) || isLocked(err) || err.code === 'folder_missing') throw err;
         if (loads && isFull(err)) {
           // what goes to Drive still does
           await this._noRoom(ctx, room);
@@ -1346,9 +1488,10 @@ class DriveSync extends EventEmitter {
 
   /** Bytes free where the folder lies, or null (unknown, or a drive that does not answer). */
   async _free(ctx) {
+    if (ctx.mute) return null; // it did not answer before: not asked again in this run
     let timer;
     try {
-      const late = new Promise((r) => { timer = setTimeout(() => r(null), this.timing.statfsMs); });
+      const late = new Promise((r) => { timer = setTimeout(() => { ctx.mute = true; r(null); }, this.timing.statfsMs); });
       const s = await Promise.race([this.statfs(ctx.root), late]);
       const n = s ? Number(s.bavail) * Number(s.bsize) : NaN;
       return Number.isFinite(n) ? n : null;
@@ -1431,58 +1574,141 @@ class DriveSync extends EventEmitter {
   }
 
   /**
-   * After "Rückgängig machen": Drive has the files as they were before. Every file of the last
-   * agreed state that differs on the PC (or is gone there) comes back from Drive; the PC's
-   * differing bytes stay next to it as a conflict copy, held back (not uploaded) like files that
-   * are new on the PC since then. Nothing on the PC is overwritten without a copy.
+   * The answer "Wiederherstellen" is noted before anything is loaded: what comes back from Drive stays on the list until it
+   * is here; what was deleted in Drive counts as new on the PC, so that it goes up again whenever that is.
    */
-  async _restoreAfterUndo(ctx, local) {
+  async _noteRestore(ctx, v, actions) {
     const { st } = ctx;
-    st.quarantine = st.quarantine || {};
+    for (const a of actions) {
+      if (!v.base[a.key]) continue;
+      if ((a.op === 'download' || a.op === 'mkdirLocal') && !v.local.has(a.key)) {
+        st.owed[a.key] = { path: a.path, pc: a.path, dir: a.op === 'mkdirLocal', undo: false, aside: null, nodeId: a.nodeId, rev: a.rev, size: a.size || 0, mtime: a.mtime || null, sha256: a.sha256 || null };
+      } else if ((a.op === 'upload' || a.op === 'mkdirRemote') && !v.remote.has(a.key)) {
+        delete st.base[a.key];
+        delete st.pending[a.key];
+      }
+    }
+    await this._writeState(ctx.f.id);
+    await this._callOff(ctx);
+  }
+
+  /**
+   * After "Rückgängig machen": Drive has the files as they were before. Every file of the last
+   * agreed state that differs on the PC (or is gone there) comes back from Drive, as it is there now — noted first,
+   * whatever ends this run. Files that are new on the PC since then are held back (not uploaded).
+   */
+  async _listUndo(ctx, local) {
+    const { st, rt } = ctx;
     const remote = S.remoteByPath(st.tree, st.rootId);
-    const device = this._cfg.settings.deviceName || S.deviceName(this._host());
-    let back = 0;
     for (const [k, b] of Object.entries(st.base)) {
       if (b.dir) continue;
-      this._check(ctx.f);
       const r = remote.get(k);
       const l = local.get(k);
-      if (!r) {
-        // gone in Drive (a file the incident made, trashed by the undo): the PC's copy is held back
-        if (l && !l.dir) { st.quarantine[k] = { size: l.size, mtime: l.mtime }; delete st.base[k]; }
-        continue;
-      }
+      // gone in Drive (a file the incident made, trashed by the undo): the PC's copy is held back
+      if (!r) { this._holdBack(ctx, local, k); continue; }
       if (r.dir || (l && l.dir)) continue;
-      const lSame = !!l && l.size === b.size && l.mtime === b.mtime;
-      if (lSame && r.nodeId === b.nodeId && r.rev === b.rev) continue;
-      if (l) {
-        const abs = this._abs(ctx, l.path);
-        const sha = await this._hash(ctx, abs, l.size);
-        if (sha && r.sha256 && sha === r.sha256) {
-          this._record(ctx, k, { ...b, path: l.path, size: l.size, mtime: l.mtime, sha256: sha, nodeId: r.nodeId, rev: r.rev });
-          continue;
-        }
-        const crel = S.joinRel(S.parentOf(l.path), S.conflictName(S.baseName(l.path), device, this.now()));
-        if (await this._stat(this._abs(ctx, crel))) continue;
-        await fs.promises.rename(abs, this._abs(ctx, crel));
-        st.quarantine[S.keyOf(crel)] = { size: l.size, mtime: l.mtime };
-        ctx.rt.conflicts++;
-      }
-      try {
-        await this._download(ctx, { key: k, path: r.path, nodeId: r.nodeId, rev: r.rev, size: r.size, mtime: r.mtime, sha256: r.sha256 }, { force: true });
-        back++;
-      } catch (err) {
-        if (err instanceof SyncStop || isNetwork(err) || isLocked(err) || isFull(err)) throw err;
-        this.log.info(`Drive sync: a file did not come back from Drive (${drive.errorCode(err)})`);
-      }
+      if (l && l.size === b.size && l.mtime === b.mtime && r.nodeId === b.nodeId && r.rev === b.rev) continue;
+      st.owed[k] = { path: r.path, pc: l ? l.path : b.path, dir: false, undo: true, aside: null, nodeId: r.nodeId, rev: r.rev, size: r.size, mtime: r.mtime, sha256: r.sha256 };
     }
     // files new on the PC (not in the last agreed state, not in Drive): held back
-    for (const [k, l] of local) {
-      if (l.dir || st.base[k] || remote.has(k)) continue;
-      st.quarantine[k] = { size: l.size, mtime: l.mtime };
+    for (const [k, l] of local) if (!l.dir && !st.base[k] && !remote.has(k)) this._holdBack(ctx, local, k);
+    st.undo = false;
+    try {
+      await this._writeState(ctx.f.id);
+    } catch (err) {
+      st.undo = true;
+      throw err;
     }
-    ctx.rt.held = Object.keys(st.quarantine).length;
-    this.log.info(`Drive sync: ${back} files back from Drive, ${ctx.rt.held} held back`);
+    rt.undo = false;
+    rt.held = Object.keys(st.quarantine).length;
+  }
+
+  /**
+   * Fetches what "Rückgängig machen" still owes this PC: the version of then, also when Drive has a newer one. The PC's
+   * differing bytes stay next to it as a conflict copy, held back like the new files. Nothing on the PC is overwritten
+   * without a copy. What does not work now stays on the list and out of everything else.
+   */
+  async _fetchUndo(ctx) {
+    const { st, rt } = ctx;
+    const device = this._cfg.settings.deviceName || S.deviceName(this._host());
+    const list = Object.entries(st.owed).filter(([, o]) => o.undo).sort(([, a], [, b]) => a.size - b.size);
+    // the names of the copies, noted before the first one is made
+    for (const [, o] of list) {
+      for (const p of new Set([o.pc, o.path])) {
+        const s = await this._stat(this._abs(ctx, p));
+        if (!s || !s.isFile()) continue;
+        if (!o.aside || await this._stat(this._abs(ctx, o.aside))) {
+          let at = this.now();
+          do {
+            o.aside = S.joinRel(S.parentOf(p), S.conflictName(S.baseName(p), device, at));
+            at += 60000;
+          } while (st.quarantine[S.keyOf(o.aside)] || await this._stat(this._abs(ctx, o.aside)));
+        }
+        st.quarantine[S.keyOf(o.aside)] = { size: s.size, mtime: Math.floor(s.mtimeMs) };
+        break;
+      }
+    }
+    await this._writeState(ctx.f.id);
+    let back = 0;
+    for (const [k, o] of list) {
+      this._check(ctx.f);
+      const seen = { room: null };
+      try {
+        if (await this._undoFile(ctx, k, o, seen)) back++;
+        else if (seen.room === 'no') this._waits(ctx);
+      } catch (err) {
+        if (err instanceof SyncStop || isNetwork(err) || isLocked(err) || err.code === 'folder_missing') throw err;
+        if (isFull(err)) { await this._noRoom(ctx, seen.room); this._waits(ctx); continue; }
+        if (SC.isRefusal(err.code)) { rt.blocked++; rt.blockedName = S.baseName(o.path); continue; }
+        rt.failed++;
+        rt.failure = { name: S.baseName(o.path), code: drive.errorCode(err) };
+        this.log.info(`Drive sync: a file did not come back from Drive (${rt.failure.code})`);
+      }
+    }
+    rt.current = null;
+    this.log.info(`Drive sync: ${back} of ${list.length} files back from Drive`);
+  }
+
+  /** One of them → loaded? */
+  async _undoFile(ctx, k, o, seen) {
+    const { st, rt } = ctx;
+    let there = null;
+    for (const p of new Set([o.pc, o.path])) {
+      if (await this._gone(ctx, p)) continue;
+      const abs = this._abs(ctx, p);
+      const s = await fs.promises.lstat(abs);
+      if (!s.isFile()) { delete st.owed[k]; return false; } // a folder or a link of that name now: as any other difference
+      const mtime = Math.floor(s.mtimeMs);
+      const sha = await this._hash(ctx, abs, s.size);
+      if (sha && sha === o.sha256 && p === o.path) {
+        this._record(ctx, k, { ...(st.base[k] || {}), path: p, dir: false, size: s.size, mtime, sha256: sha, nodeId: o.nodeId, rev: o.rev });
+        delete st.owed[k];
+        return false;
+      }
+      there = { abs, size: s.size, mtime };
+      break;
+    }
+    // room first: the PC's file only moves aside for one that fits
+    seen.room = ctx.full ? 'no' : await this._room(ctx, o);
+    if (seen.room === 'no') return false;
+    if (there) {
+      if (!o.aside || !(await this._gone(ctx, o.aside))) throw new DriveError('conflict copy exists', { code: 'exists' });
+      await fs.promises.rename(there.abs, this._abs(ctx, o.aside));
+      st.quarantine[S.keyOf(o.aside)] = { size: there.size, mtime: there.mtime };
+      rt.conflicts++;
+    }
+    const node = st.tree && st.tree[o.nodeId];
+    let version = null;
+    if (node && node.rev !== o.rev) {
+      const v = (await this.api.versions(o.nodeId)).versions.find((x) => x.rev === o.rev);
+      if (v) version = v.id;
+      else Object.assign(o, { rev: node.rev, size: node.size, mtime: node.mtime, sha256: node.sha256 }); // Drive no longer has it
+    }
+    await this._download(ctx, { key: k, path: o.path, nodeId: o.nodeId, rev: o.rev, size: o.size, mtime: o.mtime, sha256: o.sha256 }, { force: true, version });
+    if (seen.room === 'try') rt.hintWrong = true;
+    rt.full = null;
+    if (S.keyOf(o.pc) !== k) delete st.base[S.keyOf(o.pc)];
+    return true;
   }
 
   // ── Actions ──────────────────────────────────────────────
@@ -1529,8 +1755,10 @@ class DriveSync extends EventEmitter {
     switch (a.op) {
       case 'mkdirRemote': return this._mkdirRemote(ctx, a);
       case 'mkdirLocal': {
+        await this._stillThere(ctx);
         await fs.promises.mkdir(this._abs(ctx, a.path), { recursive: true });
         this._record(ctx, a.key, { path: a.path, dir: true, size: 0, mtime: 0, sha256: null, nodeId: a.nodeId, rev: a.rev });
+        delete ctx.st.owed[a.key];
         return undefined;
       }
       case 'record': this._record(ctx, a.key, a.entry); return undefined;
@@ -1552,6 +1780,7 @@ class DriveSync extends EventEmitter {
    */
   async _pendingDelete(ctx, a) {
     if (ctx.st.pending[a.key]) return;
+    if (!(await this._gone(ctx, a.path))) { ctx.rt.dirty = true; return; }
     const p = { at: this.now(), nodeId: a.nodeId, path: a.path, dir: !!a.dir, server: false, deleteAt: null };
     if (ctx.deleteAfter && a.nodeId) {
       const r = await this._markRemote(a.nodeId, S.BACKUP_DELETE_DAYS * DAY / 1000);
@@ -1796,7 +2025,7 @@ class DriveSync extends EventEmitter {
     await this._conflict(ctx, a, { mediaId: up.mediaId, empty: !!up.empty, sha, size: s.size, mtime, parentId, cur, extra });
   }
 
-  async _download(ctx, a, { force = false } = {}) {
+  async _download(ctx, a, { force = false, version = null } = {}) {
     const { st } = ctx;
     const abs = this._abs(ctx, a.path);
     const have = await this._stat(abs);
@@ -1808,9 +2037,10 @@ class DriveSync extends EventEmitter {
     }
     const remote = ctx.st.tree && ctx.st.tree[a.nodeId];
     if (remote && remote.blocked) throw new DriveError('blocked by the virus scan', { status: 423, code: remote.blocked });
+    await this._stillThere(ctx);
     await fs.promises.mkdir(path.dirname(abs), { recursive: true });
     const name = S.baseName(a.path);
-    const c = await this.api.content(a.nodeId);
+    const c = await this.api.content(a.nodeId, version);
     const tmp = path.join(path.dirname(abs), `.${crypto.randomBytes(5).toString('hex')}${S.DOWNLOAD_SUFFIX}`);
     ctx.rt.reason = 'transfer';
     ctx.rt.current = { name, sent: 0, total: a.size || null };
@@ -1829,6 +2059,7 @@ class DriveSync extends EventEmitter {
     const s = await fs.promises.stat(abs);
     const ent = s.size > 0 ? await G.fileEntropy(abs) : null;
     this._record(ctx, a.key, { path: a.path, dir: false, size: s.size, mtime: Math.floor(s.mtimeMs), sha256: a.sha256 || null, nodeId: a.nodeId, rev: a.rev, ent });
+    delete st.owed[a.key];
   }
 
   async _deleteLocal(ctx, a) {
@@ -1843,6 +2074,7 @@ class DriveSync extends EventEmitter {
   }
 
   async _trashRemote(ctx, a) {
+    if (!(await this._gone(ctx, a.path))) { ctx.rt.dirty = true; return; } // back since the scan, or not to be seen now
     try {
       await this.api.trash(a.nodeId);
     } catch (err) {
@@ -1917,7 +2149,7 @@ class DriveSync extends EventEmitter {
       const p = st.pending[k];
       if (!p) continue;
       const b = st.base[k];
-      if (!b || await this._stat(this._abs(ctx, b.path))) {
+      if (!b || !(await this._gone(ctx, b.path))) {
         // back on the PC: Drive calls its delete off (a new version did that already)
         if (b && p.server && p.nodeId && !(ctx.uploaded && ctx.uploaded.has(k))) {
           this._check(f);
@@ -1961,7 +2193,7 @@ class DriveSync extends EventEmitter {
 }
 
 function freshState(scope) {
-  return { v: 1, scope: scope || null, rootId: null, cursor: null, tree: null, base: {}, pending: {}, quarantine: {}, lastSyncAt: null, reassert: false };
+  return { v: 1, scope: scope || null, rootId: null, cursor: null, tree: null, base: {}, pending: {}, quarantine: {}, owed: {}, undo: false, place: null, lastSyncAt: null, reassert: false };
 }
 
 const entOf = (v) => (Number.isFinite(v) && v >= 0 && v <= 8 ? v : null);
@@ -1974,6 +2206,8 @@ function parseState(raw) {
   st.cursor = drive.count(raw.cursor);
   st.lastSyncAt = drive.msOf(raw.lastSyncAt);
   st.reassert = raw.reassert === true;
+  st.undo = raw.undo === true;
+  st.place = typeof raw.place === 'string' && /^\d{1,20}:\d{1,20}$/.test(raw.place) ? raw.place : null;
   if (raw.tree && typeof raw.tree === 'object') {
     st.tree = {};
     for (const [id, n] of Object.entries(raw.tree)) {
@@ -1990,8 +2224,22 @@ function parseState(raw) {
   for (const [k, q] of Object.entries(raw.quarantine && typeof raw.quarantine === 'object' ? raw.quarantine : {})) {
     if (q && drive.count(q.size) !== null && drive.count(q.mtime) !== null && k.length <= 4096) st.quarantine[k] = { size: q.size, mtime: q.mtime };
   }
+  for (const [k, o] of Object.entries(raw.owed && typeof raw.owed === 'object' ? raw.owed : {})) {
+    if (!o || typeof o.path !== 'string' || S.keyOf(o.path) !== k || !drive.posId(o.nodeId)) continue;
+    st.owed[k] = { path: o.path, pc: typeof o.pc === 'string' ? o.pc : o.path, dir: o.dir === true, undo: o.undo === true, aside: typeof o.aside === 'string' ? o.aside : null,
+      nodeId: o.nodeId, rev: drive.count(o.rev) || 0, size: drive.count(o.size) || 0, mtime: drive.msOf(o.mtime), sha256: drive.sha256Of(o.sha256) };
+  }
   if (!st.rootId) { st.tree = null; st.cursor = null; }
   return st;
+}
+
+/** Which folder on which disk this is ('<disk>:<number>'), or null where the disk does not say (or not the same twice). */
+async function placeOf(dir) {
+  const ask = async () => { const s = await fs.promises.stat(dir, { bigint: true }); return s.ino > 0n && s.dev >= 0n ? `${s.dev}:${s.ino}` : null; };
+  try {
+    const a = await ask();
+    return a && a === await ask() ? a : null;
+  } catch { return null; }
 }
 
 /** The keys of `map` below `fromKey` rewritten to below `toPath`. */

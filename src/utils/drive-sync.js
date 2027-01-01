@@ -520,6 +520,9 @@ const ORDER = { mkdirRemote: 0, mkdirLocal: 0, record: 1, upload: 2, merge: 2, d
  * @param {Map} o.local
  * @param {Map} o.remote
  * @param {boolean} [o.restoreDeleted] - files deleted on the PC come back from Drive (the answer "Wiederherstellen")
+ * @param {string[]} [o.owed] - files and folders that are still to come back from Drive: never deleted on the PC
+ * @param {string[]} [o.keep] - keys that take no part in this run (left out of the maps): a folder above them is not
+ *   deleted as a whole
  * @param {boolean} [o.reassert] - backup after a time travel (Drive 1.7): a file changed in Drive only goes up
  *   again from the PC (upload { …, sha256, reassert }) instead of only being recorded
  * @returns {{ actions: object[], deletes: number, driveDeletes: number, files: number }}
@@ -533,8 +536,10 @@ const ORDER = { mkdirRemote: 0, mkdirLocal: 0, record: 1, upload: 2, merge: 2, d
  *   · pendingDelete { key, path, nodeId, dir, files } (backup: in Drive after 30 days) · deleteLocal { key, path, dir }
  *   · record { key, entry } · forget { key }
  */
-function plan({ mode, base, local, remote, restoreDeleted = false, reassert = false }) {
+function plan({ mode, base, local, remote, restoreDeleted = false, reassert = false, owed = [], keep = [] }) {
   const actions = [];
+  const toFetch = new Set(owed);
+  const holds = (k) => owed.some((x) => under(x, k)) || keep.some((x) => under(x, k));
   const done = new Set();         // keys handled (a whole folder handled at once)
   const keys = new Set([...Object.keys(base), ...local.keys(), ...remote.keys()]);
   const sorted = [...keys].sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : a > b ? 1 : 0));
@@ -571,6 +576,7 @@ function plan({ mode, base, local, remote, restoreDeleted = false, reassert = fa
         if (!b || backup) { actions.push({ op: 'mkdirRemote', key: k, path: l.path }); continue; }
         // gone in Drive: the PC lets it go too, unless something below changed on the PC
         const changed = below(local, k).some((x) => lChanged(x));
+        if (!changed && !restoreDeleted && holds(k)) continue; // something in it takes no part: the files one by one
         if (!changed && !restoreDeleted) {
           const n = below(local, k).filter((x) => !local.get(x).dir).length;
           driveDeletes += n;
@@ -582,6 +588,7 @@ function plan({ mode, base, local, remote, restoreDeleted = false, reassert = fa
         continue;
       }
       if (!l && r) {
+        if (holds(k)) { actions.push({ op: 'mkdirLocal', key: k, path: r.path, nodeId: r.nodeId, rev: r.rev }); continue; }
         if (!b) {
           if (backup) continue; // what is in Drive only stays there
           actions.push({ op: 'mkdirLocal', key: k, path: r.path, nodeId: r.nodeId, rev: r.rev });
@@ -631,11 +638,11 @@ function plan({ mode, base, local, remote, restoreDeleted = false, reassert = fa
       continue;
     }
     if (!l && r) {
-      if (!b) {
+      if (!b && !toFetch.has(k)) {
         if (!backup) actions.push({ op: 'download', key: k, path: r.path, nodeId: r.nodeId, rev: r.rev, size: r.size, mtime: r.mtime, sha256: r.sha256 });
         continue;
       }
-      if (restoreDeleted || (rChanged(k) && !backup)) {
+      if (restoreDeleted || toFetch.has(k) || (rChanged(k) && !backup)) {
         actions.push({ op: 'download', key: k, path: r.path, nodeId: r.nodeId, rev: r.rev, size: r.size, mtime: r.mtime, sha256: r.sha256 });
         continue;
       }
