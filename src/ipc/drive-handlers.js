@@ -175,7 +175,7 @@
  */
 
 const SC = require('../utils/scan');
-const { memoryIdOf } = require('../utils/drive');
+const { memoryIdOf, areaIdOf } = require('../utils/drive');
 
 const DRIVE_EVENTS = {
   state: 'drive:state',
@@ -576,7 +576,7 @@ function registerDriveHandlers(handle, { drive: s, sync = null, maps = null, str
       return isFolderId(a.id) ? sync.sync(a.id, { full: true, byHand: true }) : invalid();
     }));
     handle('drive:sync:deletes', wrap(async (a) => (isFolderId(a.id) && (a.decision === 'apply' || a.decision === 'restore') ? sync.confirmDeletes(a.id, a.decision, { both: a.both === true, sum: typeof a.sum === 'string' ? a.sum : null }) : invalid())));
-    handle('drive:sync:continue', wrap(async (a) => (isFolderId(a.id) && (a.area === undefined || a.area === null || drive.areaIdOf(a.area)) ? sync.continueFolder(a.id, { area: a.area || null }) : invalid())));
+    handle('drive:sync:continue', wrap(async (a) => (isFolderId(a.id) && (a.area === undefined || a.area === null || areaIdOf(a.area)) ? sync.continueFolder(a.id, { area: a.area || null }) : invalid())));
     handle('drive:sync:open', wrap(async (a) => (isFolderId(a.id) ? sync.openFolder(a.id) : invalid())));
     handle('drive:sync:suspect', wrap(async (a) => (isFolderId(a.id) && (a.decision === 'upload' || a.decision === 'keep') ? sync.confirmSuspect(a.id, a.decision) : invalid())));
   }

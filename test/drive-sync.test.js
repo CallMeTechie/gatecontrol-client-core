@@ -1310,6 +1310,7 @@ describe('drive:sync:* IPC', () => {
       syncAll: () => { calls.push(['runAll']); return { ok: true }; },
       confirmDeletes: (id, d) => { calls.push(['deletes', id, d]); return { ok: true }; },
       openFolder: async (id) => { calls.push(['open', id]); return { ok: true }; },
+      continueFolder: async (id, o) => { calls.push(['continue', id, o]); return { ok: true }; },
     });
     const win = { isDestroyed: () => false, webContents: { send: (ch, p) => sent.push([ch, p]) } };
     registerDriveHandlers((ch, fn) => { handlers[ch] = fn; }, { drive: fake, sync: syncFake, getMainWindow: () => win, log });
@@ -1327,6 +1328,9 @@ describe('drive:sync:* IPC', () => {
     await handlers['drive:sync:home'](null, { on: true });
     await handlers['drive:sync:run'](null, { id });
     await handlers['drive:sync:run'](null, {});
+    for (const area of [undefined, 'family:1']) assert.equal((await handlers['drive:sync:continue'](null, { id, area })).ok, true);
+    assert.equal((await handlers['drive:sync:continue'](null, { id, area: '../x' })).code, 'invalid');
+    assert.deepEqual(calls.splice(-2), [['continue', id, { area: null }], ['continue', id, { area: 'family:1' }]]);
     assert.equal((await handlers['drive:sync:deletes'](null, { id, decision: 'all' })).code, 'invalid');
     await handlers['drive:sync:deletes'](null, { id, decision: 'restore' });
     await handlers['drive:sync:open'](null, { id });
