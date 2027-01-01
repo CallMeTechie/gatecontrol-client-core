@@ -582,7 +582,8 @@ stays readable with its own master password, also after a restart. Is the accoun
 `GET sync` names the vaults that ended for this person (`ended: [{ id, created, at }]`, plugin 1.8.2: deleted, or no member any
 more). Those go from the copy; changes never sent stay until the person has seen them (only these, nothing else of the
 vault). It counts only for the very vault known here: the same `created`, seen with a key known here (`sure` in
-the copy). Another vault under a known id is left out. A vault missing **without** that (a backup from before it was made) stays: `lost` in the copy,
+the copy). Another vault under a known id is left out. Limit: a copy that never saw the
+time a vault was made (`created`) cannot tell the two apart by it. A vault missing **without** that (a backup from before it was made) stays: `lost` in the copy,
 `vaults()[].lost` = `{ ended, unsent, taking }`, its entries readable, not writable. Is it listed again, it goes back to
 its place and is compared (`back`).
 

@@ -319,6 +319,27 @@ describe('Vault: a vault that ended for the person', () => {
     }
   });
 
+  it('another vault under the same id with the very key, the time of the first one seen only while locked: the copy stays', async () => {
+    const { srv, marc, fam } = await lostFamily();
+    const old = structuredClone(srv.vaults.get(fam));
+    // a copy from before the server named the time, then synced once while locked
+    marc._state = { ...marc._state, sure: [], vaults: marc._state.vaults.map((v) => ({ ...v, created: null })) };
+    await marc.flush();
+    marc.lock();
+    await marc.sync();
+    assert.ok(marc._state.vaults.find((v) => v.id === fam).created);
+    const second = { ...old, created: '2027-02-02T00:00:00.000Z' };
+    srv.vaults.set(fam, second);
+    for (const [id, i] of srv.items) if (i.vaultId === fam) srv.items.delete(id);
+    srv.epoch = 'b';
+    await marc.unlock({ password: PW });
+    for (let i = 0; i < 2; i++) await marc.sync();
+    srv.vaults.delete(fam);
+    srv.ended.set(3, new Map([[fam, second.created]]));
+    for (let i = 0; i < 2; i++) await marc.sync();
+    assert.deepEqual([(await view(marc, fam)).lost, await passwords(marc, fam)], [{ ended: false, unsent: 2, taking: false }, ALL]);
+  });
+
   it('a vault never seen with a key known here: an end is not believed, a person decides', async () => {
     const { srv, marc, fam } = await lostFamily();
     const c = marc._state;

@@ -290,11 +290,11 @@ const vaultMark = (v) => `${v.id}|${v.created}`;
  * or revision) never replaces a newer one.
  */
 function mergePage(state, page, nowMs) {
-  // another vault under an id known here (an id can be used again): not that one, left out
+  // another vault under an id known here (an id can be used again): not that one, left out, also when its key was not seen yet
   // (the personal vault is made again with the account, restoreAccount(); it keeps its key anyway)
   const sure = state.sure || [];
   const known = [...state.vaults, ...(state.lost || []).map((l) => l.vault)];
-  const other = new Set(page.vaults.filter((v) => v.created && known.some((k) => k.kind !== 'personal' && k.id === v.id && k.created && k.created !== v.created && sure.includes(vaultMark(k)))).map((v) => v.id));
+  const other = new Set(page.vaults.filter((v) => v.created && known.some((k) => k.kind !== 'personal' && k.id === v.id && k.created && k.created !== v.created)).map((v) => v.id));
   if (other.size) page = { ...page, vaults: page.vaults.filter((v) => !other.has(v.id)), items: page.items.filter((i) => !other.has(i.vaultId)) };
   const vaultIds = new Set(page.vaults.map((v) => v.id));
   const had = new Set(state.vaults.map((v) => v.id));
