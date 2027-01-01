@@ -24,10 +24,12 @@
  * ph-<id>.bin).
  */
 
+const { AsyncLocalStorage } = require('async_hooks');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { removeBelow, removeMany } = require('../utils/remove-tree');
+const { MessengerError } = require('./messenger-api');
 
 const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 const MIN_ITEMS = 200;
@@ -72,7 +74,11 @@ class MailCache {
     this._pimDirty = false;
     this._photos = new Map();    // card id → { mime, data } (base64) read this session
     this._dirtyPhotos = new Set();
-    this._clearing = null;       // { done } while clear() removes the files
+    this._clearing = null;       // { done } while clear() removes the files where they are
+    this._aside = new Set();     // folders on their way out (clear)
+    this._clears = 0;
+    this._who = {};              // another one after setScope() and clear()
+    this._asked = new AsyncLocalStorage();
   }
 
   _disk() {
@@ -88,12 +94,29 @@ class MailCache {
     return base && this._scope ? path.join(base, crypto.createHash('sha256').update(this._scope).digest('hex').slice(0, 16)) : null;
   }
 
+  /**
+   * What `fn` asks for and keeps belongs to the account of now. When that has changed (or the cache was cleared) before an
+   * answer arrives, it is not kept, and the cache of the other account is not read: { code: 'server_changed' }.
+   */
+  run(fn) { return this._asked.run(this._who, fn); }
+
+  /** Inside of run(): has the account changed since? */
+  get stale() { const who = this._asked.getStore(); return !!who && who !== this._who; }
+
+  _now() {
+    if (this.stale) this._still(null);
+    return this._who;
+  }
+
+  _still(who) { if (who !== this._who) throw new MessengerError('server changed', { code: 'server_changed' }); }
+
   /** Server + token: another one starts another cache (the old one stays until clear()). */
   setScope(scope) {
     const s = typeof scope === 'string' && scope ? scope : null;
     if (s === this._scope) return;
     this.flush().catch(() => {});
     this._scope = s;
+    this._who = {};
     this._index = null;
     this._messages.clear();
     this._loading = null;
@@ -114,21 +137,26 @@ class MailCache {
   }
 
   async _load() {
+    const who = this._now();
     if (this._index) return this._index;
     if (!this._loading) {
       this._loading = (async () => {
         let idx = null;
         await this._cleared();
+        this._still(who);
         const dir = this._disk() ? this._folder() : null;
         if (dir) {
           try { idx = await this._read(path.join(dir, 'index.bin')); } catch { idx = null; }
         }
+        this._still(who);
         const ok = idx && typeof idx === 'object' && idx.lists && idx.messages;
         this._index = ok ? idx : { me: null, folders: null, lists: {}, messages: {} };
         return this._index;
       })();
     }
-    return this._loading;
+    const index = await this._loading;
+    this._still(who);
+    return index;
   }
 
   _touch(messageId = null) {
@@ -153,17 +181,21 @@ class MailCache {
     const dir = this._folder();
     if (!dir) return;
     this._dirty = false;
-    const ids = [...this._dirtyMessages];
+    // taken now: another account may be there while this is written
+    const index = this._index;
+    const all = [...this._dirtyMessages].map((id) => [id, this._messages.get(id)]);
     this._dirtyMessages.clear();
+    const clears = this._clears;
     try {
       await fs.promises.mkdir(dir, { recursive: true });
-      for (const id of ids) {
-        const m = this._messages.get(id);
+      for (const [id, m] of all) {
+        if (clears !== this._clears) return;
         const file = path.join(dir, `m-${id}.bin`);
         if (m) await this._write(file, m);
         else await fs.promises.rm(file, { force: true });
       }
-      await this._write(path.join(dir, 'index.bin'), this._index);
+      if (clears !== this._clears) return;
+      await this._write(path.join(dir, 'index.bin'), index);
     } catch (err) {
       this.log.warn(`Mail cache not written: ${err.code || err.message}`);
     }
@@ -221,6 +253,7 @@ class MailCache {
 
   /** Changes summaries in every cached list (and cached mails): fn(summary) → new summary | null (drop it). */
   async patch(ids, fn) {
+    const who = this._now();
     const idx = await this._load();
     const set = new Set(ids);
     for (const l of Object.values(idx.lists)) {
@@ -228,6 +261,7 @@ class MailCache {
     }
     for (const id of set) {
       const m = await this.getMessage(id);
+      this._still(who);
       if (!m) continue;
       const next = fn(m);
       if (next) await this.putMessage({ ...m, ...next });
@@ -238,14 +272,17 @@ class MailCache {
   // ── Mails ────────────────────────────────────────────────
 
   async getMessage(id) {
+    const who = this._now();
     if (this._messages.has(id)) return this._messages.get(id);
     const idx = await this._load();
     if (!idx.messages[id] || !this._disk()) return null;
     try {
       const m = await this._read(path.join(this._folder(), `m-${id}.bin`));
+      this._still(who);
       this._messages.set(id, m);
       return m;
     } catch {
+      this._still(who);
       delete idx.messages[id];
       return null;
     }
@@ -287,21 +324,26 @@ class MailCache {
   // ── Calendar and contacts (Phase 2) ──────────────────────
 
   async _loadPim() {
+    const who = this._now();
     if (this._pim) return this._pim;
     if (!this._pimLoading) {
       this._pimLoading = (async () => {
         let p = null;
         await this._cleared();
+        this._still(who);
         const dir = this._disk() ? this._folder() : null;
         if (dir) {
           try { p = await this._read(path.join(dir, 'pim.bin')); } catch { p = null; }
         }
+        this._still(who);
         this._pim = p && typeof p === 'object' && p.ranges && p.events && p.cardDetails && p.photos ? p : emptyPim();
         if (!this._pim.extra || typeof this._pim.extra !== 'object') this._pim.extra = {};
         return this._pim;
       })();
     }
-    return this._pimLoading;
+    const pim = await this._pimLoading;
+    this._still(who);
+    return pim;
   }
 
   _touchPim(photoId = null) {
@@ -319,13 +361,16 @@ class MailCache {
     const pim = this._pim;
     const photos = [...this._dirtyPhotos].map((id) => [id, pim.photos[id] ? this._photos.get(id) : null]);
     this._dirtyPhotos.clear();
+    const clears = this._clears;
     try {
       await fs.promises.mkdir(dir, { recursive: true });
       for (const [id, ph] of photos) {
+        if (clears !== this._clears) return;
         const file = path.join(dir, `ph-${id}.bin`);
         if (ph) await this._write(file, ph);
         else await fs.promises.rm(file, { force: true });
       }
+      if (clears !== this._clears) return;
       await this._write(path.join(dir, 'pim.bin'), pim);
     } catch (err) {
       this.log.warn(`Mail calendar / contacts cache not written: ${err.code || err.message}`);
@@ -465,6 +510,7 @@ class MailCache {
 
   /** A contact's photo kept for its etag → { mime, data } | null. */
   async getPhoto(id, etag) {
+    const who = this._now();
     const p = await this._loadPim();
     const meta = p.photos[id];
     if (!meta || (etag && meta.etag !== etag)) return null;
@@ -473,9 +519,11 @@ class MailCache {
     if (!this._disk()) return null;
     try {
       const ph = await this._read(path.join(this._folder(), `ph-${id}.bin`));
+      this._still(who);
       this._photos.set(id, ph);
       return ph;
     } catch {
+      this._still(who);
       delete p.photos[id];
       return null;
     }
@@ -524,23 +572,57 @@ class MailCache {
     this._pimDirty = false;
     this._photos.clear();
     this._dirtyPhotos.clear();
+    this._who = {};
+    this._clears += 1;
     const base = this.dir();
     if (!base) return;
+    // aside first: the next account has an empty place at once, and what a crash leaves goes at the next start (sweep)
+    const aside = `${base}.weg-${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      fs.renameSync(base, aside);
+    } catch (err) {
+      if (err.code !== 'ENOENT') await this._clearInPlace(base); // a program holds a file there
+      return;
+    }
+    await this._remove(aside);
+  }
+
+  async _clearInPlace(base) {
     const mine = { done: null };
     this._clearing = mine; // until then nothing is read or written there
-    mine.done = removeMany(base, { ended: () => this._clearing !== mine });
-    await mine.done;
-    if (this._clearing === mine) this._clearing = null;
+    try {
+      mine.done = removeMany(base, { ended: () => this._clearing !== mine });
+      await mine.done;
+    } finally {
+      if (this._clearing === mine) this._clearing = null;
+    }
+  }
+
+  async _remove(aside) {
+    this._aside.add(aside);
+    try { await removeMany(aside, { ended: () => !this._aside.has(aside) }); } finally { this._aside.delete(aside); }
+  }
+
+  /** What an earlier run did not get to remove. */
+  async sweep() {
+    const base = this.dir();
+    if (!base) return;
+    let names = [];
+    try { names = fs.readdirSync(path.dirname(base)); } catch { /* there is none */ }
+    const start = `${path.basename(base)}.weg-`;
+    for (const name of names) if (name.startsWith(start) && /^[0-9a-f]{8}$/.test(name.slice(start.length))) await this._remove(path.join(path.dirname(base), name));
   }
 
   /** The app ends: what clear() has not removed yet goes at once. */
   finishClear() {
-    if (!this._clearing) return;
+    const left = [...this._aside];
+    this._aside.clear();
+    if (this._clearing) left.push(this.dir());
     this._clearing = null;
-    removeBelow(this.dir());
+    for (const dir of left) removeBelow(dir);
   }
 
-  async _cleared() { while (this._clearing) await this._clearing.done; }
+  async _cleared() { while (this._clearing) { try { await this._clearing.done; } catch { /* clear() says it */ } } }
 }
 
 module.exports = MailCache;

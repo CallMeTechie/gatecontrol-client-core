@@ -1,0 +1,10 @@
+cargo:rerun-if-changed=build.rs
+cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800
+Selected RC path: 'llvm-rc'
+RC Output:
+
+------
+RC Error:
+
+------
+cargo:rustc-link-arg=/tmp/claude-0/s/391651434481/scratchpad/h-win-oeffnen/kern2/vpn-service/target/x86_64-pc-windows-msvc/debug/build/gc-vpn-service/b79f2123ffbc117f/out/main_res.res

@@ -73,11 +73,13 @@ function explorerShell(shell, { platform = process.platform, log = null, onError
   const said = (what, err) => log?.warn(`${what}: ${err.code || 'error'} (${err.message})`);
   const own = {
     async openPath(file) {
-      try { await open(pathFor(file, io)); onOpened?.(String(file)); return ''; } catch (err) {
+      try { await open(pathFor(file, io)); } catch (err) {
         said('Opening a file', err);
         if (DESKTOP.has(err.code)) onError?.(err); // the caller only says that it did not open
         return err.message || 'failed';
       }
+      try { onOpened?.(String(file)); } catch (err) { said('After opening a file', err); } // it is open all the same
+      return '';
     },
     async openExternal(url) {
       const link = linkFor(url);

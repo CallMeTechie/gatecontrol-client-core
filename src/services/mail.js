@@ -191,6 +191,7 @@ class MailService extends EventEmitter {
     this._timer = null;
     this._retry = 0;
     this._checking = null;
+    this._turn = 0;
     this._started = false;
     this._unsub = [];
     this._scope = this._scopeNow();
@@ -216,6 +217,7 @@ class MailService extends EventEmitter {
   start() {
     if (this._started) return;
     this._started = true;
+    this.cache.sweep().catch((err) => this.log.warn(`Mail cache of before not removed: ${err.code || err.message}`));
     const pc = this.pushClient;
     if (pc && typeof pc.on === 'function') {
       const onHello = () => {
@@ -292,6 +294,8 @@ class MailService extends EventEmitter {
     this._avatars.clear();
     this._retry = 0;
     this._resetPim();
+    this._checking = null;
+    this._turn += 1;
     this._scope = this._scopeNow();
     this.cache.setScope(this._scope);
     this.cache.clear().catch(() => {});
@@ -312,13 +316,16 @@ class MailService extends EventEmitter {
   }
 
   check() {
+    this._ensureScope();
     if (this._checking) return this._checking;
-    this._checking = this._check().finally(() => { this._checking = null; });
-    return this._checking;
+    const p = this.cache.run(() => this._check()).finally(() => { if (this._checking === p) this._checking = null; });
+    this._checking = p;
+    return p;
   }
 
   async _check() {
-    this._ensureScope();
+    const turn = this._turn; // another account: that one is asked on its own, the answers for this one count for nothing
+    const old = () => this._turn !== turn;
     clearTimeout(this._timer);
     this._timer = null;
     let next = this.timing.recheckMs;
@@ -330,22 +337,27 @@ class MailService extends EventEmitter {
     };
     try {
       const p = await this.api.plugin();
+      if (old()) return this.status();
       if (!p) {
         gone('not_installed');
       } else {
         const version = typeof p.version === 'string' ? p.version.slice(0, 40) : null;
         try {
-          this._me = await this.api.me();
+          const me = await this.api.me();
+          if (old()) return this.status();
+          this._me = me;
           this.cache.putMe(this._me).catch(() => {});
           this._retry = 0;
           this._setState({ state: 'available', reason: null, version, checkedAt: this.now() });
         } catch (err) {
+          if (old()) return this.status();
           if (err && err.status === 403) gone(err.code === 'not_allowed' ? 'not_allowed' : 'forbidden');
           else if (err && err.status === 404) gone('unsupported');
           else throw err;
         }
       }
     } catch (err) {
+      if (old()) return this.status();
       if (err && err.status === 404) {
         gone('unsupported');
       } else if (err && (err.status === 401 || err.status === 403)) {
@@ -356,6 +368,7 @@ class MailService extends EventEmitter {
       } else {
         // Network / 5xx: keep "available" (the page stays, works from the cache and says it is offline).
         const keep = this._state.state === 'available' || !!(await this.cache.getMe().catch(() => null));
+        if (old()) return this.status();
         this._setState({ ...this._state, state: keep ? 'available' : 'error', reason: (err && err.code) || 'network', checkedAt: this.now() });
         next = Math.min(this.timing.retryMaxMs, this.timing.retryMinMs * (2 ** this._retry));
         this._retry = Math.min(this._retry + 1, 10);
@@ -383,6 +396,8 @@ class MailService extends EventEmitter {
     const s = this._scopeNow();
     if (s === this._scope) return;
     this._scope = s;
+    this._turn += 1;
+    this._checking = null;
     this._me = null;
     this._pictures.clear();
     this._pictureBytes = 0;
@@ -407,7 +422,7 @@ class MailService extends EventEmitter {
     this._need();
     this._ensureScope();
     try {
-      return await fn();
+      return await this.cache.run(fn);
     } catch (err) {
       const e = err instanceof MailError ? err : MessengerApi.toMessengerError(err);
       if ((e.status === 404 && /^http_/.test(e.code)) || e.status === 401) this.check().catch(() => {});
@@ -416,7 +431,12 @@ class MailService extends EventEmitter {
   }
 
   /** Online first; without a connection (network, timeout, 5xx) what the cache has, marked `offline`. */
-  async _orCache(online, cached) {
+  _orCache(online, cached) {
+    this._ensureScope();
+    return this.cache.run(() => this._onlineOrCache(online, cached));
+  }
+
+  async _onlineOrCache(online, cached) {
     try {
       return await this._run(online);
     } catch (err) {
@@ -440,7 +460,7 @@ class MailService extends EventEmitter {
   async me() {
     return this._orCache(async () => {
       const m = await this.api.me();
-      this._me = m;
+      if (!this.cache.stale) this._me = m;
       this.cache.putMe(m).catch(() => {});
       return { ok: true, ...m };
     }, async () => {
@@ -451,8 +471,9 @@ class MailService extends EventEmitter {
 
   async _meFresh() {
     if (this._me) return this._me;
-    this._me = await this.api.me();
-    return this._me;
+    const m = await this.api.me();
+    if (!this.cache.stale) this._me = m;
+    return m;
   }
 
   /** Whether the plugin has [feature] (GET me's features; asked once when not known yet). */
@@ -514,7 +535,7 @@ class MailService extends EventEmitter {
   async signInMicrosoft({ accountId = null, name, color, kind } = {}) {
     return this._run(async () => {
       if (this._signin) throw new MailError('a sign-in is running', { code: 'busy' });
-      const me = accountId ? await this.api.me().then((x) => { this._me = x; return x; }) : await this._meFresh();
+      const me = accountId ? await this.api.me().then((x) => { if (!this.cache.stale) this._me = x; return x; }) : await this._meFresh();
       if (!me.features.includes('microsoft') || !me.microsoft.clientId) throw new MailError('Microsoft sign-in not set up', { code: 'ms_unavailable' });
       // signing in again (Phase 2 "Neu anmelden"): the account's address is the hint, the scopes come fresh from me
       const again = accountId ? me.accounts.find((a) => a.id === mail.posId(accountId)) : null;
@@ -964,14 +985,14 @@ class MailService extends EventEmitter {
     // Mail 1.9.0: the shown shared calendars too (with `calendars` the server only adds those asked for)
     const calendars = [...c.calendars.filter((x) => x.visible).map((x) => x.id), ...(c.shared || []).filter((x) => x.visible).map((x) => x.id), ...c.overlays.filter((x) => x.visible).map((x) => x.id)];
     if (!calendars.length) return;
-    (async () => {
+    this.cache.run(async () => {
       for (const [from, to] of parts) {
         const p = mail.eventsQuery({ from, to, calendars });
         if (!p) continue;
         const r = await this.api.events(p);
         await this.cache.putRange(mail.eventsKey(p), from, to, r);
       }
-    })().catch((err) => { this._calFillAt = 0; this.log.debug(`Mail calendar offline fill stopped: ${err.code || err.message}`); });
+    }).catch((err) => { this._calFillAt = 0; this.log.debug(`Mail calendar offline fill stopped: ${err.code || err.message}`); });
   }
 
   async _calChanged(fn, calendarId = null) {
@@ -1589,7 +1610,9 @@ class MailService extends EventEmitter {
       return { status: 200, mime: hit.mime, data: hit.data };
     }
     try {
+      const turn = this._turn;
       const p = await this.api.picture(target);
+      if (turn !== this._turn) return { status: 404, mime: 'text/plain', data: Buffer.alloc(0) };
       this._pictures.set(key, p);
       this._pictureBytes += p.data.length;
       while (this._pictures.size > PICTURE_CACHE || this._pictureBytes > PICTURE_CACHE_BYTES) {
@@ -1621,6 +1644,7 @@ class MailService extends EventEmitter {
       const acc = ((this._me && this._me.accounts) || []).find((a) => a.avatar && a.avatar.mediaId === mediaId);
       const p = await this.api.avatar(mediaId, acc ? acc.avatar.mime : null);
       const v = { mime: p.mime, url: `data:${p.mime};base64,${p.data.toString('base64')}` };
+      if (this.cache.stale) return { ok: true, ...v };
       this._avatars.set(mediaId, v);
       while (this._avatars.size > AVATAR_CACHE) this._avatars.delete(this._avatars.keys().next().value);
       return { ok: true, ...v };
