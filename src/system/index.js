@@ -73,7 +73,7 @@
  * 'source', its own text stays out.
  *   names() → { internalDns, wgConfig } | null   (as utils/dns-rules.js rulesFor takes it; null: not connected)
  *   config() → the text of the WireGuard configuration | null
- *   server() → { url, key } | null   where the update is asked for
+ *   server() → { url, key } | null   where the update is asked for; the kill switch lets it through
  *   split()  → networks and names for the tunnel, one in each line | null (what the configuration says)
  */
 
@@ -157,8 +157,8 @@ function later(make) {
   return () => { made = made || make(); return made; };
 }
 
-function killSwitch(log, edition, source, addresses, parts) {
-  const service = later(() => new (require('./killswitch'))(log || quiet, { edition, ...(parts && parts.dnsLookup ? {} : { addresses }), ...parts }));
+function killSwitch(log, edition, exePath, source, addresses, parts) {
+  const service = later(() => new (require('./killswitch'))(log || quiet, { edition, exePath, ...(parts && parts.dnsLookup ? {} : { addresses }), ...parts }));
   addresses.onAnswered = (ip) => { service().narrow(ip).catch((err) => (log || quiet).warn(`Kill-switch: the other addresses of the server stay open: ${err.message}`)); };
   const codes = ['off', 'source', 'bad_config', 'endpoint', 'firewall'];
   const answer = (run) => async (order) => {
@@ -174,7 +174,7 @@ function killSwitch(log, edition, source, addresses, parts) {
     log,
     name: 'killSwitch',
     orders: {
-      enable: { codes, run: answer((ks) => ks.enable(() => ask(source, 'config', log))) },
+      enable: { codes, run: answer((ks) => ks.enable(() => ask(source, 'config', log), async () => (await ask(source, 'server', log))?.url)) },
       disable: { codes, run: answer((ks) => ks.disable()) },
       recover: { takes: { keep: 'flag' }, codes, run: answer(async (ks, { keep }) => ({ result: await ks.recoverStaleState({ keepActive: keep }) })) },
       state: { codes, run: answer(async (ks) => ({ active: await ks.isActive() })) },
@@ -342,7 +342,7 @@ function createSystem({ log = null, edition, exePath = process.execPath, resourc
     lanRoute: lanRoute(log, parts.lanRoute),
     gatedrop: gatedrop(log, edition, exePath, parts.gatedrop),
     names: names(log, source, parts.names),
-    killSwitch: killSwitch(log, edition, source, addresses, parts.killSwitch),
+    killSwitch: killSwitch(log, edition, exePath, source, addresses, parts.killSwitch),
     tunnel: tunnel(log, resourcesPath, source, addresses),
     remoteDesktop: remoteDesktop(log, edition, source, parts.remoteDesktop),
     update: update(log, edition, source, publicKey, parts.update),

@@ -70,6 +70,60 @@ describe('killSwitch through src/system', () => {
   const failing = (what) => { fw.failOn = (args) => (what(args) ? new Error('failed') : null); };
   const blocks = () => Object.values(fw.policy).every((p) => p.endsWith(',blockoutbound'));
 
+  it('the GateControl server stands elsewhere: the app is let through to it; nobody waits for its name unless it is another one', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    let url = 'https://vpn.example.com';
+    let asked = 0;
+    let asks = async () => [{ address: '198.51.100.7', family: 4 }];
+    const exe = path.join(dir, 'The App.exe');
+    fs.writeFileSync(exe, '');
+    const create = (more = {}) => createSystem({
+      edition: 'pro', exePath: exe, source: { config: async () => CONFIG, server: async () => ({ url, key: 'k' }) },
+      parts: { killSwitch: { ...parts, netsh: fw.netsh, stateFile: path.join(dir, 'pro.json'), ...more,
+        dnsLookup: (host) => { if (host === 'vpn.example.com') return Promise.resolve([{ address: '203.0.113.10', family: 4 }]); asked += 1; return asks(host); } } },
+    }).killSwitch;
+    let ks = create();
+    const found = () => fw.rules.find((r) => r.name === 'GateControl_Pro_KS_Allow_API_Server');
+    const there = () => !!found();
+    const on = async () => { const start = process.hrtime.bigint(); assert.deepEqual(await ks.enable(), { ok: true, enabled: true }); return Number(process.hrtime.bigint() - start) / 1e6; };
+    await on(); await on();
+    assert.deepEqual([there(), asked], [false, 0], 'the same server');
+
+    url = 'https://new.example.com:8443/';
+    await on();
+    assert.deepEqual(found().args.filter((x) => /^(remoteip|remoteport|protocol|dir|program)=/.test(x)).sort(),
+      ['dir=out', `program=${fs.realpathSync.native(exe)}`, 'protocol=tcp', 'remoteip=198.51.100.7', 'remoteport=8443'], 'another one: at once');
+    asks = async () => { throw new Error('blocked'); };
+    t.mock.timers.tick(61000);
+    await on();
+    assert.deepEqual([there(), asked], [true, 2], 'what is known stays');
+
+    for (const bad of ['', 'x', 'https://127.0.0.1', 'https://unknown.example.com']) { url = bad; await on(); assert.equal(there(), false, bad); }
+    url = 'https://198.51.100.9';
+    await on();
+    assert.equal(there(), true);
+    await ks.disable();
+    assert.equal(there(), false);
+
+    // the two are never the same, the name server does not answer: as quick as without it
+    asks = () => new Promise(() => {});
+    url = 'https://api.example.com';
+    ks = create();
+    asked = 0;
+    for (let n = 0; n < 4; n++) assert.ok(await on() < 1000);
+    assert.deepEqual([there(), asked], [false, 1]);
+    await ks.disable();
+
+    asks = async () => [{ address: '198.51.100.8', family: 4 }];
+    ks = create();
+    await on(); await on();
+    assert.equal(there(), true, 'known by the second time');
+    await ks.disable();
+    ks = create({ exePath: path.join(dir, 'gone.exe') });
+    await on(); await on();
+    assert.equal(there(), false, 'not for every program');
+  });
+
   it('off, but one rule stays: not on any more, and on again really blocks', async () => {
     const app = new KillSwitchControl(make());
     await app.enable();

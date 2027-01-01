@@ -194,6 +194,19 @@ describe('kill switch on the real Windows firewall', { skip }, () => {
     await assertAsBefore();
   });
 
+  it('the GateControl server stands elsewhere: only the app gets there, also from a folder with a space', async () => {
+    const exe = path.join(dir, 'The App.exe');
+    fs.copyFileSync(process.execPath, exe);
+    const app = async (host) => (await promisify(execFile)(exe, ['-e', `const s = require('net').connect({ host: '${host}', port: 443 }); s.setTimeout(4000, () => { console.log('timeout'); process.exit(); }); s.once('connect', () => { console.log('open'); process.exit(); }).once('error', (e) => { console.log(e.code); process.exit(); });`])).stdout.trim();
+    const { createSystem } = require('../src/system');
+    const ks = createSystem({ edition: 'pro', exePath: exe, source: { config: () => config, server: async () => ({ url: `https://${other}`, key: '' }) }, parts: { killSwitch: { stateFile: path.join(dir, 'killswitch-state.json') } } }).killSwitch;
+    assert.deepEqual(await ks.enable(), { ok: true, enabled: true });
+    assert.equal(await app(other), 'open', 'the app');
+    await assertBlocked('every other program');
+    assert.deepEqual(await ks.disable(), { ok: true, enabled: false });
+    await assertAsBefore();
+  });
+
   it('the app ends without a word: still blocked, the next start cleans up', async () => {
     const app = fork(path.join(__dirname, 'fixtures', 'killswitch-app.js'), [path.join(dir, 'killswitch-state.json'), config]);
     const ended = new Promise((r) => { app.once('exit', r); });

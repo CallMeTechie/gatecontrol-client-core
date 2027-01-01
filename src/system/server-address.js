@@ -127,4 +127,6 @@ class ServerAddress {
   }
 }
 
+ServerAddress.possible = possible;
+
 module.exports = ServerAddress;
