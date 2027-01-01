@@ -637,7 +637,14 @@ class MailService extends EventEmitter {
   }
 
   async search(query) {
-    return this._run(async () => ({ ok: true, ...(await this.api.search(query)) }));
+    return this._run(async () => {
+      const post = await this._has('searchPost');
+      try { return { ok: true, ...(await this.api.search(query, { post })) }; } catch (err) {
+        // an older plugin put back meanwhile does not know the way: what it can is asked anew with the next search
+        if (post && err && err.status === 404) this._me = null;
+        throw err;
+      }
+    });
   }
 
   /** „Mit KI“ in the search: a sentence → { ok, filters, recipients }; only when the person asks for it. */
