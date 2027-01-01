@@ -35,10 +35,12 @@ pub enum Order {
     HandBack,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     pub boot: Option<bool>,
     pub admin_only: Option<bool>,
+    /// Was durch den Tunnel geht, je Zeile ein Netz, eine Adresse oder ein Name; leer: alles
+    pub targets: Option<String>,
 }
 
 impl Order {
@@ -162,6 +164,7 @@ fn settings(fields: &[(String, Scalar)]) -> Option<Settings> {
             ("order", Scalar::Text(t)) if t == "set" => named = true,
             ("boot", Scalar::Bool(b)) => s.boot = Some(*b),
             ("admin_only", Scalar::Bool(b)) => s.admin_only = Some(*b),
+            ("targets", Scalar::Text(t)) => s.targets = Some(t.clone()),
             _ => return None,
         }
     }
@@ -205,8 +208,12 @@ mod tests {
             (r#"{"on":false,"order":"killswitch"}"#, Order::KillSwitch(false)),
             (r#"{"order":"look"}"#, Order::Look),
             (r#"{"order":"hand_back"}"#, Order::HandBack),
-            (r#"{"order":"set","boot":false}"#, Order::Set(Settings { boot: Some(false), admin_only: None })),
-            (r#"{"admin_only":true,"order":"set","boot":true}"#, Order::Set(Settings { boot: Some(true), admin_only: Some(true) })),
+            (r#"{"order":"set","boot":false}"#, Order::Set(Settings { boot: Some(false), ..Settings::default() })),
+            (r#"{"admin_only":true,"order":"set","boot":true}"#, Order::Set(Settings { boot: Some(true), admin_only: Some(true), targets: None })),
+            (
+                r#"{"order":"set","targets":"10.1.0.0/16\nx.example.com"}"#,
+                Order::Set(Settings { targets: Some("10.1.0.0/16\nx.example.com".into()), ..Settings::default() }),
+            ),
             (r#"{"order":"renew","key":"k"}"#, Order::Renew { key: Secret("k".into()) }),
             (r#"{"order":"setup","server":"s","key":"k"}"#, Order::SetUp { server: "s".into(), key: Secret("k".into()) }),
         ] {
@@ -229,6 +236,7 @@ mod tests {
             r#"{"order":"status","on":true}"#,
             r#"{"order":"set"}"#,
             r#"{"order":"set","boot":1}"#,
+            r#"{"order":"set","targets":true}"#,
             r#"{"order":"set","boot":true,"kill_switch":true}"#,
             r#"{"boot":true}"#,
             r#"{"order":"connect","config":"x"}"#,

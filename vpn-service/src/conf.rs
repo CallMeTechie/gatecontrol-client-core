@@ -37,6 +37,42 @@ pub struct Conf {
     pub allowed: Vec<Net>,
     pub endpoint: (Host, u16),
     pub keepalive: u16,
+    /// Nur diese Ziele durch den Tunnel, nicht alles, was die Konfiguration zulässt. Kommt nicht vom Server, sondern vom Administrator.
+    pub targets: Option<Vec<Target>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Net(Net),
+    Name(String),
+}
+
+/// Je Zeile ein Netz, eine Adresse oder ein Name. Was sich nicht lesen lässt, macht alles ungültig: Ein Ziel, das still fehlt, ginge am
+/// Tunnel vorbei.
+pub fn targets(text: &str) -> Option<Vec<Target>> {
+    let one = |t: &str| {
+        let whole = || ip(t).map(|a| (a, if a.is_ipv4() { 32 } else { 128 }));
+        match net(t).or_else(whole) {
+            Some((a, size)) => Some(Target::Net((masked(a, size), size))),
+            None => (t.contains('.') && is_name(t)).then(|| Target::Name(t.to_ascii_lowercase())),
+        }
+    };
+    let all = text.lines().map(str::trim).filter(|t| !t.is_empty() && !t.starts_with('#')).map(one).collect::<Option<Vec<_>>>()?;
+    (all.len() <= MOST).then_some(all)
+}
+
+impl Conf {
+    /// Was durch den Tunnel geht, ohne die Namen. Das Netz des VPN und seine Namensserver gehören immer dazu.
+    pub fn routes(&self) -> Vec<Net> {
+        let Some(targets) = &self.targets else { return self.allowed.clone() };
+        let mut all: Vec<Net> = targets.iter().filter_map(|t| if let Target::Net(n) = t { Some(*n) } else { None }).collect();
+        all.extend(self.addresses.iter().filter(|(a, _)| a.is_ipv4()).map(|(a, _)| (masked(*a, 24), 24)));
+        all.extend(self.dns.iter().map(|a| (*a, if a.is_ipv4() { 32 } else { 128 })));
+        all
+    }
+    pub fn names(&self) -> Vec<String> {
+        self.targets.iter().flatten().filter_map(|t| if let Target::Name(n) = t { Some(n.clone()) } else { None }).collect()
+    }
 }
 
 /// Standard-Base64 mit Auffüllung, genau 32 Bytes, nicht nur Nullen.
@@ -206,6 +242,7 @@ pub fn parse(text: &str) -> Result<Conf, &'static str> {
         allowed: allowed.ok_or("AllowedIPs")?,
         endpoint: end.ok_or("Endpoint")?,
         keepalive,
+        targets: None,
     })
 }
 
@@ -231,6 +268,26 @@ mod tests {
         let c = parse(&least).unwrap();
         assert_eq!((c.addresses.len(), c.dns.len(), c.mtu, c.preshared_key, c.keepalive), (2, 0, None, None, 0));
         assert_eq!(c.endpoint, (Host::Ip("2001:db8::1".parse().unwrap()), 443));
+    }
+
+    #[test]
+    fn only_some_targets() {
+        let n = |a: &str, s| Target::Net((a.parse().unwrap(), s));
+        assert_eq!(
+            targets("# Büro\r\n10.20.1.5/16\r\n\r\n 192.0.2.7 \nfd00:1::/32\nDateien.example.com"),
+            Some(vec![n("10.20.0.0", 16), n("192.0.2.7", 32), n("fd00:1::", 32), Target::Name("dateien.example.com".into())])
+        );
+        assert_eq!(targets("# nichts\n"), Some(vec![]));
+        for bad in ["10.0.0.0/33", "10.0.0.0/08", "10.0.0", "nas", "x.example.com/24", "a b.example.com", "*.example.com", "10.0.0.0/8, 10.1.0.0/16"] {
+            assert_eq!(targets(&format!("10.1.0.0/16\n{bad}")), None, "{bad}");
+        }
+        assert_eq!(targets(&"10.0.0.1\n".repeat(257)), None);
+
+        let mut c = parse(&text()).unwrap();
+        assert_eq!((c.routes(), c.names().len()), (c.allowed.clone(), 0));
+        c.targets = targets("10.20.0.0/16\nx.example.com");
+        let all: Vec<String> = c.routes().iter().map(|(a, s)| format!("{a}/{s}")).collect();
+        assert_eq!((all.join(" ").as_str(), c.names()), ("10.20.0.0/16 10.8.0.0/24 10.8.0.1/32", vec!["x.example.com".to_string()]));
     }
 
     #[test]

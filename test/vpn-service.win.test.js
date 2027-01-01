@@ -25,6 +25,7 @@ const PERSON = 'gcvpnperson';
 const GUEST = 'gcvpnguest';
 const HOST = 'gcvpn.test';
 const VPN = 'vpn.gcvpn.test';
+const FAR = 'far.gcvpn.test';
 const password = `${crypto.randomBytes(12).toString('hex')}aA1!`;
 const probe = BIN && path.join(BIN, 'gc-vpn-probe.exe');
 const FOLDER = path.join(process.env.ProgramData || '', 'GateControlVpnService');
@@ -116,7 +117,7 @@ async function withServer(body) {
     }
     Remove-Item "Cert:\\LocalMachine\\My\\$($c.Thumbprint)"
   }`, { GC_DIR: made });
-  fs.writeFileSync(hosts, `${before}\r\n127.0.0.1 ${HOST}\r\n${ownAddress()} ${VPN}\r\n`);
+  fs.writeFileSync(hosts, `${before}\r\n127.0.0.1 ${HOST}\r\n${ownAddress()} ${VPN}\r\n198.51.100.77 ${FAR}\r\n`);
 
   const srv = { asked: [], policy: { killSwitch: 'required', autoConnect: 'user' }, answer: null, config: null };
   const serve = (pfx) => new Promise((resolve) => {
@@ -397,6 +398,24 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.equal(spawnSync('reg', ['delete', mark, '/f']).status, 0);
       await start();
       await wait('connected');
+
+      // only some targets, although the configuration allows everything: routes for these, and never one for the server itself
+      const through = () => powershell("(Get-NetRoute -InterfaceAlias gatecontrol0 -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -eq '0.0.0.0' -and $_.Protocol -eq 'NetMgmt' } | ForEach-Object { $_.DestinationPrefix } | Sort-Object) -join ' '");
+      assert.deepEqual((await asPerson('ask', order('set', { targets: '192.0.2.0/28' }))).at(-1), refused('admin_needed'));
+      await switches({ targets: `192.0.2.0/28\n${FAR}\n${VPN}` });
+      srv.config = () => wg({ allowed: '0.0.0.0/0' });
+      assert.equal((await one('look')).ok, true);
+      await sleep(500);
+      await wait('connected');
+      for (let i = 0; i < 30 && !through().includes('198.51.100.77/32'); i++) await sleep(300);
+      assert.equal(through(), '10.98.7.0/24 10.98.7.1/32 192.0.2.0/28 198.51.100.77/32');
+      assert.equal(await echo(), true);
+      srv.config = () => wg();
+      assert.equal((await one('look')).ok, true);
+      await switches({ targets: '' });
+      await sleep(500);
+      await wait('connected');
+      assert.equal(through(), '10.98.7.0/24');
 
       // everything through the tunnel, to a server that does not answer: the way to it stays beside the tunnel
       const router = powershell("(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).NextHop");

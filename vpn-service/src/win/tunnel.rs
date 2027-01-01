@@ -8,11 +8,12 @@ use crate::route::{self, Ledger, Row, Want};
 use crate::store::{Leads, Store};
 use crate::tunnel::Net;
 use crate::wire::{self, Traffic};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{s, w, GUID, PCSTR, PCWSTR, PWSTR};
@@ -157,7 +158,13 @@ struct Up {
     dll: Dll,
     adapter: *mut c_void,
     luid: NET_LUID_LH,
-    allowed: Vec<conf::Net>,
+    /// Was durch den Tunnel geht
+    routes: Vec<conf::Net>,
+    /// Dazu diese Namen
+    names: Vec<String>,
+    families: [bool; 2],
+    /// Die Gegenstelle: Sie geht nie durch den Tunnel
+    to: Cell<IpAddr>,
     ledger: Arc<Ledger>,
 }
 
@@ -174,7 +181,8 @@ impl Up {
         let mut luid = NET_LUID_LH::default();
         unsafe { (dll.luid)(adapter, &mut luid) };
         // ab hier räumt Drop auf, auch wenn ein Schritt scheitert
-        let up = Up { dll, adapter, luid, allowed: c.allowed.clone(), ledger };
+        let families = [false, true].map(|v6| c.addresses.iter().any(|(a, _)| a.is_ipv6() == v6));
+        let up = Up { dll, adapter, luid, routes: c.routes(), names: c.names(), families, to: Cell::new(to.ip()), ledger };
         up.configure(c, to)?;
         for v6 in [false, true] {
             if !c.addresses.iter().any(|(a, _)| a.is_ipv6() == v6) {
@@ -189,14 +197,10 @@ impl Up {
         }
         up.names(c)?;
         up.tend(to.ip());
-        for (a, size) in &c.allowed {
-            if !c.addresses.iter().any(|(own, _)| own.is_ipv4() == a.is_ipv4()) {
-                continue;
-            }
-            let any = if a.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
-            match unsafe { CreateIpForwardEntry2(&route(luid, *a, *size, sockaddr(any))) } {
+        for n in &up.routes {
+            match up.through(*n) {
                 NO_ERROR | ERROR_OBJECT_ALREADY_EXISTS => {}
-                _ if a.is_ipv6() => {}
+                _ if n.0.is_ipv6() => {}
                 e => return Err(Failed("route", e.0)),
             }
         }
@@ -207,11 +211,21 @@ impl Up {
         Ok(up)
     }
 
+    /// Eine Route in den Tunnel, wenn er diese Art von Adressen hat
+    fn through(&self, (a, size): conf::Net) -> WIN32_ERROR {
+        if !self.families[usize::from(a.is_ipv6())] {
+            return NO_ERROR;
+        }
+        let any = if a.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
+        unsafe { CreateIpForwardEntry2(&route(self.luid, a, size, sockaddr(any))) }
+    }
+
     fn configure(&self, c: &Conf, to: SocketAddr) -> Result<(), Failed> {
         let words = wire::encode(c, to);
         if unsafe { (self.dll.set_conf)(self.adapter, words.as_ptr().cast(), (words.len() * 8) as u32) } == 0 {
             return Err(last("config"));
         }
+        self.to.set(to.ip());
         Ok(())
     }
 
@@ -243,7 +257,7 @@ impl Up {
         if let Some(m) = c.mtu {
             i.NlMtu = u32::from(m);
         }
-        if c.allowed.iter().any(|(a, size)| *size == 0 && a.is_ipv6() == v6) {
+        if self.routes.iter().any(|(a, size)| *size == 0 && a.is_ipv6() == v6) {
             (i.UseAutomaticMetric, i.Metric) = (false, 0); // alles durch den Tunnel: Er kommt vor allen anderen
         }
         if v6 {
@@ -292,7 +306,7 @@ impl Up {
         let all = routes(if to.is_ipv4() { AF_INET } else { AF_INET6 });
         let rows: Vec<Row> = all.iter().filter_map(row).collect();
         let mine = self.ledger.mine();
-        let want = match route::want(&rows, to, mine.as_ref(), unsafe { self.luid.Value }, &self.allowed) {
+        let want = match route::want(&rows, to, mine.as_ref(), unsafe { self.luid.Value }, &self.routes) {
             Want::Wait => return,
             Want::None => None,
             Want::Some(b) => Some(b),
@@ -343,6 +357,8 @@ fn flush() {
 
 /// So lange darf die eigene Namensabfrage dauern
 const NAMES: Duration = Duration::from_secs(4);
+/// So viele Adressen je Name
+const MOST: usize = 16;
 
 /// Nach einem Namen fragen, solange die Sperre steht: ohne den Dienst von Windows, aber in derselben Reihenfolge.
 pub fn look_up(name: &str) -> Vec<IpAddr> {
@@ -446,7 +462,9 @@ struct Seat {
 pub struct Wg {
     seat: Mutex<Seat>,
     dll: Mutex<Option<Dll>>,
-    up: Mutex<Option<Up>>,
+    up: Arc<Mutex<Option<Up>>>,
+    /// Die Namen der Ziele werden gerade aufgelöst
+    naming: Arc<AtomicBool>,
     /// Woran die Sperre zuletzt scheiterte
     block: AtomicU32,
     ledger: Arc<Ledger>,
@@ -580,6 +598,29 @@ impl Net for Wg {
     }
     fn own(&self) -> Vec<conf::Net> {
         block::own_nets(self.luid()).unwrap_or_default()
+    }
+    fn names(&self, names: Vec<String>) {
+        if self.naming.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (up, naming) = (self.up.clone(), self.naming.clone());
+        let started = std::thread::Builder::new().spawn(move || {
+            for n in &names {
+                // Windows fragt jetzt auch die Namensserver des VPN
+                let all: Vec<IpAddr> =
+                    (n.as_str(), 0).to_socket_addrs().map(|a| a.map(|a| a.ip()).filter(conf::usable).take(MOST).collect()).unwrap_or_default();
+                // inzwischen kann es ein anderer Tunnel sein, oder keiner
+                if let Some(u) = lock(&up).as_ref().filter(|u| u.names == names) {
+                    for a in all.into_iter().filter(|a| u.to.get() != *a) {
+                        let _ = u.through((a, if a.is_ipv4() { 32 } else { 128 }));
+                    }
+                }
+            }
+            naming.store(false, Ordering::SeqCst);
+        });
+        if started.is_err() {
+            self.naming.store(false, Ordering::SeqCst);
+        }
     }
     fn blocked(&self) -> Option<bool> {
         block::is_on().ok()

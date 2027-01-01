@@ -52,6 +52,8 @@ pub trait Net: Send + Sync + 'static {
     fn turn(&self, c: &Conf, to: SocketAddr) -> Result<(), &'static str>;
     /// Regelmäßig: Hat sich das Netz des PCs geändert, den Weg zum Server anpassen
     fn tend(&self, to: IpAddr);
+    /// Der Tunnel steht: auch zu diesen Namen geht es hindurch. Das Auflösen hält nichts auf.
+    fn names(&self, _: Vec<String>) {}
     fn traffic(&self) -> Option<Traffic>;
     fn down(&self);
     /// Die Kennung des Adapters, solange es ihn gibt
@@ -510,6 +512,11 @@ impl<N: Net> Tunnel<N> {
         }
         now.handshake = (handshake, at);
         now.waits = None;
+        // mit jedem neuen, also etwa alle 2 Minuten: Die Adressen hinter einem Namen ändern sich
+        let names = c.names();
+        if !names.is_empty() {
+            self.net.names(names);
+        }
         if std::mem::take(&mut lock(&self.wish.0).suspended) {
             (self.on_news)(News::Resumed);
         }

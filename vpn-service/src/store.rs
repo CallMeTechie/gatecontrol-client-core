@@ -40,6 +40,8 @@ pub struct Policy {
     /// Verbindet von selbst, wenn der Dienst beginnt; trennen darf man
     pub boot: bool,
     pub kill_switch: bool,
+    /// Alles muss durch den Tunnel
+    pub no_targets: bool,
 }
 
 /// Felder, die diese Fassung nicht kennt, bleiben beim Speichern erhalten: Nach einem gescheiterten Update läuft wieder die vorige.
@@ -122,6 +124,9 @@ pub struct Memory {
     /// „Ausschalten nur mit Administratorrechten“
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub admin_only: bool,
+    /// Nur diese Ziele durch den Tunnel, je Zeile eines
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets: Option<String>,
     /// Der Notausgang hat sie ausgesetzt
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub suspended: bool,
