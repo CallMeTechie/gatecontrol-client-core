@@ -162,6 +162,10 @@ function defaultStateFile() {
   return null;
 }
 
+// Ein neuer Server, an dem gerade eingerichtet wird (letTry).
+const TRY_RULE = 'Allow_API_Try';
+const TRY_WAIT_MS = 5000;
+
 class KillSwitch {
   /**
    * @param {object} log - electron-log kompatibler Logger
@@ -246,6 +250,50 @@ class KillSwitch {
   }
 
   /**
+   * Beim Einrichten an einem neuen Server: Solange gesperrt ist, kommt auch er durch, nur für die App und nur an diesem Port.
+   * → true; false, wenn nicht gesperrt ist. Die Regel geht mit endTry(), mit dem nächsten enable() oder disable() und beim
+   * nächsten Start. Wird der Server übernommen, steht er danach in der Regel API_Server.
+   */
+  letTry(host, port) {
+    return this._serialize(async () => {
+      if (this._blocked.size === 0) return false;
+      const program = this._program();
+      if (!program) throw fail('firewall', 'Kill-Switch: der Pfad der App ist nicht bekannt');
+      const remoteport = validatePortStrict(port);
+      let ips = [host];
+      if (!IPV4_RE.test(host)) {
+        let timer;
+        const late = new Promise((_, no) => { timer = setTimeout(() => no(fail('endpoint', 'Kill-Switch: keine Adresse')), TRY_WAIT_MS); });
+        try { ips = (await Promise.race([this._lookup(host, { family: 4, all: true }), late])).map((a) => a.address); } catch { ips = []; } finally { clearTimeout(timer); }
+      }
+      ips = [...new Set(ips.filter(ServerAddress.possible))].sort().slice(0, 4);
+      if (ips.length === 0) throw fail('endpoint', 'Kill-Switch: der neue Server hat keine Adresse');
+      const name = `${this.rulePrefix}_${TRY_RULE}`;
+      await this._dropTry();
+      await this._addRule({ name, dir: 'out', action: 'allow', protocol: 'tcp', remoteip: ips.join(','), remoteport, program });
+      await this._writeState({ blocking: true, complete: true });
+      return true;
+    });
+  }
+
+  endTry() {
+    return this._serialize(async () => {
+      if (!this._applied.has(`${this.rulePrefix}_${TRY_RULE}`)) return;
+      await this._dropTry();
+      await this._writeState({ blocking: true, complete: true });
+    });
+  }
+
+  async _dropTry() {
+    const name = `${this.rulePrefix}_${TRY_RULE}`;
+    if (!this._applied.has(name)) return;
+    try { await this._deleteRule(name); } catch (err) {
+      if ((await this._ownRules()).has(name)) throw err;
+      this._applied.delete(name); // schon weg
+    }
+  }
+
+  /**
    * Kill-Switch deaktivieren: gesicherte Policy wiederherstellen, alle
    * GateControl-Regeln löschen. Wirft, wenn etwas davon fehlschlägt —
    * der persistierte Zustand bleibt dann erhalten, damit ein späterer
@@ -286,6 +334,8 @@ class KillSwitch {
         this._savedPolicy = state.savedPolicy;
         this._applied = new Map(state.rules.map(n => [n, state.specs[n] || '']));
         this._blocked = new Set(PROFILES);
+        // von einem Einrichten, das die App nicht zu Ende gebracht hat
+        await this._dropTry().catch((err) => this.log.warn(`Kill-switch: the rule of an unfinished setup stays: ${err.message}`));
         this.log.info('Kill-switch state from previous session adopted (tunnel is up)');
         return 'kept';
       }
@@ -904,7 +954,7 @@ class KillSwitch {
     return [
       `${p}_Allow_Loopback`, `${p}_Allow_Loopback_In`,
       `${p}_Allow_WG_Endpoint`, `${p}_Allow_WG_Endpoint_In`,
-      `${p}_Allow_API`, `${p}_Allow_API_Server`,
+      `${p}_Allow_API`, `${p}_Allow_API_Server`, `${p}_${TRY_RULE}`,
       `${p}_Allow_VPN_Subnet`, `${p}_Allow_VPN_Out`,
       `${p}_Allow_VPN_DNS`, `${p}_Allow_VPN_DNS_TCP`, `${p}_Allow_VPN_In`,
       `${p}_Allow_DHCP`, `${p}_Allow_DHCP_In`,

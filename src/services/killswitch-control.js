@@ -31,6 +31,14 @@ class KillSwitchControl {
 
   async recoverStaleState({ keepActive = false } = {}) { return this._take(await this._area.recover({ keep: keepActive === true })).result; }
 
+  /** A server this PC is being set up at may be asked although everything is blocked → was there something to open? */
+  async letTry(url) {
+    const u = new URL(url);
+    return this._take(await this._area.letTry({ host: u.hostname, port: Number(u.port || 443) })).open;
+  }
+
+  async endTry() { this._take(await this._area.endTry()); }
+
   async isActive() { return this._take(await this._area.state()).active; }
 }
 

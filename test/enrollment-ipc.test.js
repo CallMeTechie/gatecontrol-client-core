@@ -120,13 +120,33 @@ describe('another server: its configuration is not taken over', () => {
     }
   });
 
+  it('the kill switch blocks: the new server may be asked meanwhile, and the way closes when it was not taken', async () => {
+    for (const [works, connected] of [[true, false], [false, false], [false, true]]) {
+      const made = makeCtx();
+      Object.assign(made.stored, OLD);
+      const order = [];
+      made.ctx.killSwitch = { enabled: true, letTry: async (u) => { order.push(`open ${u}`); return true; }, endTry: async () => { order.push('close'); } };
+      made.ctx.getTunnelState = () => ({ connected });
+      made.ctx.apiClient.ping = async () => { order.push('ping'); if (!works) throw new Error('timeout'); return { ok: true }; };
+      const handlers = {};
+      registerBaseHandlers({ handle: (ch, f) => { handlers[ch] = f; }, on() {} }, made.ctx);
+      const r = await handlers['server:setup']({}, KEY);
+      assert.equal(r.success, works);
+      assert.deepEqual(order, connected ? ['ping'] : [`open ${KEY.url}`, 'ping', ...(works ? [] : ['close'])]);
+      if (!works) assert.equal(/Kill-Switch|kill switch/.test(r.error), !connected, r.error);
+    }
+  });
+
   it('it cannot be stored: the server of before stays', async () => {
     const { handlers, stored, ctx, calls } = makeCtx();
     Object.assign(stored, OLD);
     const { set } = ctx.store;
-    ctx.store.set = (k, v) => { if (k === 'server.apiKey' && v === KEY.apiKey) throw new Error('disk full'); set(k, v); };
-    assert.deepEqual(await handlers['server:setup']({}, KEY), { success: false, error: 'disk full' });
-    assert.deepEqual([stored, calls.configure], [OLD, []]);
+    for (const at of ['server.apiKey', 'server.peerId']) {
+      let n = 0;
+      ctx.store.set = (k, v) => { if (k === at && n++ === 0) throw new Error('disk full'); set(k, v); };
+      assert.deepEqual(await handlers['server:setup']({}, KEY), { success: false, error: 'disk full' });
+      assert.deepEqual([stored, calls.configure], [OLD, []], at);
+    }
   });
 
   it('a spent code whose device cannot be registered yet: the server of before stays, the same code goes on', async () => {
