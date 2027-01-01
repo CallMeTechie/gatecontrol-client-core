@@ -291,8 +291,8 @@ describe('VaultService: shared vaults and key changes', () => {
     assert.equal(people[0].safetyNumber, marc.status().safetyNumber, 'the number Anna sees is the one on Marc\'s device');
     const fam = await anna.createVault('Familie');
     assert.equal(fam.name, 'Familie');
-    await anna.addMember(fam.id, 3, 'write');
-    const v = await anna.addMember(fam.id, 4, 'read');
+    await anna.addMember(fam.id, 3, 'write', (await anna.people()).find((p) => p.id === 3).safetyNumber);
+    const v = await anna.addMember(fam.id, 4, 'read', (await anna.people()).find((p) => p.id === 4).safetyNumber);
     assert.deepEqual(v.members.map((m) => [m.userId, m.role]), [[2, 'manage'], [3, 'write'], [4, 'read']]);
     assert.deepEqual(srv.pushes.map((p) => [p.to, p.topic]), [[3, 'share'], [4, 'share']]);
     return { srv, anna, marc, lena, fam };
@@ -628,7 +628,7 @@ describe('VaultService: auto-lock, clipboard, generator, import, emergency, push
     const { id: entryId } = await anna.save({ vaultId: personal(anna), data: login('Testament', 'Sehr-Geheim-9') });
     await anna.sync();
     await assert.rejects(anna.emergencyAdd(3, 0), code('invalid'));
-    const e = await anna.emergencyAdd(3, 48);
+    const e = await anna.emergencyAdd(3, 48, (await anna.people()).find((p) => p.id === 3).safetyNumber);
     assert.deepEqual([e.grantee.name, e.status, e.waitHours], ['Marc', 'ready', 48]);
     const got = await marc.emergency();
     assert.deepEqual(got.received.map((x) => [x.grantor.name, x.status]), [['Anna', 'ready']]);
@@ -870,8 +870,8 @@ describe('VaultService: tags (plugin 1.7.0)', () => {
     await setUp(marc);
     await setUp(lena);
     const fam = await anna.createVault('Familie');
-    await anna.addMember(fam.id, 3, 'write');
-    await anna.addMember(fam.id, 4, 'read');
+    await anna.addMember(fam.id, 3, 'write', (await anna.people()).find((p) => p.id === 3).safetyNumber);
+    await anna.addMember(fam.id, 4, 'read', (await anna.people()).find((p) => p.id === 4).safetyNumber);
     return { srv, anna, marc, lena, fam };
   }
 
@@ -1008,7 +1008,7 @@ describe('VaultService: tags (plugin 1.7.0)', () => {
     await setUp(marc);
     await anna.save({ vaultId: personal(anna), data: tagged('Testament', ['Familie', 'Wichtig']) });
     await anna.sync();
-    const e = await anna.emergencyAdd(3, 48);
+    const e = await anna.emergencyAdd(3, 48, (await anna.people()).find((p) => p.id === 3).safetyNumber);
     await marc.emergencyStep(e.id, 'request');
     await anna.emergencyStep(e.id, 'approve');
     const view = await marc.emergencyOpen(e.id);

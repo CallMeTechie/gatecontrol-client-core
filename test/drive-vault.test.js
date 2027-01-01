@@ -374,7 +374,15 @@ describe('DriveService: vault folders', () => {
     await other.svc.vaultOpen(made.vault.id);
     // the other PC makes a new key (version 2) — this one still writes with 1
     srv.state.vaults.get(made.vault.id).needsRotation = true;
-    const rot = await other.svc.vaultRotate(made.vault.id);
+    // that PC never approved this one and never saw the recovery key: a person confirms both first
+    const ask = await other.svc.vaultRotate(made.vault.id).then(() => null, (e) => e);
+    assert.equal(ask.code, 'vault_devices_check');
+    assert.deepEqual([ask.check.devices.length, ask.check.recovery], [1, true]);
+    const shown = ask.check.devices.map(({ deviceId, safetyNumber }) => ({ deviceId, safetyNumber }));
+    await assert.rejects(other.svc.vaultRotate(made.vault.id, { devices: [{ ...shown[0], safetyNumber: '00000 00000 00000 00000' }] }), (e) => e.code === 'vault_devices_check');
+    await assert.rejects(other.svc.vaultRotate(made.vault.id, { devices: shown }), (e) => e.code === 'vault_devices_check' && !e.check.devices.length && e.check.recovery);
+    await other.svc.vaultRecover(made.vault.id, made.recoveryKey);
+    const rot = await other.svc.vaultRotate(made.vault.id, { devices: shown });
     assert.equal(rot.vault.keyVersion, 2);
     assert.equal(rot.recoveryKey, null);
     const src = tmpDir('dv-src-');

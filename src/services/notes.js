@@ -1601,7 +1601,10 @@ class NotesService extends EventEmitter {
     });
   }
 
-  async vaultRotate(vaultId) { return this._run(async () => ({ ok: true, ...(await this.vault.rotate(vaultId)) })); }
+  async vaultRotate(vaultId, opts = {}) { return this._run(async () => ({ ok: true, ...(await this.vault.rotate(vaultId, opts)) })); }
+  /** A new key this PC cannot place → { ok, check, keyVersion, code }; `code` confirms it. */
+  async vaultKeyCheck(vaultId) { return this._run(async () => ({ ok: true, ...this.vault.keyCheck(vaultId) })); }
+  async vaultConfirmKey(vaultId, code, opts = {}) { return this._run(async () => ({ ok: true, ...this.vault.confirmKey(vaultId, code, opts) })); }
 
   // ── Microsoft To Do ──────────────────────────────────────
 

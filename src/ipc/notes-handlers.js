@@ -36,7 +36,8 @@
  *   notes:vault:status · notes:vault:unlock ({ vaultId? }) · notes:vault:lock · notes:vault:settings ({ patch })
  *   notes:vault:info · notes:vault:open · notes:vault:request · notes:vault:devices ({ vaultId })
  *   notes:vault:approve ({ vaultId, deviceId, safetyNumber }) · notes:vault:decline ({ vaultId, deviceId })
- *   notes:vault:recover ({ vaultId, text }) · notes:vault:rotate ({ vaultId })
+ *   notes:vault:recover ({ vaultId, text }) · notes:vault:rotate ({ vaultId, devices?, newRecovery? }) · notes:vault:key-check
+ *   ({ vaultId }) · notes:vault:key-confirm ({ vaultId, code, deny? })   — all as in Drive
  *   notes:mstodo:accounts · notes:mstodo:consent ({ accountId }) · notes:mstodo:poll ({ accountId, deviceId })
  *   notes:mstodo:open ({ uri }) · notes:mstodo:preview ({ accountId }) · notes:mstodo:start ({ accountId, lists, doneDays, twoWay })
  *   notes:job ({ id }) · notes:mstodo:links · notes:mstodo:unlink ({ id })
@@ -59,6 +60,8 @@ const NOTES_EVENTS = {
 
 function fail(err) {
   const out = { ok: false, code: N.errorCode(err), error: (err && err.message) || 'failed', status: (err && err.status) || null };
+  // a new key of a Tresor: the devices a person confirms first
+  if (out.code === 'vault_devices_check' && err.check) out.check = err.check;
   const b = err && err.body;
   if (b && typeof b === 'object') {
     if (typeof b.field === 'string') out.field = b.field.slice(0, 60);
@@ -298,7 +301,14 @@ function registerNotesHandlers(handle, { notes: s, getMainWindow, log }) {
     ? s.vaultApprove(a.vaultId, a.deviceId, a.safetyNumber) : invalid('safetyNumber')));
   on('notes:vault:decline', async (a) => (VID(a.vaultId) && VID(a.deviceId) ? s.vaultDecline(a.vaultId, a.deviceId) : invalid('deviceId')));
   on('notes:vault:recover', async (a) => (VID(a.vaultId) && typeof a.text === 'string' && a.text.length <= 200 ? s.vaultRecover(a.vaultId, a.text) : invalid('text')));
-  on('notes:vault:rotate', async (a) => (VID(a.vaultId) ? s.vaultRotate(a.vaultId) : invalid('vaultId')));
+  on('notes:vault:rotate', async (a) => {
+    const devices = Array.isArray(a.devices) ? a.devices.slice(0, 500) : [];
+    if (!VID(a.vaultId)) return invalid('vaultId');
+    return devices.every((d) => d && VID(d.deviceId) && typeof d.safetyNumber === 'string' && d.safetyNumber.length <= 30)
+      ? s.vaultRotate(a.vaultId, { devices, newRecovery: a.newRecovery === true }) : invalid('devices');
+  });
+  on('notes:vault:key-check', async (a) => (VID(a.vaultId) ? s.vaultKeyCheck(a.vaultId) : invalid('vaultId')));
+  on('notes:vault:key-confirm', async (a) => (VID(a.vaultId) && typeof a.code === 'string' && a.code.length <= 16 ? s.vaultConfirmKey(a.vaultId, a.code, { deny: a.deny === true }) : invalid('code')));
 
   // moving over
   on('notes:mstodo:accounts', async () => s.msAccounts());

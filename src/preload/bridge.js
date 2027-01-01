@@ -546,11 +546,15 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       renameVault:      (id, name) => ipcRenderer.invoke('vault:renameVault', { id, name }),
       deleteVault:      (id) => ipcRenderer.invoke('vault:deleteVault', { id }),
       people:           () => ipcRenderer.invoke('vault:people'),
-      addMember:        (vaultId, userId, role) => ipcRenderer.invoke('vault:addMember', { vaultId, userId, role }),
+      // safetyNumber: the one of people() that was shown and compared
+      addMember:        (vaultId, userId, role, safetyNumber) => ipcRenderer.invoke('vault:addMember', { vaultId, userId, role, safetyNumber }),
       setRole:          (vaultId, userId, role) => ipcRenderer.invoke('vault:setRole', { vaultId, userId, role }),
       removeMember:     (vaultId, userId) => ipcRenderer.invoke('vault:removeMember', { vaultId, userId }),
+      // a shared vault's new key: what to look at ({ check, code, members }) and what the person confirmed
+      keyCheck:         (vaultId) => ipcRenderer.invoke('vault:keyCheck', { vaultId }),
+      confirmKeys:      (vaultId, shown) => ipcRenderer.invoke('vault:confirmKeys', { vaultId, code: shown && shown.code, deny: !!(shown && shown.deny), members: shown && shown.members }),
       emergency:        () => ipcRenderer.invoke('vault:emergency'),
-      emergencyAdd:     (userId, waitHours) => ipcRenderer.invoke('vault:emergencyAdd', { userId, waitHours }),
+      emergencyAdd:     (userId, waitHours, safetyNumber) => ipcRenderer.invoke('vault:emergencyAdd', { userId, waitHours, safetyNumber }),
       emergencyRemove:  (id) => ipcRenderer.invoke('vault:emergencyRemove', { id }),
       // step: 'request' | 'deny' | 'approve'
       emergencyStep:    (id, step) => ipcRenderer.invoke('vault:emergencyStep', { id, step }),
@@ -826,7 +830,10 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
         approve:  (vaultId, deviceId, safetyNumber) => ipcRenderer.invoke('drive:vault:approve', { vaultId, deviceId, safetyNumber }),
         decline:  (vaultId, deviceId) => ipcRenderer.invoke('drive:vault:decline', { vaultId, deviceId }),
         recover:  (vaultId, recoveryKey) => ipcRenderer.invoke('drive:vault:recover', { vaultId, recoveryKey }),
-        rotate:   (vaultId) => ipcRenderer.invoke('drive:vault:rotate', { vaultId }),
+        // opts { devices: [{ deviceId, safetyNumber }], newRecovery } answers 'vault_devices_check'
+        rotate:   (vaultId, opts) => ipcRenderer.invoke('drive:vault:rotate', { vaultId, ...(opts && typeof opts === 'object' ? { devices: opts.devices, newRecovery: opts.newRecovery } : {}) }),
+        keyCheck: (vaultId) => ipcRenderer.invoke('drive:vault:key-check', { vaultId }),
+        keyConfirm: (vaultId, code, deny) => ipcRenderer.invoke('drive:vault:key-confirm', { vaultId, code, deny: deny === true }),
         // Drive 1.32 'vaultLocal': "Platzhalter entfernen" (the folder lies only on a lost device)
         localForget: (vaultId, nodeId) => ipcRenderer.invoke('drive:vault:local:forget', { vaultId, nodeId }),
         // Drive 1.35 'vaultDelete': "Tresor löschen" — what goes first, then at once and for good
@@ -1144,7 +1151,9 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       vaultApprove:  (vaultId, deviceId, safetyNumber) => ipcRenderer.invoke('notes:vault:approve', { vaultId, deviceId, safetyNumber }),
       vaultDecline:  (vaultId, deviceId) => ipcRenderer.invoke('notes:vault:decline', { vaultId, deviceId }),
       vaultRecover:  (vaultId, text) => ipcRenderer.invoke('notes:vault:recover', { vaultId, text }),
-      vaultRotate:   (vaultId) => ipcRenderer.invoke('notes:vault:rotate', { vaultId }),
+      vaultRotate:   (vaultId, opts) => ipcRenderer.invoke('notes:vault:rotate', { vaultId, ...(opts && typeof opts === 'object' ? { devices: opts.devices, newRecovery: opts.newRecovery } : {}) }),
+      vaultKeyCheck: (vaultId) => ipcRenderer.invoke('notes:vault:key-check', { vaultId }),
+      vaultKeyConfirm: (vaultId, code, deny) => ipcRenderer.invoke('notes:vault:key-confirm', { vaultId, code, deny: deny === true }),
       msAccounts:    () => ipcRenderer.invoke('notes:mstodo:accounts'),
       msConsent:     (accountId) => ipcRenderer.invoke('notes:mstodo:consent', { accountId }),
       msPoll:        (accountId, deviceId) => ipcRenderer.invoke('notes:mstodo:poll', { accountId, deviceId }),
