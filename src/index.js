@@ -97,6 +97,7 @@ const autostartTask = require('./utils/autostart-task');
 const windowsPaths = require('./utils/windows-paths');
 const { guardIpc } = require('./ipc/sender');
 const { reconnectDelay, shouldOpenPortal, connectSteps, waitForHandshake } = require('./utils/tunnel-logic');
+const { networkAddresses } = require('./utils/network-addresses');
 const { createPortalOpener, resolvePortalUrl, portalNext } = require('./utils/portal');
 const { loadUpdatePublicKey, updatePublicKeyPaths } = require('./utils/update-public-key');
 const { renderTrayIcon, createTrayIcon, formatBytesShort } = require('./utils/tray-icon');
@@ -254,6 +255,7 @@ module.exports = {
   shouldOpenPortal,
   connectSteps,
   waitForHandshake,
+  networkAddresses,
   createPortalOpener,
   resolvePortalUrl,
   portalNext,
