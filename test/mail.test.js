@@ -310,6 +310,29 @@ describe('MailService', () => {
     assert.deepEqual(s.items.map((m) => m.id), [101]);
   });
 
+  it('searchPost: what is looked for stands in the body, never in an address or the log; an older plugin is asked as before', async () => {
+    const lines = [];
+    const { svc, srv } = await setup({ features: ['mail', 'searchLive', 'aiSearch', 'searchPost'] });
+    const log = svc.api.http._client();
+    log.interceptors.request.use((c) => { lines.push(`${c.method} ${c.url} ${JSON.stringify(c.params || {})}`); return c; });
+    const searches = () => srv.state.requests.filter((x) => x.path.endsWith('/api/search'));
+    const r = await svc.search({ q: 'rechnung', from: 'stadtwerke.de', box: 1, unread: true, stage: 'quick', sid: 'w1' });
+    assert.deepEqual([r.ok, r.items.map((m) => m.id)], [true, [101]]);
+    await svc.search({ f: { words: [['Rechnung', 'Abrechnung']], from: ['Strom'] }, attachments: true, stage: 'quick', sid: 'w1' });
+    const [a, b] = searches();
+    assert.deepEqual([a.method, a.body], ['POST', { q: 'rechnung', box: '1', from: 'stadtwerke.de', unread: true, stage: 'quick', sid: 'w1' }]);
+    assert.deepEqual([b.method, b.body], ['POST', { f: { words: [['Rechnung', 'Abrechnung']], from: ['Strom'] }, attachments: true, stage: 'quick', sid: 'w1' }]);
+    for (const x of searches()) assert.deepEqual(Object.keys(x.query).filter((k) => k !== 'lang'), []);
+    assert.ok(lines.length >= 2);
+    assert.doesNotMatch(lines.join('\n'), /rechnung|strom|stadtwerke/i);
+    // another plugin version: the same search as before, once its features are known
+    srv.state.features = ['mail', 'searchLive'];
+    await assert.rejects(svc.search({ q: 'rechnung', stage: 'quick', sid: 'w1' }), (e) => e.status === 404);
+    assert.equal((await svc.search({ q: 'rechnung', stage: 'quick', sid: 'w1' })).ok, true);
+    const last = searches().pop();
+    assert.deepEqual([last.method, last.query.q], ['GET', 'rechnung']);
+  });
+
   it('the live search: the stages and the window reach the server, a newer search is told as superseded', async () => {
     const { svc, srv } = await setup({ features: ['mail', 'searchLive'] });
     // the page turns the live search on by it: it has to get through
@@ -364,6 +387,41 @@ describe('MailService', () => {
     srv.state.searchSuperseded = true;
     await assert.rejects(svc.search({ q: 'rechnung', stage: 'quick', sid: 'w1' }), (e) => e.code === 'superseded');
     srv.state.searchSuperseded = false;
+  });
+
+  it('another sign-in while a POST runs: no answer of the account before comes through, whatever was asked — nor its refusal', async () => {
+    const calls = {
+      search: (s) => s.search({ q: 'rechnung', stage: 'quick', sid: 'w1' }),
+      understand: (s) => s.understand('Rechnung vom Stromanbieter'),
+      answer: (s) => s.answerFromMails({ question: 'Wann läuft er aus?', ids: [101], to: null }),
+      flags: (s) => s.flags([101], { unread: false }),
+      discover: (s) => s.discover('anna@example.com'),
+    };
+    for (const [name, call] of Object.entries(calls)) {
+      for (const refused of [false, true]) {
+        const { svc, srv, apiClient } = await setup({ features: ['mail', 'searchLive', 'aiSearch', 'searchPost'] });
+        await svc.me();
+        let posts = 0;
+        const other = () => { posts++; apiClient.apiKey = 'gc_other'; };
+        apiClient.client.interceptors.response.use((r) => {
+          if (r.config.method !== 'post') return r;
+          other();
+          return refused ? Promise.reject(Object.assign(new Error('refused'), { response: { status: 409, data: { error: { code: 'busy' } }, headers: {} }, config: r.config })) : r;
+        });
+        await assert.rejects(call(svc), (e) => e.code === 'server_changed', `${name} ${refused}`);
+        assert.equal(posts, 1, `${name}: asked once`);
+        assert.ok(srv.state.requests.length);
+      }
+    }
+  });
+
+  it('the plugin is updated while the app runs: the next check learns what it can, the search changes its way without a restart', async () => {
+    const { svc, srv } = await setup({ features: ['mail', 'searchLive'] });
+    const way = async () => { await svc.search({ q: 'rechnung', stage: 'quick', sid: 'w1' }); return srv.state.requests.filter((x) => x.path.endsWith('/api/search')).pop().method; };
+    assert.equal(await way(), 'GET');
+    srv.state.features = ['mail', 'searchLive', 'searchPost'];
+    await svc.check();
+    assert.equal(await way(), 'POST');
   });
 
   it('another sign-in while the AI answers: the answer about the mails of before does not come through', async () => {
