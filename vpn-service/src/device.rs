@@ -111,6 +111,10 @@ impl<A: Ask> Device<A> {
     /// `tells`: Das Ergebnis sagt etwas über den geltenden Zugang. Ein abgelehnter neuer Schlüssel tut das nicht.
     fn after(&self, r: Result<Changed, Why>, asked: bool, tells: bool) {
         let mut k = lock(&self.known);
+        // Ein Schlüssel, der nichts taugt, darf das nächste Nachsehen nicht aufschieben: Den kann jedes Konto schicken
+        if asked && !tells {
+            return;
+        }
         if tells {
             k.problem = r.err().filter(|w| *w != Why::NotSetUp).map(Why::code);
             k.refused = if matches!(r, Err(Why::Refused | Why::Forbidden)) { k.refused + 1 } else { 0 };
@@ -348,6 +352,23 @@ mod tests {
         assert!(wait(&d) <= EVERY);
         let some: std::collections::HashSet<_> = (0..100).map(|_| spread(SPREAD)).collect();
         assert!(some.len() > 50 && some.iter().all(|s| *s <= SPREAD));
+    }
+
+    #[test]
+    fn a_useless_key_puts_nothing_off() {
+        let (d, f, _dir) = device();
+        d.access(&set_up()).unwrap();
+        for k in ["x".to_string(), format!("gcs_{}", "c".repeat(64))] {
+            lock(&d.known).due = Instant::now() + Duration::from_secs(5);
+            lock(&f.server).status = 401;
+            assert!(d.access(&Order::Renew { key: Secret(k.clone()) }).is_err());
+            assert!(wait(&d) <= Duration::from_secs(5));
+            let other = Order::SetUp { server: "https://other.example.com".into(), key: Secret(k) };
+            assert!(d.access(&other).is_err());
+            assert!(wait(&d) <= Duration::from_secs(5));
+            assert_eq!(d.status(), json!({ "state": "ready" }), "über den geltenden Zugang sagt es nichts");
+            lock(&f.server).status = 200;
+        }
     }
 
     #[test]

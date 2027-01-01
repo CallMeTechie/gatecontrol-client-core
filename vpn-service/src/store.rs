@@ -56,8 +56,9 @@ pub struct Kept {
     pub policy: Option<Policy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_etag: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub candidate: Option<Candidate>,
+    /// Der neueste zuletzt
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<Candidate>,
     /// Der Ordner davor musste beiseite: Was er enthielt, gilt nicht mehr, es muss neu eingerichtet werden
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub moved: bool,
@@ -75,7 +76,7 @@ impl fmt::Debug for Kept {
             .field("config_hash", &self.config_hash)
             .field("policy", &self.policy)
             .field("policy_etag", &self.policy_etag)
-            .field("candidate", &self.candidate)
+            .field("candidates", &self.candidates)
             .field("moved", &self.moved)
             .field("unknown", &self.unknown.len())
             .finish()
