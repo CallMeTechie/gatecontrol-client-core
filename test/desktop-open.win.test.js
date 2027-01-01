@@ -11,7 +11,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { explorerShell } = require('../src/utils/reveal');
 const { openOnDesktop } = require('../src/utils/desktop-open');
-const { systemExe } = require('../src/utils/windows-paths');
+const { systemExe, powershellEnv } = require('../src/utils/windows-paths');
 
 const id = `gcopen${crypto.randomBytes(3).toString('hex')}`;
 const reg = (...a) => execFileSync(systemExe('reg'), a, { stdio: 'ignore' });
@@ -31,7 +31,12 @@ describe('openOnDesktop', { skip: process.platform === 'win32' && process.env.GC
   };
   const as = (one) => { assert.ok(one, 'it was opened, with the very name'); if (process.env.GC_ORDINARY === '1') assert.ok(one.admin === false, 'not as expected'); };
 
+  const desktop = () => execFileSync(systemExe('powershell'), ['-NoProfile', '-NonInteractive', '-Command', `Add-Type -Namespace Gc -Name Desk -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetShellWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr w, out uint p);'; $p = 0; [void][Gc.Desk]::GetWindowThreadProcessId([Gc.Desk]::GetShellWindow(), [ref]$p); $p`], { encoding: 'utf8', env: powershellEnv() }).trim();
+  let first;
+
   before(() => {
+    first = desktop();
+    assert.notEqual(first, '0', 'there is a desktop');
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(dir, 'say.ps1'), "\ufeffparam($t)\n$a = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n@{ target = $t; admin = $a } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $PSScriptRoot \"$([guid]::NewGuid()).json\")\n");
     const cmd = `"${systemExe('powershell')}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${dir}\\say.ps1" "%1"`;
@@ -66,11 +71,5 @@ describe('openOnDesktop', { skip: process.platform === 'win32' && process.env.GC
     as(await said('a, b'));
   });
 
-  it('the main thread goes on meanwhile', async () => {
-    let ticks = 0;
-    const t = setInterval(() => { ticks += 1; }, 5);
-    for (let i = 0; i < 3; i++) await openOnDesktop(`${id}:tick${i}`);
-    clearInterval(t);
-    assert.ok(ticks > 3, `${ticks}`);
-  });
+  it('the desktop is still the one of the beginning', () => assert.equal(desktop(), first));
 });

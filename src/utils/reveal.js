@@ -25,25 +25,38 @@ const { openOnDesktop } = require('./desktop-open');
 const W = path.win32;
 const TEL_RE = /^tel:\+?\d{3,40}$/;
 
-/** Links that may be handed on. Everything else could start a program or reach a file. */
-const isOpenable = (url) => isSafeExternalUrl(url) || isAllowedSettingsUri(url) || (typeof url === 'string' && TEL_RE.test(url.trim()));
+/** The link as it is handed on, or null: http(s) as the URL parser writes it, tel and the pages of the settings exactly. */
+function linkFor(raw) {
+  if (typeof raw !== 'string') return null;
+  const url = raw.trim();
+  if (isAllowedSettingsUri(url) || TEL_RE.test(url)) return url;
+  if (!isSafeExternalUrl(url)) return null;
+  const { href } = new URL(url);
+  return /["\\\s\u0000-\u0020\u007f]/.test(href) ? null : href; // eslint-disable-line no-control-regex
+}
+
+/** A full path on a drive or a share, and nothing else: no device, no stream of a file. */
+function plain(file) {
+  const full = typeof file === 'string' ? W.normalize(file) : '';
+  if (!/^(?:[A-Za-z]:\\|\\\\[^\\?.][^\\]*\\[^\\]+)[^:]*$/.test(full) || /["\u0000-\u001f]/.test(full)) throw Object.assign(new Error('not a path'), { code: 'failed' }); // eslint-disable-line no-control-regex
+  return full;
+}
 
 /**
  * What the Explorer gets for a file: it must be there. One without an ending gets a dot, which Windows drops again: it would
  * look for the name with .exe, .com and so on first.
  */
 function pathFor(file, io = fs) {
-  if (typeof file !== 'string' || !W.isAbsolute(file) || /["\0]/.test(file) || /^[\\/]{2}[?.][\\/]/.test(file)) throw Object.assign(new Error('not a path'), { code: 'failed' });
-  const full = W.normalize(file);
+  const full = plain(file);
   const st = io.statSync(full);
   return !st.isDirectory() && W.extname(full) === '' ? `${full}.` : full;
 }
 
 /** Shows `file` selected in its folder. Throws { code }. */
 async function revealItem(file, { open = openOnDesktop } = {}) {
-  if (typeof file !== 'string' || !W.isAbsolute(file) || /["\0]/.test(file)) throw Object.assign(new Error('not a path'), { code: 'failed' });
+  const full = plain(file);
   // always in quotation marks: a comma would end the path. A path cannot contain any
-  await open(systemExe('explorer.exe'), { args: `/select,"${W.normalize(file)}"` });
+  await open(systemExe('explorer.exe'), { args: `/select,"${full}"` });
 }
 
 /**
@@ -58,8 +71,9 @@ function explorerShell(shell, { platform = process.platform, log = null, onError
       try { await open(pathFor(file, io)); return ''; } catch (err) { said('Opening a file', err); return err.message || 'failed'; }
     },
     async openExternal(url) {
-      if (!isOpenable(url)) throw Object.assign(new Error('this link is not opened'), { code: 'refused' });
-      try { await open(url.trim()); } catch (err) { said('Opening a link', err); throw err; }
+      const link = linkFor(url);
+      if (!link) throw Object.assign(new Error('this link is not opened'), { code: 'refused' });
+      try { await open(link); } catch (err) { said('Opening a link', err); throw err; }
     },
     showItemInFolder(file) {
       revealItem(file, { open }).catch((err) => { said('Showing a file', err); onError?.(err); });
@@ -74,4 +88,4 @@ function explorerShell(shell, { platform = process.platform, log = null, onError
   });
 }
 
-module.exports = { revealItem, explorerShell, isOpenable };
+module.exports = { revealItem, explorerShell, linkFor };

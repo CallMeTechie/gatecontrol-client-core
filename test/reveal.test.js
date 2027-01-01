@@ -5,10 +5,12 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const EventEmitter = require('node:events');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
-const { revealItem, explorerShell } = require('../src/utils/reveal');
-const { openOnDesktop } = require('../src/utils/desktop-open');
+const { revealItem, explorerShell, linkFor } = require('../src/utils/reveal');
+const { openOnDesktop, startChild } = require('../src/utils/desktop-open');
 const { runAs } = require('../src/utils/session-user');
 const { systemExe } = require('../src/utils/windows-paths');
 
@@ -26,7 +28,7 @@ describe('explorerShell: files, folders and links through the desktop of the per
     const { calls, electron, shell } = make();
     for (const p of ['C:\\Users\\Max Muster\\a, b & %TEMP%.pdf', 'C:\\x\\Ordner', 'C:\\x\\README', '\\\\nas\\share\\a.txt']) assert.equal(await shell.openPath(p), '');
     assert.deepEqual(calls.map((c) => c[0]), ['C:\\Users\\Max Muster\\a, b & %TEMP%.pdf', 'C:\\x\\Ordner', 'C:\\x\\README.', '\\\\nas\\share\\a.txt']);
-    for (const p of ['C:\\missing.txt', 'a.txt', '', null, 'shell:startup', 'https://example.com', 'C:\\a".txt', '\\\\?\\C:\\a.txt', '\\\\.\\pipe\\x']) assert.notEqual(await shell.openPath(p), '', String(p));
+    for (const p of ['C:\\missing.txt', 'a.txt', '', null, 'shell:startup', 'https://example.com', 'C:\\a".txt', '\\\\?\\C:\\a.txt', '\\\\.\\pipe\\x', '\\a\\b.txt', 'C:b.txt', 'C:\\a\\b.txt:s.txt']) assert.notEqual(await shell.openPath(p), '', String(p));
     assert.equal(calls.length, 4);
     assert.deepEqual(electron.calls, [], 'never Electron itself');
   });
@@ -41,6 +43,26 @@ describe('explorerShell: files, folders and links through the desktop of the per
     }
     assert.equal(calls.length, good.length);
     assert.deepEqual(electron.calls, []);
+  });
+
+  it('a link is handed on as the parser writes it', () => {
+    const forms = {
+      ' https://x.example ': 'https://x.example/', 'HTTPS://X.example': 'https://x.example/', 'https:\\\\x.example\\a': 'https://x.example/a',
+      'https://x.example/a b': 'https://x.example/a%20b', 'https://x.example/a"b': 'https://x.example/a%22b', 'https://x.example/?q="b c': 'https://x.example/?q=%22b%20c',
+      'https://x.example/#"b c': 'https://x.example/#%22b%20c', 'https://a"b c:d"@x.example/': 'https://a%22b%20c:d%22@x.example/', 'https://x.example/\na\tb': 'https://x.example/ab',
+      'https://x.example/ä?ö': 'https://x.example/%C3%A4?%C3%B6', "https://x.example/it's": "https://x.example/it's",
+    };
+    for (const [raw, href] of Object.entries(forms)) assert.equal(linkFor(raw), href, JSON.stringify(raw));
+    for (const raw of ['https://x"y.example/', 'https://x y.example/', 'https://', 'tel:+49 89', 'tel:110 ', 'ms-settings:signinoptions ']) {
+      const out = linkFor(raw);
+      assert.ok(out === null || out === raw.trim(), raw);
+    }
+    for (const c of ['"', ' ', '\\', '\n', '\u0000', '\u007f', '\t']) {
+      for (const raw of [`https://x.example/a${c}b`, `https://x.example/?a${c}b`, `https://x.example/#a${c}b`, `https://a${c}b@x.example/`, `https://x${c}y.example/`]) {
+        const out = linkFor(raw);
+        assert.ok(out === null || !/["\\\s\u0000-\u0020\u007f]/.test(out), JSON.stringify([raw, out])); // eslint-disable-line no-control-regex
+      }
+    }
   });
 
   it('shown in its folder: explorer.exe of Windows, the path in quotation marks', async () => {
@@ -70,15 +92,39 @@ describe('explorerShell: files, folders and links through the desktop of the per
     assert.equal(explorerShell(null), null);
   });
 
-  it('openOnDesktop does not wait for ever, and has one kind of error', async () => {
-    const start = Date.now();
-    await assert.rejects(openOnDesktop('C:\\a', { limitMs: 30, run: () => new Promise(() => {}) }), (e) => e.code === 'timeout');
-    assert.ok(Date.now() - start < 1000);
-    await assert.rejects(openOnDesktop('C:\\a', { run: () => { throw new Error('koffi'); } }), (e) => e.code === 'failed');
-    for (const bad of ['', null, 'a\0b']) await assert.rejects(openOnDesktop(bad, { run: async () => {} }), (e) => e.code === 'failed');
-    const got = [];
-    await openOnDesktop('x', { args: 'y', run: async (...a) => { got.push(a); } });
-    assert.deepEqual(got, [['x', 'y']]);
+  it('openOnDesktop: an own process for each order, ended after its answer, its end or the limit', async () => {
+    const made = [];
+    const child = (does) => () => {
+      const c = new EventEmitter();
+      c.killed = 0;
+      c.kill = () => { c.killed += 1; };
+      c.send = (m) => { c.got = m; setImmediate(() => does(c)); };
+      made.push(c);
+      return c;
+    };
+    await openOnDesktop('x', { args: 'y', start: child((c) => c.emit('message', { ok: true })) });
+    assert.deepEqual(made[0].got, { target: 'x', args: 'y' });
+    const fails = { no_desktop: (c) => c.emit('message', { code: 'no_desktop', detail: 'd' }), failed: (c) => c.emit('exit', 1), timeout: () => {} };
+    for (const [code, does] of Object.entries(fails)) await assert.rejects(openOnDesktop('x', { limitMs: 30, start: child(does) }), (e) => e.code === code);
+    await assert.rejects(openOnDesktop('x', { start: () => { throw Object.assign(new Error('spawn'), { code: 'ENOENT' }); } }), (e) => e.code === 'failed');
+    assert.ok(made.every((c) => c.killed === 1));
+    for (const bad of ['', null, 'a\0b']) await assert.rejects(openOnDesktop(bad), (e) => e.code === 'failed');
+
+    const hanging = [1, 2, 3, 4].map(() => openOnDesktop('x', { limitMs: 50, start: child(() => {}) }).catch((e) => e.code));
+    await assert.rejects(openOnDesktop('x', { start: child(() => {}) }), (e) => e.code === 'busy');
+    assert.deepEqual(await Promise.all(hanging), ['timeout', 'timeout', 'timeout', 'timeout']);
+    await openOnDesktop('x', { start: child((c) => c.emit('message', { ok: true })) });
+  });
+
+  it('a process that hangs is really ended, and keeps nobody from ending', async () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'gc-desk-')), 'hangs.js');
+    fs.writeFileSync(file, "process.on('message', () => { for (;;); });");
+    let pid;
+    const start = () => { const c = startChild(file); pid = c.pid; return c; };
+    await assert.rejects(openOnDesktop('x', { limitMs: 1500, start }), (e) => e.code === 'timeout');
+    for (let i = 0; i < 100; i++) { try { process.kill(pid, 0); } catch { pid = null; break; } await new Promise((r) => { setTimeout(r, 50); }); }
+    assert.equal(pid, null);
+    fs.rmSync(path.dirname(file), { recursive: true });
   });
 
   it('nobody in the core uses Electron\'s shell itself', () => {
