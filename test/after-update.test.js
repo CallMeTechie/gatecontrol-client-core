@@ -3,7 +3,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { remember, take, connectsAtStart, MAX_AGE_MS } = require('../src/utils/after-update');
+const { remember, look, forget, take, connectsAtStart, MAX_AGE_MS } = require('../src/utils/after-update');
 
 function memory() {
   const m = new Map();
@@ -41,6 +41,22 @@ describe('after an update', () => {
       assert.equal(take(s, UPDATED), null);
       assert.equal(s.m.size, 0);
     }
+  });
+
+  it('kept until the window is there: the start after one that broke off is still the one after the update', () => {
+    const s = memory();
+    const was = { connected: true, blocking: false, offByPerson: false, hidden: true };
+    remember(s, was, { now: 1000 });
+    assert.deepEqual(look(s, UPDATED, { now: 2000 }), was);
+    assert.deepEqual(look(s, ['app.exe'], { now: 3000 }), was); // by hand or by Windows, after a crash
+    forget(s);
+    assert.equal(look(s, UPDATED, { now: 4000 }), null);
+    remember(s, was, { now: 1000 });
+    assert.equal(look(s, ['app.exe'], { now: 2000 }), null); // the installer has not started it: an update that was broken off
+    assert.equal(s.m.size, 0);
+    remember(s, was, { now: 1000 });
+    look(s, UPDATED, { now: 2000 });
+    assert.equal(look(s, ['app.exe'], { now: 2000 + MAX_AGE_MS }), null);
   });
 
   it('only a clear yes is a yes', () => {

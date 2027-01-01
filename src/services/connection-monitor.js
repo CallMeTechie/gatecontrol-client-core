@@ -84,6 +84,9 @@ class ConnectionMonitor {
     return true;
   }
 
+  /** Asks the server now whether this device is blocked (while a connection is being restored, connection-flow `silent`). */
+  askPeer() { return this._checkPeerStatus({ now: true }); }
+
   /**
    * Admin request for a support bundle (request timestamp, true, or null =
    * no request). Hands it to onSupportBundleRequest; never throws.
@@ -185,10 +188,10 @@ class ConnectionMonitor {
    * Peer-Status beim Server prüfen (alle N Zyklen).
    * Löst onPeerDisabled aus wenn Peer deaktiviert wurde.
    */
-  async _checkPeerStatus() {
+  async _checkPeerStatus({ now = false } = {}) {
     if (!this.apiClient || (!this.onPeerDisabled && !this.onSupportBundleRequest)) return;
 
-    if (this._peerCheckMinMs) {
+    if (now) { /* asked for */ } else if (this._peerCheckMinMs) {
       if (Date.now() - this._lastPeerCheck < this._peerCheckMinMs) return;
     } else {
       this._peerCheckCounter++;

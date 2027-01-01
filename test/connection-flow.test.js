@@ -7,7 +7,7 @@ const { createConnectionFlow, inOrder } = require('../src/lifecycle/connection-f
 const turn = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 
 /** A flow with a tunnel and a kill switch that write down what they do; `hold(name)` stops at a step until released. */
-function setup({ wanted = true, verify, maxRetries = 3, blocks = true, reconnectDelay = () => 1, log = { info() {}, warn() {}, debug() {}, error() {} } } = {}) {
+function setup({ wanted = true, verify, addresses, maxRetries = 3, blocks = true, reconnectDelay = () => 1, log = { info() {}, warn() {}, debug() {}, error() {} } } = {}) {
   const seen = []; const held = new Map(); const fails = [];
   const at = async (name) => { seen.push(name); const h = held.get(name); if (h) { h.reached(); await h.gate; } };
   const hold = (name) => {
@@ -29,8 +29,8 @@ function setup({ wanted = true, verify, maxRetries = 3, blocks = true, reconnect
     disconnect: async () => { await at('tunnel down'); world.tunnel = false; },
   };
   const flow = createConnectionFlow({
-    log, tunnel, killSwitch, reconnectDelay, maxRetries,
-    verify: verify && (async () => { await at('verify'); return verify(); }),
+    log, tunnel, killSwitch, reconnectDelay, maxRetries, addresses,
+    verify: verify && (async (o) => { await at('verify'); return verify(o); }),
   });
   const says = [];
   const handlers = {
@@ -168,13 +168,6 @@ describe('connection flow', () => {
     const s = setup({ verify: () => false });
     assert.equal(await s.connect(), false);
     assert.deepEqual([s.says, s.world.tunnel], [['failed no_handshake'], false]);
-    // restoring does not ask: without a network there is no answer yet
-    let answers = true;
-    const t = setup({ verify: () => answers });
-    await t.connect();
-    answers = false;
-    assert.equal(await t.flow.reconnect(t.handlers), true);
-    assert.equal(t.world.tunnel, true);
   });
 
   it('restoring: tries again after errors, never after „aborted“; gives up after maxRetries', async () => {
@@ -237,6 +230,94 @@ describe('connection flow', () => {
     assert.equal(await t.flow.reconnect(t.handlers), true);
     assert.deepEqual([t.world.blocks, t.flow.up], [true, true]);
   });
+
+  it('restoring: connected only when the server has answered; until then the tunnel stands, and is built anew less and less often', async () => {
+    let asked = 0;
+    let answers = true;
+    const s = setup({ verify: () => { asked += 1; return answers; } });
+    await s.connect();
+    s.says.length = 0; s.seen.length = 0; asked = 0; answers = false;
+    const restoring = s.flow.reconnect(s.handlers);
+    while (asked < 6) await turn(1);
+    assert.deepEqual([s.says, s.flow.up, s.flow.reconnecting], [[], false, true]);
+    assert.ok(s.seen.filter((x) => x === 'tunnel').length <= 3, '1 + 2 + 3 questions');
+    answers = true;
+    assert.equal(await restoring, true);
+    assert.deepEqual([s.says, s.flow.up, s.world.blocks], [['connected'], true, true]);
+
+    answers = false;
+    const again = s.flow.reconnect(s.handlers);
+    await turn(20); // more often than maxRetries: it does not give up
+    await s.disconnect();
+    assert.equal(await again, false);
+    assert.deepEqual([s.says.slice(1), s.flow.up, s.world.blocks], [['disconnected'], false, false]);
+  });
+
+  it('restoring without an answer: the app is told after every tunnel, with no tunnel; it may end the run', async () => {
+    let answers = true;
+    const asked = [];
+    const s = setup({ verify: (o) => { asked.push(o.calm); return answers; } });
+    await s.connect();
+    answers = false; asked.length = 0; s.says.length = 0;
+    let told = 0;
+    const restoring = s.flow.reconnect({ ...s.handlers, silent: async () => {
+      told += 1;
+      assert.equal(s.world.tunnel, false);
+      assert.equal(s.world.blocks, true);
+      if (told === 1) throw new Error('the server cannot be reached');
+      if (told === 3) await s.disconnect(); // the device is blocked
+    } });
+    assert.equal(await restoring, false);
+    assert.deepEqual([told, s.says, s.world.tunnel, s.flow.busy], [3, ['disconnected'], false, false]);
+    assert.deepEqual(asked, [false, true, true, true, true, true], 'calm from the second question on');
+  });
+
+  it('a question that fails is no answer: connecting fails as without one, restoring goes on', async () => {
+    let broken = true;
+    const s = setup({ verify: () => { if (broken) throw new Error('getStats'); return true; } });
+    assert.equal(await s.connect(), false);
+    assert.deepEqual(s.says, ['failed no_handshake']);
+    broken = false;
+    await s.connect();
+    broken = true; s.says.length = 0;
+    const restoring = s.flow.reconnect(s.handlers);
+    await turn(20);
+    assert.deepEqual([s.says, s.flow.reconnecting], [[], true]);
+    broken = false;
+    assert.equal(await restoring, true);
+    assert.deepEqual(s.says, ['connected']);
+  });
+
+  for (const how of ['wake()', 'a new address']) {
+    it(`${how}: the tunnel is built anew at once, one that is young gets its time`, async (t) => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+      const turns = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
+      const go = async (ms) => { for (let n = 0; n < ms; n += 100) { t.mock.timers.tick(100); await turns(); } };
+      let net = ['a 1'];
+      let up = true;
+      const s = setup({ addresses: () => net, reconnectDelay: () => 2000, verify: () => up || new Promise((r) => { setTimeout(r, 30000, false); }) });
+      const first = s.connect(); await turns(); await first;
+      up = false;
+      const restoring = s.flow.reconnect(s.handlers);
+      const tunnels = () => s.seen.filter((x) => x === 'tunnel').length;
+      const back = () => { if (how === 'wake()') s.flow.wake(); else net = [...net, `a ${net.length + 1}`]; };
+      await go(400000);
+      const before = tunnels();
+      await go(20000);
+      net = []; await go(4000); net = ['a 1'];
+      back();
+      await go(5000);
+      assert.equal(tunnels(), before + 1);
+      back(); await go(2500); // the new tunnel is young
+      assert.equal(tunnels(), before + 1);
+      await go(6000);
+      assert.equal(tunnels(), before + 2);
+      const off = s.disconnect(); await turns(); await off;
+      assert.equal(await restoring, false);
+      back(); await go(60000);
+      assert.equal(tunnels(), before + 2);
+    });
+  }
 
   it('a connect that is still busy when the connection is lost: the log names the reason', async () => {
     const said = [];
