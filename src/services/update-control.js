@@ -104,10 +104,7 @@ class UpdateControl {
   }
 
   async prepareInstall() {
-    let a = await this._area.prepare();
-    // the file is gone since the last answer: it is loaded once more
-    if (!a.ok && a.code === 'not_ready' && await this.ensureUpdate()) a = await this._area.prepare();
-    return this._told(a);
+    return this._told(await this._area.prepare());
   }
 
   async launchInstaller() { return this._told(await this._area.launch()); }
