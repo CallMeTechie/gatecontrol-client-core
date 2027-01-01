@@ -322,6 +322,7 @@ class GateDropService extends EventEmitter {
       sink: async (meta) => {
         if (run.ended) throw new GateDropError('another server or token is set up', { code: 'server_changed' });
         const target = await this._sink(meta);
+        target.stream.on('error', () => {}); // end() may come before anybody reads from it
         const abort = async () => { run.open.delete(target); await target.abort(); };
         if (run.ended) { await abort(); throw new GateDropError('another server or token is set up', { code: 'server_changed' }); }
         run.open.add(target);
