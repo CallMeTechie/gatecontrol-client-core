@@ -169,7 +169,12 @@ describe('service for the VPN (trial)', { skip }, () => {
     const port = await new Promise((resolve, reject) => {
       let out = '';
       proc.once('error', reject).once('exit', (code) => reject(new Error(`peer ended: ${code}`)));
-      proc.stdout.on('data', (d) => { out += d; if (out.includes('\n')) resolve(JSON.parse(out).port); });
+      proc.stdout.on('data', (d) => {
+        if (verbose) process.stdout.write(String(d).replace(/^/gm, `${new Date().toISOString().slice(11, 23)} `));
+        out += d;
+        const m = /\{"port":(\d+)\}/.exec(out);
+        if (m) resolve(Number(m[1]));
+      });
       proc.stdin.write(`${JSON.stringify({ privateKey: hex(server.privateKey), clientPublicKey: hex(client.publicKey), presharedKey: hex(psk), address: tunnelAddress, clientAddress: '10.98.7.2' })}\n`);
     });
     fs.writeFileSync(path.join(DATA, 'tunnel.conf'), [
