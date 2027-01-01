@@ -25,6 +25,7 @@ const {
   BRIDGE_FLOWS, isBridgeNet, isBridgeId,
 } = require('../utils/messenger');
 const scan = require('../utils/scan');
+const { isRedirected } = require('../utils/same-origin');
 
 const JSON_TIMEOUT_MS = 15000;
 // POST bridges/:network/login/:process/:step waits at the server for the phone (up to 15 s per call).
@@ -82,6 +83,7 @@ function toMessengerError(err) {
     return new MessengerError(message, { status: res.status, code, body: data && typeof data === 'object' ? data : null, retryAfter });
   }
   const c = err && err.code;
+  if (isRedirected(err)) return new MessengerError('the server redirects to another address', { code: 'redirected' });
   // a file on this PC, not the connection
   if (c === 'ENOSPC' || c === 'EDQUOT') return new MessengerError('no space left on this PC', { code: 'disk_full' });
   if (typeof c === 'string' && (FILE_CALLS.has(err.syscall) || FILE_CODES.has(c))) return new MessengerError(`a file on this PC could not be read or written (${c})`, { code: 'file_access' });

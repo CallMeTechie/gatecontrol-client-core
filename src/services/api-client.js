@@ -13,6 +13,7 @@ const os = require('os');
 const zlib = require('zlib');
 const { getMachineFingerprint } = require('../utils/machine-id');
 const { isSafeExternalUrl } = require('../utils/external-url');
+const { sameOrigin, isRedirected } = require('../utils/same-origin');
 
 // The one-time portal login link must arrive quickly; otherwise the client
 // opens the plain portal URL instead of keeping the user waiting.
@@ -99,6 +100,7 @@ class ApiClient {
     this.client = axios.create({
       baseURL: this.serverUrl.replace(/\/+$/, ''),
       timeout: 15000,
+      ...sameOrigin(this.serverUrl),
       headers: {
         'Content-Type': 'application/json',
         ...this.buildHeaders(),
@@ -109,6 +111,7 @@ class ApiClient {
     this.client.interceptors.response.use(
       (res) => res,
       (err) => {
+        if (isRedirected(err)) err = Object.assign(new Error('the server redirects to another address', { cause: err }), { code: 'redirected', config: err.config });
         if (err.response) {
           this.log.warn(`API ${err.response.status}: ${err.config?.url}`);
         } else {
@@ -257,6 +260,7 @@ class ApiClient {
       },
       {
         timeout: options.timeout || 15000,
+        ...sameOrigin(serverUrl),
         headers: {
           'Content-Type': 'application/json',
           'X-Client-Platform': options.clientPlatform || 'windows',

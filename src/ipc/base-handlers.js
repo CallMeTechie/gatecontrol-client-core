@@ -40,6 +40,7 @@ const { registerNotesHandlers } = require('./notes-handlers');
 const { registerPlacesHandlers } = require('./places-handlers');
 const MapService = require('../services/map-service');
 const { createUserFolders } = require('../utils/user-folders');
+const { sameOrigin, isRedirected } = require('../utils/same-origin');
 
 // Server error codes of POST /api/v1/client/enroll → i18n keys
 const ENROLL_ERRORS = {
@@ -62,6 +63,7 @@ function logExportName(app, d) {
 
 function enrollErrorMessage(err) {
   const status = err && err.response && err.response.status;
+  if (isRedirected(err)) return t('server.redirected');
   if (status === 429) return t('server.enrollRateLimited');
   const code = (err && err.response && err.response.data && err.response.data.error) || (err && err.code);
   const key = ENROLL_ERRORS[code];
@@ -555,7 +557,7 @@ function registerBaseHandlers(electronIpc, ctx) {
       return { success: true, peerId: info.peerId };
     } catch (err) {
       now.back();
-      return { success: false, error: err.message };
+      return { success: false, error: isRedirected(err) ? t('server.redirected') : err.message };
     }
   });
 
@@ -570,7 +572,7 @@ function registerBaseHandlers(electronIpc, ctx) {
         // that the server answers (401 without a token is the expected reply).
         const axios = require('axios');
         try {
-          await axios.get(`${url}/api/v1/client/ping`, { timeout: 10000 });
+          await axios.get(`${url}/api/v1/client/ping`, { timeout: 10000, ...sameOrigin(url) });
         } catch (err) {
           if (!err.response) throw err;
         }
@@ -581,13 +583,14 @@ function registerBaseHandlers(electronIpc, ctx) {
         const res = await axios.get(`${url}/api/v1/client/ping`, {
           headers: { 'X-API-Token': apiKey },
           timeout: 10000,
+          ...sameOrigin(url),
         });
         return { success: res.data?.ok === true };
       }
       await apiClient.ping();
       return { success: true };
     } catch (err) {
-      return { success: false, error: err.message };
+      return { success: false, error: isRedirected(err) ? t('server.redirected') : err.message };
     }
   });
 

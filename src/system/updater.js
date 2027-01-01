@@ -61,6 +61,7 @@ const { adminDir, hold } = require('../utils/admin-dir');
 const { systemDir } = require('../utils/windows-paths');
 const HC = require('../utils/home-cache');
 const { fetchLan } = require('../services/home-cache');
+const { sameOrigin: stayAt } = require('../utils/same-origin');
 
 const CHECK_DELAY = 10000;       // 10s nach App-Start
 const CHECK_INTERVAL = 21600000; // 6 Stunden
@@ -373,6 +374,7 @@ class Updater {
           ...HC.localHeaders(this.getInterfaces),
         },
         timeout: 15000,
+        ...stayAt(this.serverUrl),
       });
 
       const data = res.data || {};
