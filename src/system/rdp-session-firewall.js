@@ -34,7 +34,10 @@ const CLEANUP_PS = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
 $n = 0
 foreach ($r in @(Get-NetFirewallRule -DisplayName 'GateControl RDP fw_*' -PolicyStore PersistentStore)) { Remove-NetFirewallRule -Name $r.Name; $n++ }
-"$n"
+$left = -1
+try { $left = @(Get-NetFirewallRule -DisplayName 'GateControl RDP fw_*' -PolicyStore PersistentStore -ErrorAction Stop).Count }
+catch { if ("$($_.CategoryInfo.Category)" -eq 'ObjectNotFound') { $left = 0 } }
+if ($left -eq 0) { "$n" } else { 'left' }
 `;
 
 // the group "Remote Desktop" (indirect string, the same on every display language)
@@ -82,13 +85,17 @@ class RdpSessionFirewall {
     this.log.info(`RDP session rule opened for ${ip}`);
   }
 
-  /** Remove the rule of this session (no error when it is gone). */
+  /** Remove the rule of this session (no error when it is gone; one when it is still there). */
   async close(sessionKey) {
     const name = RdpSessionFirewall.ruleName(sessionKey);
-    await this._netsh(['advfirewall', 'firewall', 'delete', 'rule', `name=${name}`]).catch(() => {});
+    await this._netsh(['advfirewall', 'firewall', 'delete', 'rule', `name=${name}`]).catch(async (err) => {
+      // netsh says the same for „no such rule“ as for „not possible“: is it there?
+      const there = await this._netsh(['advfirewall', 'firewall', 'show', 'rule', `name=${name}`]).then(() => true, (e) => !(e && e.code === 1));
+      if (there) throw new Error(`the rule is still there: ${err && err.message}`);
+    });
   }
 
-  /** Remove every "GateControl RDP fw_*" rule → how many (null when unknown). */
+  /** Remove every "GateControl RDP fw_*" rule → how many (null when one is left, or unknown). */
   async closeAll() {
     try {
       const { stdout } = await this._ps(CLEANUP_PS);

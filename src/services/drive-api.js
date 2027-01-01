@@ -103,6 +103,7 @@ const os = require('os');
 const path = require('path');
 const axios = require('axios');
 const MessengerApi = require('./messenger-api');
+const { knowInstallation } = require('../utils/account-job');
 const GateDropApi = require('./gatedrop-api');
 const drive = require('../utils/drive');
 const OV = require('../utils/drive-overview');
@@ -259,6 +260,7 @@ class DriveApi {
   // ── Who, where ───────────────────────────────────────────
 
   async me() {
+    await knowInstallation(this);
     const m = drive.normalizeMe(await this.api('GET', 'me'));
     this._features = { list: m.features, at: Date.now() };
     return m;

@@ -567,6 +567,8 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
     const p = url.pathname;
+    // which installation it is (state.ping), or no answer to that (state.pingFails); not among the requests of the plugin
+    if (p === '/api/v1/client/ping') return state.pingFails ? json(res, 503, { ok: false }) : json(res, 200, { ok: true, ...(state.ping || {}) });
     state.requests.push({ method: req.method, path: p, query: Object.fromEntries(url.searchParams) });
     if (req.headers['x-gc-local'] !== undefined) state.local.push({ method: req.method, route: p.startsWith(API) ? p.slice(API.length) : p, value: req.headers['x-gc-local'] });
     // Drive 1.12: the ZIP of a selection as GateControl's bearer link (no login)

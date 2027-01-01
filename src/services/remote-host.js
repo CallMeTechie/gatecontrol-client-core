@@ -29,16 +29,25 @@
  * ended it.
  *
  * status: 'off' | 'starting' | 'ready' | 'rdp_off' | 'home' | 'no_right' | 'unavailable' | 'offline' | 'error'
+ * stillOpen: a rule could not be closed; it is tried again until it is gone
  * screen: { enabled, status: 'off' | 'ready' | 'unavailable', session: ScreenShare.status() | null }
- * Events: 'state' (status()), 'request' ({ requestId, from: { userId, name }, mode, via, kind, expiresAt } | null)
+ * Events: 'state' (status()), 'request' ({ requestId, from: { userId, name }, mode, via, kind, expiresAt } | null),
+ *   'switchedOff' ({ rdp, screen, answered }: these were on for somebody else, or that is not certain, see resetForNewServer();
+ *                 answered: the server said who is signed in)
  */
 
 const { EventEmitter } = require('events');
 const { IPV4_RE } = require('../utils/validation');
 const RemoteHostApi = require('./remote-host-api');
+const { storedOwner, whose } = require('../utils/account-job');
 const { SESSION_KEY_RE } = require('../utils/rdp-session');
 
 const SIGNAL_TOPIC = 'plugin:gatecontrol-remote:remote_signal';
+const OWNER_KEY = 'remote.owner';
+const WHO_TRIES = 6;
+const WHO_PAUSE_MS = 5000;
+const CLOSE_AGAIN_MS = [5000, 15000, 30000, 60000, 300000]; // the last one from then on
+const QUIT_MS = 5000;
 const HEARTBEAT_MS = 60000;
 const REQUEST_MS = 30000;
 const MAX_RULE_MS = 8 * 3600000;
@@ -57,10 +66,13 @@ class RemoteHost extends EventEmitter {
    * @param {object} [o.log]
    * @param {string} [o.name] - the PC's name (os.hostname())
    * @param {string} [o.appVersion]
+   * @param {object} [o.store] - { get, set }: for whom the switches are on (OWNER_KEY)
+   * @param {(ms: number) => Promise<void>} [o.pause] - tests
    * @param {() => number} [o.now]
    * @param {Function} [o.setTimer] / [o.clearTimer] - tests
    */
-  constructor({ api, firewall, info, notificationCenter = null, screenShare = null, log, name = null, appVersion = null, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  constructor({ api, firewall, info, notificationCenter = null, screenShare = null, log, name = null, appVersion = null, store = null,
+    pause = (ms) => new Promise((r) => { const timer = setTimeout(r, ms); if (timer.unref) timer.unref(); }), now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
     super();
     this.api = api;
     this.screenShare = screenShare;
@@ -69,14 +81,22 @@ class RemoteHost extends EventEmitter {
     this.log = log || noopLog();
     this.name = name || require('os').hostname();
     this.appVersion = appVersion;
+    this.store = store;
+    this.pause = pause;
     this.now = now;
     this._set = setTimer;
     this._clear = clearTimer;
     this._timers = new Map(); // beat | code | request → timer
     this._rules = new Map(); // sessionKey → { allow, untilTimer }
+    this._open = new Map(); // what could not be closed: sessionKey → is it reported when it is (an access, or null)
+    this._openAll = false; // the same of rules nobody knows the key of
+    this._closeTry = 0;
+    this._opening = 0;
     this._state = { enabled: false, status: 'off', deviceId: null, shareMode: 'code', allowOpen: true, code: null, codeExpiresAt: null, request: null, sessions: 0, builtInOpen: null, edition: null, error: null,
       rdpAvailable: null, screenEnabled: false, screenStatus: 'off' };
     this._seq = 0;
+    this._deciding = null; // a promise while it is asked whether the person of now is the one the switches are on for
+    this._access = 0; // another server or token: what was asked for before counts no more
     this._screenRequest = null; // the request whose picture runs (or ran): { requestId }
     if (screenShare) screenShare.on('session', (st) => this._onScreen(st));
     if (notificationCenter && typeof notificationCenter.addPushHandler === 'function') {
@@ -88,7 +108,7 @@ class RemoteHost extends EventEmitter {
   status() {
     const s = this._state;
     return { enabled: s.enabled, status: s.status, deviceId: s.deviceId, shareMode: s.shareMode, allowOpen: s.allowOpen, code: s.code, codeExpiresAt: s.codeExpiresAt,
-      request: s.request ? { ...s.request } : null, sessions: this._rules.size, builtInOpen: s.builtInOpen, edition: s.edition, error: s.error, rdpAvailable: s.rdpAvailable,
+      request: s.request ? { ...s.request } : null, sessions: this._rules.size, stillOpen: this._open.size > 0 || this._openAll, builtInOpen: s.builtInOpen, edition: s.edition, error: s.error, rdpAvailable: s.rdpAvailable,
       screen: { supported: !!this.screenShare, enabled: s.screenEnabled, status: s.screenStatus, session: this.screenShare ? this.screenShare.status() : null } };
   }
 
@@ -111,15 +131,20 @@ class RemoteHost extends EventEmitter {
 
   /** App start: clean up the rules, then register when a switch is on (screen: "Bildschirm teilen", stage 7). */
   async start(enabled, screen = false) {
-    await this.firewall.closeAll();
+    await this._closeAll();
     this._state.screenEnabled = screen === true && !!this.screenShare;
-    if (enabled) return this.enable();
-    if (this._state.screenEnabled) return this._register();
+    this._state.enabled = enabled === true;
+    if (this._wanted()) {
+      // set up anew, and the app ended before it was decided
+      const kept = this._kept();
+      return kept && kept.access !== this.api.access() ? this._decide() : this._register();
+    }
     return this.status();
   }
 
   /** The switch "Remote Desktop erlauben" is on → registers the PC; returns status(). */
   async enable() {
+    while (this._deciding) await this._deciding;
     this._state.enabled = true;
     return this._register();
   }
@@ -127,6 +152,7 @@ class RemoteHost extends EventEmitter {
   /** Stage 7: "Bildschirm teilen" on / off. Off ends a running session; with both switches off the PC signs off. */
   async setScreen(on) {
     if (on && !this.screenShare) throw Object.assign(new Error('screen sharing not available'), { code: 'unsupported' });
+    while (on && this._deciding) await this._deciding;
     this._update({ screenEnabled: on === true });
     if (!on) {
       if (this.screenShare && this.screenShare.busy) this.screenShare.stop('switched_off');
@@ -139,6 +165,7 @@ class RemoteHost extends EventEmitter {
 
   /** Register (or update) the PC with what its switches offer now. */
   async _register() {
+    if (this._deciding) return this.status(); // it follows, or not
     const seq = ++this._seq;
     this._update({ status: 'starting', error: null });
     const det = await this.info.detect();
@@ -150,13 +177,15 @@ class RemoteHost extends EventEmitter {
       // Windows Home with only "Remote Desktop erlauben": nothing to offer (the app shows "Bildschirm teilen");
       // a PC registered for its screen before signs off
       if (this._state.deviceId) {
-        for (const k of [...this._timers.keys()]) this._timer(k, null);
+        for (const k of [...this._timers.keys()]) if (k !== 'close') this._timer(k, null);
         this._update({ deviceId: null, code: null, codeExpiresAt: null });
         try { await this.api.unregister(); } catch (err) { this.log.warn('Remote host: sign-off failed:', err && err.code); }
       }
       this._update({ status: det.rdpAvailable === false && this._state.enabled ? 'home' : 'off' });
       return this.status();
     }
+    // also at a server without the plugin, where the old way goes on
+    this._keep().catch((err) => this.log.debug('Remote host: person not known', err && err.code));
     let r;
     try {
       r = await this.api.register({ name: this.name, edition: det.edition || 'pro',
@@ -168,15 +197,18 @@ class RemoteHost extends EventEmitter {
       return this._failed(err, true);
     }
     if (seq !== this._seq) return this.status();
+    const builtInOpen = rdpOn ? await Promise.resolve(this.firewall.builtInOpen()).catch(() => null) : null;
+    if (seq !== this._seq) return this.status();
     const h = (r && r.host) || {};
     const fresh = !this._state.deviceId || this._state.deviceId !== (h.deviceId || null);
     // a plugin before 1.5 does not know the screen of a PC (no `screen` in the answer)
     const screenOk = screenOn && !!(h.screen && h.screen.view === true);
     this._update({ deviceId: h.deviceId || null, shareMode: h.shareMode === 'open' ? 'open' : 'code', allowOpen: h.allowOpen !== false,
-      status: rdpOn && h.state === 'rdp_off' ? 'rdp_off' : 'ready', builtInOpen: rdpOn ? await this.firewall.builtInOpen() : null,
+      status: rdpOn && h.state === 'rdp_off' ? 'rdp_off' : 'ready', builtInOpen,
       screenStatus: screenOn ? (screenOk ? 'ready' : 'unavailable') : 'off' });
     if (rdpOn) await this._restoreRules();
     else for (const key of [...this._rules.keys()]) await this._closeRule(key, false);
+    if (seq !== this._seq) return this.status();
     if (fresh || !this._state.code) await this.newCode();
     this._timer('beat', HEARTBEAT_MS, () => this.heartbeat());
     return this.status();
@@ -202,7 +234,7 @@ class RemoteHost extends EventEmitter {
     if (this._state.screenEnabled && this.screenShare) {
       if (this._state.request && this._state.request.kind !== 'screen') this._endRequest(false);
       for (const key of [...this._rules.keys()]) await this._closeRule(key, false);
-      await this.firewall.closeAll();
+      await this._closeAll();
       return this._register();
     }
     return this._signOff();
@@ -212,27 +244,112 @@ class RemoteHost extends EventEmitter {
   async _signOff() {
     this._seq++;
     if (this.screenShare && this.screenShare.busy) this.screenShare.stop('switched_off');
-    for (const k of [...this._timers.keys()]) this._timer(k, null);
+    for (const k of [...this._timers.keys()]) if (k !== 'close') this._timer(k, null);
     const wasRegistered = !!this._state.deviceId && this._state.status !== 'unavailable';
     this._update({ enabled: false, screenEnabled: false, screenStatus: 'off', status: 'off', code: null, codeExpiresAt: null, request: null, deviceId: null, error: null });
     this.emit('request', null);
     for (const key of [...this._rules.keys()]) await this._closeRule(key, false);
-    await this.firewall.closeAll();
+    await this._closeAll();
     if (wasRegistered) { try { await this.api.unregister(); } catch (err) { this.log.warn('Remote host: sign-off failed:', err && err.code); } }
     return this.status();
+  }
+
+  /**
+   * Another server or token: what runs for the one before ends here (a shared screen, the rules of its sessions, a question
+   * that is open). The new one is told none of it. The switches stay on, and the PC is registered there, only when it is
+   * certainly the same person; else they are off: 'switchedOff' { rdp, screen }.
+   */
+  async resetForNewServer() {
+    this._access++;
+    this._seq++;
+    for (const k of [...this._timers.keys()]) if (k !== 'close') this._timer(k, null);
+    this._screenRequest = null;
+    this._update({ deviceId: null, status: this._wanted() ? 'starting' : 'off', screenStatus: 'off', shareMode: 'code', allowOpen: true, code: null, codeExpiresAt: null, request: null, error: null });
+    this.emit('request', null);
+    if (this.screenShare && this.screenShare.busy) this.screenShare.stop('switched_off');
+    // from here on no signal counts until it is decided (_push)
+    return this._decide(() => this._closeEvery());
+  }
+
+  async _closeEvery() {
+    for (const key of [...this._rules.keys()]) await this._closeRule(key, false);
+    await this._closeAll();
+  }
+
+  /** For whom the switches are on: { access, owner }, or null (never registered, or before this was kept). */
+  _kept() {
+    const v = this.store ? this.store.get(OWNER_KEY) : null;
+    return v && typeof v.access === 'string' && v.access ? { access: v.access, owner: storedOwner(v.owner) } : null;
+  }
+
+  /** A switch is on: kept is who is signed in. */
+  async _keep() {
+    if (!this.store) return;
+    const same = this._sameAccess();
+    const access = this.api.access();
+    const kept = this._kept();
+    if (kept && kept.access === access && kept.owner) return;
+    this.store.set(OWNER_KEY, { access, owner: null }); // also without an answer: another access is noticed
+    const owner = await this.api.person();
+    if (same() && owner) this.store.set(OWNER_KEY, { access, owner });
+  }
+
+  _decide(before = async () => {}) {
+    const same = this._sameAccess();
+    const mine = (async () => { await before(); return same() && this._wanted() ? this._askWho() : false; })().finally(() => { if (this._deciding === mine) this._deciding = null; });
+    this._deciding = mine;
+    return mine.then((go) => (go && this._wanted() ? this._register() : this.status()));
+  }
+
+  /** → may the PC be registered with the access of now? */
+  async _askWho() {
+    const same = this._sameAccess();
+    const kept = this._kept();
+    let now = null;
+    // right after a change the tunnel is made anew: no answer for a moment says nothing
+    for (let n = 0; kept && kept.owner && n < WHO_TRIES; n++) {
+      if (n) await this.pause(WHO_PAUSE_MS);
+      if (!same() || !this._wanted()) return false;
+      try { now = await this.api.person(); break; } catch (err) {
+        if (!(err && (err.transient || err.code === 'network' || err.code === 'timeout'))) break;
+      }
+    }
+    if (!same() || !this._wanted()) return false;
+    if (kept && whose(kept.owner, now) === 'same') {
+      this.store.set(OWNER_KEY, { access: this.api.access(), owner: now });
+      return true;
+    }
+    const was = { rdp: this._state.enabled, screen: this._state.screenEnabled, answered: !!now };
+    if (this.store) this.store.set(OWNER_KEY, null);
+    this.log.info('Remote host: off, it is not certain that it is the same person');
+    this._update({ enabled: false, screenEnabled: false, screenStatus: 'off', status: 'off' });
+    if (this._state.request) this._endRequest(false);
+    this.emit('switchedOff', was);
+    await this._closeEvery();
+    return false;
+  }
+
+  /** → () => is it still the access of now? (for what goes on after an answer) */
+  _sameAccess() {
+    const was = this._access;
+    return () => was === this._access;
   }
 
   /** Every 60 s and after changes: the state to the server, waiting requests back. */
   async heartbeat() {
     if (!this._wanted() || !this._state.deviceId) return this.status();
+    const same = this._sameAccess();
     const det = await this.info.detect();
+    if (!same()) return this.status();
     try {
       const r = await this.api.state({ rdp: { enabled: det.rdpEnabled !== false }, osUser: det.osUser, online: true });
+      if (!same()) return this.status();
       this._update({ shareMode: r.shareMode === 'open' ? 'open' : 'code', allowOpen: r.allowOpen !== false,
         status: this._state.enabled && det.rdpAvailable !== false && det.rdpEnabled === false ? 'rdp_off' : 'ready' });
       const p = Array.isArray(r.pending) ? r.pending[0] : null;
       if (p && !this._state.request) this._ask(p);
     } catch (err) {
+      if (!same()) return this.status();
       // the plugin forgot the PC (deleted by an administrator): register again
       if (err && err.code === 'not_found') { this._timer('beat', null); return this._register(); }
       this.log.debug('Remote host: heartbeat failed', err && err.code);
@@ -244,12 +361,15 @@ class RemoteHost extends EventEmitter {
   /** A new code (after every session, when one runs out, on request). */
   async newCode() {
     if (!this._wanted() || !this._state.deviceId) return this.status();
+    const same = this._sameAccess();
     try {
       const c = await this.api.code();
+      if (!same()) return this.status();
       this._update({ code: c.code, codeExpiresAt: c.expiresAt });
       const left = Date.parse(c.expiresAt) - this.now();
       this._timer('code', Number.isFinite(left) ? left + 500 : HEARTBEAT_MS, () => this.newCode());
     } catch (err) {
+      if (!same()) return this.status();
       this.log.debug('Remote host: no code', err && err.code);
       this._update({ code: null, codeExpiresAt: null });
       this._timer('code', HEARTBEAT_MS, () => this.newCode());
@@ -260,7 +380,9 @@ class RemoteHost extends EventEmitter {
   /** "Ohne Code für Berechtigte" on / off. */
   async setShareMode(mode) {
     const m = mode === 'open' ? 'open' : 'code';
+    const same = this._sameAccess();
     const r = await this.api.share(m);
+    if (!same()) return this.status();
     this._update({ shareMode: r.shareMode === 'open' ? 'open' : 'code' });
     return this.status();
   }
@@ -298,12 +420,13 @@ class RemoteHost extends EventEmitter {
     const cur = this._state.request;
     if (!cur || cur.requestId !== requestId) throw Object.assign(new Error('no such request'), { code: 'request_expired' });
     const allow = decision === 'allow';
+    const same = this._sameAccess();
     if (cur.kind === 'screen') return this._decideScreen(cur, allow, mode);
     try {
       await this.api.decide(requestId, allow ? 'allow' : 'deny', allow && mode === 'view' ? 'view' : undefined);
     } finally {
       // denied or failed: the code is used — show a new one; allowed: a new one after the session
-      this._endRequest(!allow);
+      if (same()) this._endRequest(!allow);
     }
     return this.status();
   }
@@ -314,13 +437,15 @@ class RemoteHost extends EventEmitter {
    */
   async _decideScreen(cur, allow, mode) {
     const granted = allow && cur.mode === 'control' && mode === 'control' ? 'control' : 'view';
+    const same = this._sameAccess();
     let r;
     try {
       r = await this.api.decide(cur.requestId, allow ? 'allow' : 'deny', allow ? granted : undefined);
     } catch (err) {
-      this._endRequest(true);
+      if (same()) this._endRequest(true);
       throw err;
     }
+    if (!same()) return this.status(); // nothing is shown to the one of before
     this._endRequest(!allow);
     if (!allow) return this.status();
     const scr = r && r.screen;
@@ -364,7 +489,7 @@ class RemoteHost extends EventEmitter {
   _push(n) {
     if (!n || n.kind !== 'data' || n.topic !== SIGNAL_TOPIC) return false;
     const d = n.data && typeof n.data === 'object' ? n.data : {};
-    if (!this._wanted()) return 'consumed';
+    if (!this._wanted() || this._deciding) return 'consumed';
     Promise.resolve().then(() => this._signal(d)).catch((err) => this.log.warn('Remote host: signal failed:', err && err.message));
     return 'consumed';
   }
@@ -393,9 +518,13 @@ class RemoteHost extends EventEmitter {
       await this.api.firewallReport(key, 'failed', 'invalid').catch(() => {});
       return;
     }
+    const same = this._sameAccess();
     try {
-      await this.firewall.open(key, d.allow, 3389);
+      this._opening++;
+      try { await this.firewall.open(key, d.allow, 3389); } finally { this._opening--; }
+      if (!same()) { await this._close(key, null); return; }
     } catch (err) {
+      if (!same()) return;
       this.log.warn('Remote host: rule not opened:', err && err.message);
       await this.api.firewallReport(key, 'failed', 'netsh').catch(() => {});
       return;
@@ -414,31 +543,99 @@ class RemoteHost extends EventEmitter {
     const r = this._rules.get(key);
     if (r && r.timer) this._clear(r.timer);
     this._rules.delete(key);
-    await this.firewall.close(key).catch(() => {});
+    const same = this._sameAccess();
+    const closed = await this._close(key, report ? this._access : null);
     this._update({});
-    if (report) {
-      await this.api.firewallReport(key, 'closed').catch(() => {});
+    if (report && same()) {
+      if (closed) await this.api.firewallReport(key, 'closed').catch(() => {});
       // the session is over: a new code
-      await this.newCode();
+      if (same()) await this.newCode();
     }
+  }
+
+  /** → is the rule gone? If not it is tried again until it is, and status() says `stillOpen`. */
+  async _close(key, report) {
+    try {
+      await this.firewall.close(key);
+      this._open.delete(key);
+      return true;
+    } catch (err) {
+      this.log.warn('Remote host: a rule could not be closed:', err && err.message);
+      this._open.set(key, report);
+      this._closeAgain();
+      return false;
+    }
+  }
+
+  /** Every rule of the sessions. null or an error: one may still be there. */
+  async _closeAll() {
+    const n = await Promise.resolve().then(() => this.firewall.closeAll()).catch((err) => {
+      if (err && err.code === 'unsupported') return 0; // there are none here
+      this.log.warn('Remote host: the rules could not be closed:', err && err.message);
+      return null;
+    });
+    if (typeof n === 'number') this._open.clear();
+    this._openAll = typeof n !== 'number';
+    if (this._openAll) this._closeAgain();
+    this._update({});
+    return !this._openAll;
+  }
+
+  _closeAgain() {
+    if (this._timers.has('close')) return;
+    const ms = CLOSE_AGAIN_MS[Math.min(this._closeTry++, CLOSE_AGAIN_MS.length - 1)];
+    this._timer('close', ms, () => { this._tryClose().catch((err) => this.log.warn('Remote host:', err && err.message)); });
+  }
+
+  async _tryClose() {
+    for (const [key, access] of [...this._open]) {
+      if (this._rules.has(key)) { this._open.delete(key); continue; } // in use again
+      if (await this._close(key, access) && access === this._access) await this.api.firewallReport(key, 'closed').catch(() => {});
+    }
+    // all at once only while no session needs its rule
+    if (this._openAll) { if (this._rules.size) this._closeAgain(); else await this._closeAll(); }
+    if (!this._open.size && !this._openAll) this._closeTry = 0;
+    this._update({});
   }
 
   /** After a start of the app: the rules the plugin still wants (the app removed all of them first). */
   async _restoreRules() {
+    const same = this._sameAccess();
     let list = [];
     try { list = ((await this.api.firewallList()) || {}).open || []; } catch { list = []; }
+    if (!same()) return;
     for (const x of list) await this._openRule(x);
   }
 
+  /** App exit: the screen ends at once; → resolves when the rules are gone too (or after QUIT_MS). */
   stop() {
     if (this.screenShare && this.screenShare.busy) this.screenShare.stop('switched_off');
+    const open = this.holdsRules;
+    this._access++;
+    this._seq++;
     for (const k of [...this._timers.keys()]) this._timer(k, null);
     for (const r of this._rules.values()) if (r.timer) this._clear(r.timer);
     if (this._offPush) this._offPush();
+    if (!open) return Promise.resolve();
+    const quit = new Promise((r) => { const timer = setTimeout(r, QUIT_MS); if (timer.unref) timer.unref(); });
+    const all = async () => {
+      await Promise.resolve().then(() => this.firewall.closeAll()).catch(() => null);
+      if (!this._opening) return;
+      while (this._opening) await this.pause(50); // one that was just being opened
+      await Promise.resolve().then(() => this.firewall.closeAll()).catch(() => null);
+    };
+    return Promise.race([all(), quit]).then(() => {});
   }
+
+  /** Is somebody connected to this PC now (or being let in)? */
+  get connected() { return this._rules.size > 0 || this._opening > 0 || !!(this.screenShare && this.screenShare.busy); }
+
+  /** Is a rule open, being opened or not closed yet? */
+  get holdsRules() { return this._rules.size > 0 || this._opening > 0 || this._open.size > 0 || this._openAll; }
 }
 
 RemoteHost.SIGNAL_TOPIC = SIGNAL_TOPIC;
 RemoteHost.HEARTBEAT_MS = HEARTBEAT_MS;
+RemoteHost.OWNER_KEY = OWNER_KEY;
 
 module.exports = RemoteHost;

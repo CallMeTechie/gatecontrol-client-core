@@ -41,6 +41,7 @@ function makeCtx(overrides = {}) {
     connectTunnel() {}, disconnectTunnel() {}, toggleKillSwitch() {}, installUpdate() {}, getTunnelState() {},
     wgConfigFile: overrides.file || 'wg.conf',
     ...(overrides.media ? { media: overrides.media } : {}),
+    ...(overrides.remote === undefined ? {} : { remoteSession: () => overrides.remote }),
   };
   if (overrides.media) {
     const configure = ctx.apiClient.configure;
@@ -239,6 +240,37 @@ describe('the question before a setup QR of another server', () => {
         const line = asked.detail.split('\n\n')[1];
         if (expected) assert.match(line, expected); else assert.equal(line, undefined);
       }
+    } finally {
+      if (before) require.cache[id] = before; else delete require.cache[id];
+    }
+  });
+});
+
+describe('somebody is connected to this PC while another server is set up', () => {
+  const KEY = { url: 'https://new.example.com', apiKey: 'gc_key' };
+  it('asked first, „Abbrechen“ is the default; without a session nothing is asked', async () => {
+    for (const [remote, response, asks, registers] of [[true, 1, 1, 0], [true, 0, 1, 1], [false, 1, 0, 1]]) {
+      const { handlers, calls, ctx } = makeCtx({ remote });
+      const asked = [];
+      ctx.dialog.showMessageBox = async (_, o) => { asked.push(o); return { response }; };
+      const r = await handlers['server:setup']({}, KEY);
+      assert.deepEqual([asked.length, calls.register, r.success === true, r.cancelled === true], [asks, registers, registers === 1, registers === 0]);
+      if (asked[0]) assert.deepEqual([asked[0].defaultId, asked[0].cancelId], [1, 1]);
+    }
+  });
+
+  it('the question of a setup QR code says it as well', async () => {
+    const id = require.resolve('jsqr');
+    const before = require.cache[id];
+    require.cache[id] = { id, filename: id, loaded: true, exports: () => ({ data: 'gatecontrol://enroll?url=https%3A%2F%2Fnew.example.com&code=ABCD-EF01-2345-6789' }) };
+    try {
+      require('../src/i18n').setLocale('de');
+      const { handlers, ctx } = makeCtx({ remote: true });
+      let asked = null;
+      ctx.dialog.showMessageBox = async (_, o) => { assert.equal(asked, null); asked = o; return { response: 1 }; };
+      assert.equal((await handlers['config:import-qr']({}, { data: [], width: 0, height: 0 })).cancelled, true);
+      assert.match(asked.detail.split('\n\n')[1], /^Gerade ist jemand mit diesem PC verbunden\. /);
+      assert.equal(asked.defaultId, 1);
     } finally {
       if (before) require.cache[id] = before; else delete require.cache[id];
     }

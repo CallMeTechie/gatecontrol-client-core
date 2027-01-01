@@ -1559,6 +1559,8 @@ async function notesServer({
       const url = new URL(req.url, 'http://x');
       const raw = Buffer.concat(chunks);
       const send = (status, json) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(json)); };
+      // which installation it is (state.ping), or no answer to that (state.pingFails); not among the requests of the plugin
+      if (url.pathname === '/api/v1/client/ping') return state.pingFails ? send(503, { ok: false }) : send(200, { ok: true, ...(state.ping || {}) });
       state.requests.push({ method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), body: raw.length && /json/.test(req.headers['content-type'] || '') ? (() => { try { return JSON.parse(raw.toString()); } catch { return null; } })() : null });
       // the signed media URLs (gc.media.url): no token needed
       if (req.method === 'GET' && url.pathname.startsWith('/plugin-media/')) {

@@ -45,7 +45,7 @@
     "netsh advfirewall firewall delete rule name=GateControl RDP fw_Abc-123_xyz",
     "netsh advfirewall firewall add rule name=GateControl RDP fw_Abc-123_xyz dir=in action=allow protocol=tcp localport=3389 remoteip=10.8.0.1 profile=any enable=yes",
     "netsh advfirewall firewall delete rule name=GateControl RDP fw_Abc-123_xyz",
-    "powershell close all 208",
+    "powershell close all 464",
     "→ 2",
     "powershell built in 232",
     "→ true"

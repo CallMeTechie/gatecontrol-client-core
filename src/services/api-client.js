@@ -49,6 +49,7 @@ class ApiClient {
     this._secured = null; // { from, to }: clients of the same server
     // which installation the server is, when it says so (ping, permissions: `installation`): the same address may be one set up anew
     this.installation = null;
+    this.installationAsked = false; // it has answered since: null means it does not say so
     this.redirectedTo = null;
     this._redirectSeen = null;
     this.onRedirect = null;
@@ -92,6 +93,7 @@ class ApiClient {
     this.configure(probe.serverUrl, probe.apiKey, probe.peerId);
     this.configHash = probe.configHash;
     this.installation = probe.installation;
+    this.installationAsked = probe.installationAsked;
   }
 
   configure(url, apiKey, peerId = null) {
@@ -99,6 +101,7 @@ class ApiClient {
     this.apiKey = apiKey;
     this.scopeUrl = null;
     this.installation = null;
+    this.installationAsked = false;
     this._setRedirect(null);
     if (peerId) this.peerId = peerId;
     this._createClient();
@@ -239,7 +242,9 @@ class ApiClient {
   }
 
   _noteInstallation(client, data) {
-    if (this._sameServer(client) && data && INSTALLATION_RE.test(String(data.installation))) this.installation = data.installation;
+    if (!this._sameServer(client) || !data || typeof data !== 'object') return;
+    if (INSTALLATION_RE.test(String(data.installation))) this.installation = data.installation;
+    this.installationAsked = true;
   }
 
   /**
