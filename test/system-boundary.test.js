@@ -17,6 +17,7 @@ const STAYS = {
   'services/user-files.js': 'its helper runs with the rights of the person',
   'support/collector.js': 'reads for the support bundle',
   'utils/machine-id.js': 'reads',
+  'utils/desktop-open.js': 'a process of its own that asks the Explorer',
 };
 const NAMES_ONLY = {
   'services/remote-host.js': 'a word in its report to the server',
