@@ -547,7 +547,10 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       old.stdin.end();
       await none();
       assert.equal(await app.handOver(async () => {}), 'app');
-      assert.equal((await one('connect')).ok, true);
+      // this account has switched often in the last minute
+      let last = await one('connect');
+      for (let i = 0; i < 12 && last.code === 'too_many'; i++) { await sleep(6000); last = await one('connect'); }
+      assert.equal(last.ok, true, JSON.stringify(last));
     } finally {
       old?.kill();
       peer.kill();
