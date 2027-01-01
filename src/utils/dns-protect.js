@@ -12,6 +12,8 @@
  * `status.profile.home` ("gilt zu Hause und unterwegs"); server 1.301.0 tells
  * the core's 404 (plugin gone) from the plugin's own (pluginGone). An older
  * plugin or server simply does not send them.
+ * Plugin 1.3.0 adds `status.pages` (one page for a while, normalizePages) and
+ * the reason `children` (a child may not pause the whole protection).
  * No Electron, no network.
  */
 
@@ -24,7 +26,12 @@ const STATES = ['active', 'paused', 'fallback', 'unfiltered', 'starting', 'off']
 const DEVICE_STATES = ['filtered', 'ownDns', 'excluded', 'disabled'];
 const COUNTER_SCOPES = ['device', 'person', 'server'];
 const PAUSE_SCOPES = ['peer', 'user', 'all'];
-const REASONS = ['admins_only', 'profile', 'not_filtered', 'no_device', 'fallback', 'off', 'paused_for_all', 'internet_paused'];
+const REASONS = ['admins_only', 'profile', 'not_filtered', 'no_device', 'fallback', 'off', 'paused_for_all', 'internet_paused', 'children'];
+// „Eine Seite geht nicht?“ (plugin 1.3.0)
+const PAGE_REASONS = ['admins_only', 'profile', 'children', 'not_filtered', 'no_device'];
+const PAGE_CAN = ['allow', 'ask', 'danger', 'no', 'wait'];
+const PAGE_FOR = [15, 60, 'morning'];
+const ASK_STATES = ['open', 'allowed', 'denied', 'expired'];
 // The minutes the plugin offers; the chips of the card and the tray entries.
 const DURATIONS = [5, 30, 60, 240];
 const EXTEND_MINUTES = 30;
@@ -154,9 +161,91 @@ function normalizeStatus(raw) {
     counters: { scope: COUNTER_SCOPES.includes(c.scope) ? c.scope : 'server', queries, blocked, percent: pct },
     top: normalizeTop(r.top),
     may: normalizeMay(r.may),
+    // null: not offered here (an older plugin or server, switched off) — nothing is shown then
+    pages: normalizePages(r.pages),
     manage: r.manage === true,
     serverTime: msOf(r.serverTime),
   };
+}
+
+const domainOf = (v) => (typeof v === 'string' && v.length <= 253 && DOMAIN_RE.test(v) ? v.toLowerCase() : null);
+const listOf = (v) => (typeof v === 'string' && /^[a-z0-9_-]{1,64}$/i.test(v) ? v : null);
+const byOf = (v) => (v && typeof v === 'object' && clean(v.name, 80) ? { userId: posInt(v.userId), name: clean(v.name, 80) } : null);
+const pageDevice = (v) => (v && typeof v === 'object' && posInt(v.peerId) ? { peerId: posInt(v.peerId), name: clean(v.name, 80) } : null);
+const many = (v, max, fn) => (Array.isArray(v) ? v.slice(0, max).map(fn).filter(Boolean) : []);
+
+/** A page that is open for a while: { id, domain, peerId, device, until (ms), danger, by, byMe } or null. */
+function normalizeGrant(g) {
+  const domain = g && typeof g === 'object' ? domainOf(g.domain) : null;
+  const until = domain ? msOf(g.until) : null;
+  if (!until || !posInt(g.id)) return null;
+  return { id: g.id, domain, peerId: posInt(g.peerId), device: clean(g.device, 80), until, danger: g.danger === true, by: byOf(g.by), byMe: g.byMe === true };
+}
+
+/** A child's question: { id, domain, list, state, at, expiresAt, device, userId, name, by, until } or null. */
+function normalizeAsk(a) {
+  const domain = a && typeof a === 'object' ? domainOf(a.domain) : null;
+  if (!domain || !posInt(a.id) || !ASK_STATES.includes(a.state)) return null;
+  return { id: a.id, domain, list: listOf(a.list), state: a.state, at: msOf(a.at), expiresAt: msOf(a.expiresAt), device: pageDevice(a.device), userId: posInt(a.userId), name: clean(a.name, 80), by: byOf(a.by), until: msOf(a.until), danger: a.danger === true, can: a.can === 'allow' && a.danger !== true ? 'allow' : a.can === 'wait' ? 'wait' : 'no' };
+}
+
+/**
+ * `status.pages` (plugin 1.3.0) → { mode: 'allow' | 'ask' | null, reason, recent, danger, choices: [{ for, until }],
+ * running, asks, inbox, children: [{ userId, name, devices, running }] } or null.
+ */
+function normalizePages(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return {
+    mode: raw.mode === 'allow' || raw.mode === 'ask' ? raw.mode : null,
+    reason: PAGE_REASONS.includes(raw.reason) ? raw.reason : null,
+    recent: raw.recent === true,
+    danger: raw.danger === true,
+    choices: many(raw.choices, 8, (c) => (c && PAGE_FOR.includes(c.for) ? { for: c.for, until: msOf(c.until) } : null)),
+    running: many(raw.running, 50, normalizeGrant),
+    asks: many(raw.asks, 50, normalizeAsk),
+    inbox: many(raw.inbox, 50, normalizeAsk),
+    children: many(raw.children, 50, (k) => (k && posInt(k.userId) ? { userId: k.userId, name: clean(k.name, 80), devices: many(k.devices, 50, pageDevice), running: many(k.running, 50, normalizeGrant) } : null)),
+  };
+}
+
+/** GET pages/recent → [{ domain, agoSeconds, list, can, asked }]. An unknown `can` allows nothing. */
+function normalizeRecent(raw) {
+  return many(raw && raw.entries, 50, (e) => {
+    const domain = e && typeof e === 'object' ? domainOf(e.domain) : null;
+    return domain ? { domain, agoSeconds: count(e.agoSeconds), list: listOf(e.list), danger: e.danger === true, can: PAGE_CAN.includes(e.can) ? e.can : 'no', asked: ASK_STATES.includes(e.asked) ? e.asked : null } : null;
+  });
+}
+
+/** POST pages/check → { domain, blocked, danger, alwaysBlocked, list, can, device } or null. */
+function normalizeCheck(raw) {
+  const p = raw && raw.page;
+  const domain = p && typeof p === 'object' ? domainOf(p.domain) : null;
+  return domain ? { domain, blocked: p.blocked === true, danger: p.danger === true, alwaysBlocked: p.alwaysBlocked === true, list: listOf(p.list), can: PAGE_CAN.includes(p.can) ? p.can : 'no', device: pageDevice(p.device) } : null;
+}
+
+/** 'https://me@Shop.example:8443/x?code=1' → 'Shop.example': a pasted address may carry secrets, only the host leaves the PC. */
+function hostOf(v) {
+  const m = typeof v === 'string' && v.length <= 2000 ? /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^/?#\s]*@)?([^/:?#@\s]+)/i.exec(v.trim()) : null;
+  return m ? m[1] : '';
+}
+
+/** What the person typed or picked → the body of pages/<op>, or null. Nothing but the known fields goes out. */
+function pageBody(op, args) {
+  const a = args && typeof args === 'object' ? args : {};
+  const peer = a.peerId === undefined || a.peerId === null ? {} : { peerId: posInt(a.peerId) };
+  if (peer.peerId === null) return null;
+  if (op === 'end') return posInt(a.id) ? { id: posInt(a.id) } : null;
+  if (op === 'answer') {
+    if (!posInt(a.id) || typeof a.allow !== 'boolean') return null;
+    if (a.for !== undefined && !PAGE_FOR.includes(a.for)) return null;
+    return { id: posInt(a.id), allow: a.allow, ...(a.allow && a.for !== undefined ? { for: a.for } : {}) };
+  }
+  const domain = hostOf(a.domain);
+  if (!domain) return null;
+  if (op === 'check' || op === 'ask') return { domain, ...peer };
+  if (op !== 'allow') return null;
+  if (a.danger === true) return { domain, ...peer, danger: true };
+  return PAGE_FOR.includes(a.for) ? { domain, ...peer, for: a.for } : null;
 }
 
 /**
@@ -311,6 +400,11 @@ module.exports = {
   normalizeInternet,
   normalizeStatus,
   normalizePeople,
+  normalizePages,
+  normalizeRecent,
+  normalizeCheck,
+  pageBody,
+  PAGE_REASONS,
   pluginGone,
   pauseBody,
   serverNow,
