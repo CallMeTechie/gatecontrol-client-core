@@ -1245,13 +1245,14 @@ class NotesService extends EventEmitter {
   /** The text Windows reads in a picture → PUT attachments/<id>/text (for the search; best effort, in the background). */
   _ocrLater(a, file, mime, size) {
     if (!this.ocr || !a || !OCR_MIME_RE.test(mime) || size > OCR_MAX_BYTES || (this._me && !this._me.features.includes('ocrText'))) return;
-    (async () => {
+    // in the background, with the access the attachment was made with
+    accountJob(this.api, async () => {
       const av = await Promise.resolve(this.ocr.available()).catch(() => null);
       if (!av || !av.available) return;
       const r = await this.ocr.recognize(await fs.promises.readFile(file));
       const text = r && typeof r.text === 'string' ? r.text.trim() : '';
       if (text) await this.api.setAttachmentText(a.id, text.slice(0, 100000));
-    })().catch((err) => this.log.debug(`Notizen OCR: ${err && (err.code || err.message)}`));
+    }).catch((err) => this.log.debug(`Notizen OCR: ${err && (err.code || err.message)}`));
   }
 
   /** A fresh attachment (its signed url) and, for a Tresor's, its keys → { a, vid, keys } */

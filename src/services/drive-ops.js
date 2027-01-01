@@ -32,6 +32,7 @@
 const MessengerApi = require('./messenger-api');
 const drive = require('../utils/drive');
 const S = require('../utils/drive-sync');
+const { accountJob } = require('../utils/account-job');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -368,7 +369,8 @@ class DriveOps {
     const j = { row, meta, local: true, cancel: false };
     this._ops.set(opId, j);
     this._rowFn(row);
-    this._loop(j, { op, list, tgt, onConflict, vaultId }).catch((err) => {
+    // nobody waits for it: it keeps its access by itself, and ends when another one is set up
+    accountJob(this.api, () => this._loop(j, { op, list, tgt, onConflict, vaultId })).catch((err) => {
       this.log.info(`Drive job here failed: ${drive.errorCode(err)}`);
       this._finish(j, { state: 'failed', code: drive.errorCode(err) });
     });
@@ -412,6 +414,7 @@ class DriveOps {
           }
         }
       } catch (err) {
+        if (err && err.code === 'server_changed') throw err;
         res.failed.push({ id, reason: drive.errorCode(err) });
       } finally {
         done++;

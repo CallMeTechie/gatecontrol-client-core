@@ -89,6 +89,7 @@ const {
 } = require('../utils/messenger');
 const { savedOf: driveSavedOf } = require('../utils/drive');
 const SC = require('../utils/scan');
+const { accountJob } = require('../utils/account-job');
 
 const { MessengerError } = MessengerApi;
 // Messenger 1.22: the levels of „Wer sieht dein Bild?“ in GateControl's profile
@@ -2991,5 +2992,11 @@ MessengerService.DEFAULT_TIMING = DEFAULT_TIMING;
 MessengerService.CACHE_KEY = CACHE_KEY;
 MessengerService.HINT_KEY = HINT_KEY;
 MessengerService.KINDS = KINDS;
+
+// What takes several requests (upload a picture, then use it) stays with the access it began with.
+for (const name of ['createConversation', 'updateConversation', 'createStory', 'archive', 'pickPlaces']) {
+  const call = MessengerService.prototype[name];
+  MessengerService.prototype[name] = function several(...args) { return accountJob(this.api, () => call.apply(this, args)); };
+}
 
 module.exports = MessengerService;

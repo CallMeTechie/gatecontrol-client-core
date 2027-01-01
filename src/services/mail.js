@@ -616,7 +616,7 @@ class MailService extends EventEmitter {
     if (this._filling.has(key)) return;
     const filling = this._filling;
     filling.add(key);
-    (async () => {
+    accountJob(this.api, async () => {
       const limit = this.now() - MailCache.KEEP_MS;
       for (let i = 0; i < this.timing.fillPages; i += 1) {
         if (await this.cache.reaches(key, limit)) break;
@@ -626,7 +626,7 @@ class MailService extends EventEmitter {
         await this.cache.putList(key, page, { append: true });
         if (!page.next) break;
       }
-    })().catch((err) => this.log.debug(`Mail offline fill stopped: ${err.code || err.message}`))
+    }).catch((err) => this.log.debug(`Mail offline fill stopped: ${err.code || err.message}`))
       .finally(() => filling.delete(key));
   }
 

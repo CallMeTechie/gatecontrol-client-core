@@ -28,7 +28,7 @@ async function accountJob(api, fn, { scope = null, anew = false } = {}) {
   const now = http.scope();
   if (scope !== null && scope !== now) throw http.changed();
   const outer = anew ? null : jobOf(http.apiClient);
-  const job = outer || { of: http.apiClient, scope: now, client: http.apiClient.client, open: 0 };
+  const job = outer || { of: http.apiClient, scope: now, client: (http.apiClient.held || http.apiClient).client, open: 0 };
   job.open += 1;
   const work = async () => { try { return await fn(); } finally { job.open -= 1; } };
   return outer ? work() : jobs.run(job, work);

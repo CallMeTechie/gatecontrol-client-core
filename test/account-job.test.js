@@ -11,12 +11,14 @@ const path = require('node:path');
 const ApiClient = require('../src/services/api-client');
 const MessengerApi = require('../src/services/messenger-api');
 const MessengerOutbox = require('../src/services/messenger-outbox');
+const MessengerService = require('../src/services/messenger');
 const NotesService = require('../src/services/notes');
 const DriveApi = require('../src/services/drive-api');
+const DriveOps = require('../src/services/drive-ops');
 const DriveService = require('../src/services/drive');
 const MailService = require('../src/services/mail');
 const { accountJob } = require('../src/utils/account-job');
-const { messengerServer, API } = require('./fixtures/messenger-server');
+const { messengerServer, API, FEATURES_14 } = require('./fixtures/messenger-server');
 const { driveServer } = require('./fixtures/drive-server');
 const { createMemoryStore } = require('./fixtures/memory-store');
 
@@ -95,30 +97,109 @@ describe('a change of the account', () => {
   const file = { kind: 'file' };
   const files = { main: { data: Buffer.from('%PDF'), mime: 'application/pdf', name: 'x.pdf' } };
 
-  for (const reset of [true, false]) {
-    it(`Chats: the outbox ends with its account${reset ? '' : ', also without reset()'}`, async () => {
-      const { b, conv, box, api, change, dropped } = await outbox();
+  for (const how of ['reset', 'later', 'back']) {
+    it(`Chats: the outbox ends with its account (${how})`, async () => {
+      const { a, b, apiClient, conv, box, api, change, dropped } = await outbox();
       const g = gate();
       const upload = api.upload.bind(api);
-      let up = false;
-      api.upload = async (x) => { const r = await upload(x); up = true; await g.open; return r; };
+      let up = 0;
+      api.upload = async (x) => { const r = await upload(x); up += 1; if (up === 1) await g.open; return r; };
       box.start();
       await box.add({ conversationId: conv, body: file, files });
       await box.add({ conversationId: conv, body: { kind: 'text', text: 'dahinter' } });
       await until(() => up);
       change();
-      if (reset) await box.reset();
+      if (how === 'reset') await box.reset();
       g.go();
-      await until(() => box.size() === 0);
-      await pause(80);
+      if (how !== 'reset') {
+        // nobody has said that the new one stays: it waits, and nothing new comes into it
+        await until(() => box.list().every((e) => e.state === 'queued'));
+        await pause(80);
+        assert.deepEqual([box.size(), dropped], [2, []]);
+        await assert.rejects(box.add({ conversationId: conv, body: { kind: 'text', text: 'neu' } }), changed);
+      }
       assert.deepEqual(writes(b), []);
-      assert.deepEqual(dropped, [{ count: 2 }]);
-      // the new one sends as ever
+      if (how === 'back') {
+        apiClient.configure(a.url, 'gc_token');
+        box.kick();
+        await until(() => box.size() === 0);
+        assert.deepEqual([a.state.msgs.get(conv).length, a.state.msgs.get(conv)[1].text, writes(b), dropped], [2, 'dahinter', [], []]);
+        return;
+      }
+      if (how === 'later') await box.reset();
+      assert.deepEqual([box.size(), dropped], [0, [{ count: 2 }]]);
       await box.add({ conversationId: conv, body: { kind: 'text', text: 'neu' } });
       await until(() => b.state.msgs.get(conv).length === 1);
       assert.equal(b.state.msgs.get(conv)[0].text, 'neu');
+      assert.equal(a.state.msgs.get(conv).length, 0);
     });
   }
+
+  it('Chats: without an access the outbox waits quietly', async () => {
+    const { a, conv, box, apiClient, dropped } = await outbox();
+    box.start();
+    a.fail(`POST ${API}conversations/${conv}/messages`, 503, 'not_running');
+    await box.add({ conversationId: conv, body: { kind: 'text', text: 'x' } });
+    await until(() => box.list()[0].attempts >= 1 && box.list()[0].state === 'queued');
+    apiClient.configure('', '');
+    await pause(50);
+    const { attempts } = box.list()[0];
+    await pause(200);
+    assert.deepEqual([box.list()[0].attempts, box.size(), dropped], [attempts, 1, []]);
+  });
+
+  it('server:setup: until the new server counts the services go on with the one before', async () => {
+    const { a, b, apiClient, change } = await two();
+    const api = new MessengerApi({ apiClient, log });
+    const scope = api.scope();
+    apiClient.hold();
+    change();
+    await accountJob(api, () => api.me());
+    await api.me();
+    assert.deepEqual([api.scope(), a.state.requests.length, b.state.requests.length], [scope, 2, 0]);
+    apiClient.release();
+    await api.me();
+    assert.deepEqual([api.scope() === scope, b.state.requests.length], [false, 1]);
+  });
+
+  it('a story, a new chat with a picture: uploaded and made with one access', async () => {
+    const { a, b, apiClient, change } = await two(() => messengerServer({ features: FEATURES_14 }));
+    const m = new MessengerService({ apiClient, store: createMemoryStore(), log });
+    cleanups.push(() => m.stop());
+    await m.check();
+    const upload = m.api.upload.bind(m.api);
+    for (const call of [
+      () => m.createStory({ kind: 'image', file: { data: Buffer.from([1, 2, 3]), mime: 'image/png', name: 'x.png' } }),
+      () => m.createConversation({ kind: 'group', userIds: [8, 9], title: 'x', avatar: { data: Buffer.from([1, 2, 3]), mime: 'image/png', name: 'x.png' } }),
+    ]) {
+      const g = gate();
+      let up = false;
+      m.api.upload = async (x) => { const r = await upload(x); up = true; await g.open; return r; };
+      const made = assert.rejects(call(), changed);
+      await until(() => up);
+      change();
+      g.go();
+      await made;
+      assert.deepEqual(writes(b), []);
+      apiClient.configure(a.url, 'gc_token');
+    }
+  });
+
+  it('Drive: a job that runs here ends with its account, nobody waits for it', async () => {
+    const { apiClient, change } = await two();
+    const http = new MessengerApi({ apiClient, log });
+    const g = gate();
+    const trashed = [];
+    const rows = [];
+    const api = { http, has: async () => false, node: async (id) => ({ id, name: 'x', parentId: 1 }), trash: async (id) => { http._client(); trashed.push(id); if (trashed.length === 1) await g.open; } };
+    const ops = new DriveOps({ api, vault: {}, row: (r) => rows.push(r), set: () => {}, emit: () => {}, siblings: async () => [], log });
+    await accountJob(http, () => ops.start({ op: 'trash', ids: [1, 2, 3] }));
+    await until(() => trashed.length === 1);
+    change();
+    g.go();
+    await until(() => rows[0].state !== 'running');
+    assert.deepEqual([trashed, rows[0].state, rows[0].code], [[1], 'failed', 'server_changed']);
+  });
 
   it('Chats: add() ends with its account', async () => {
     const g = gate();

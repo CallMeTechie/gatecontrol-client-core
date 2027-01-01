@@ -140,16 +140,19 @@ class MessengerApi {
   _client() {
     const job = jobOf(this.apiClient);
     if (job && job.scope !== this.scope()) throw this.changed();
-    const c = job ? job.client : this.apiClient && this.apiClient.client;
+    const c = job ? job.client : this._access().client;
     if (!c) throw new MessengerError('not configured', { code: 'not_configured' });
     return c;
   }
+
+  /** { client, serverUrl, apiKey }: of now, or of before while another server is only being tried (ApiClient.hold). */
+  _access() { return (this.apiClient && this.apiClient.held) || this.apiClient || {}; }
 
   changed() { return new MessengerError('another server or token is set up', { code: 'server_changed' }); }
 
   /** The configured server (origin + token) — changes reset the caches. */
   scope() {
-    const a = this.apiClient || {};
+    const a = this._access();
     return a.serverUrl && a.apiKey ? `${String(a.serverUrl).replace(/\/+$/, '')}\n${a.apiKey}` : '';
   }
 

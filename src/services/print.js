@@ -56,6 +56,7 @@ const { PLUGINS_PATH, posInt } = require('../utils/messenger');
 const SC = require('../utils/scan');
 const print = require('../utils/print');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
+const { accountJob } = require('../utils/account-job');
 
 const { MessengerError } = MessengerApi;
 
@@ -552,7 +553,7 @@ class PrintService extends EventEmitter {
       for (;;) {
         const tr = this._transfers.find((t) => t.phase === 'waiting' && !t.canceled);
         if (!tr) break;
-        await this._runTransfer(tr);
+        await accountJob(this.api, () => this._runTransfer(tr), { anew: true });
       }
     } finally {
       this._pumping = false;
