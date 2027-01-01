@@ -477,8 +477,13 @@ describe('DriveService', () => {
       await reset;
       if (answer !== undefined) {
         await until(() => asks.length);
-        assert.deepEqual([asks, svc.unsent(), dropped, ups], [[{ count: 2, was: 'Marc', now: srv.state.meName || 'Marc', why: srv.state.meName ? 'name' : srv.state.meId ? 'number' : 'installation' }], 2, [], 1]);
-        await svc.answerHeld(answer);
+        const { id } = asks[0];
+        assert.deepEqual([asks, svc.unsent(), dropped, ups], [[{ id, count: 2, was: 'Marc', now: srv.state.meName || 'Marc', why: srv.state.meName ? 'name' : srv.state.meId ? 'number' : 'installation' }], 2, [], 1]);
+        assert.deepEqual(svc.question(), asks[0]);
+        for (const wrong of [[true], ['x', true], [undefined, true], [id]]) assert.equal(await svc.answerHeld(...wrong), false);
+        assert.deepEqual([svc.unsent(), dropped], [2, []]);
+        assert.equal(await svc.answerHeld(id, answer), true);
+        assert.deepEqual([svc.question(), await svc.answerHeld(id, answer)], [null, false]);
       }
       const states = () => q.queued.map((id) => svc.transfers().find((t) => t.id === id).state);
       await until(() => !svc._pumping && !svc._held && !svc._queue.length && !states().includes('running'));
@@ -490,6 +495,59 @@ describe('DriveService', () => {
       assert.ok(files.every((f) => fs.existsSync(f)));
     });
   }
+
+  it('an answer to the question of an access before does not count for the one of now', async () => {
+    const { srv, svc, apiClient } = await setup();
+    srv.state.tokens = ['gc_token', 'gc_b', 'gc_c'];
+    const dir = tmpDir('drive-q-');
+    const file = path.join(dir, 'eins.txt');
+    fs.writeFileSync(file, 'eins');
+    let go;
+    const gate = new Promise((r) => { go = r; });
+    const upload = svc.api.upload.bind(svc.api);
+    let ups = 0;
+    svc.api.upload = async (...a) => { ups++; if (ups === 1) await gate; return upload(...a); };
+    await svc.upload(10, [file]);
+    await until(() => ups === 1 && svc._places.get(10));
+    const told = [];
+    svc.on('question', (q) => told.push(q && q.now));
+    const change = async (token, name) => { srv.state.meName = name; apiClient.configure(srv.url, token); await svc.resetForNewServer(); await until(() => svc.question()); return svc.question(); };
+    const first = change('gc_b', 'Anna');
+    go();
+    const b = await first;
+    const c = await change('gc_c', 'Kim');
+    assert.notEqual(b.id, c.id);
+    assert.deepEqual(told, ['Anna', null, 'Kim']);
+    assert.equal(await svc.answerHeld(b.id, true), false);
+    assert.deepEqual([ups, svc.unsent(), svc.question()], [1, 1, c]);
+
+    // another access while the answer is on its way
+    const me = svc.api.me.bind(svc.api);
+    let hold;
+    const held = new Promise((r) => { hold = r; });
+    svc.api.me = async () => { svc.api.me = me; await held; return me(); };
+    const late = svc.answerHeld(c.id, true);
+    srv.state.meName = 'Anna';
+    apiClient.configure(srv.url, 'gc_b');
+    const reset = svc.resetForNewServer();
+    hold();
+    assert.equal(await late, false);
+    await reset;
+    await until(() => svc.question());
+    assert.deepEqual([ups, svc.question().now], [1, 'Anna']);
+    assert.equal(await svc.answerHeld(svc.question().id, true), true);
+    await until(() => !svc._pumping && !svc._jobs.size);
+    assert.equal(ups, 2);
+
+    // taken back in the list of transfers: nothing to answer any more
+    svc.api.upload = async (...a) => { ups++; await new Promise((r) => { a[1].signal.addEventListener('abort', r); }); throw new Error('aborted'); };
+    fs.writeFileSync(path.join(dir, 'zwei.txt'), 'zwei');
+    await svc.upload(10, [path.join(dir, 'zwei.txt')]);
+    await until(() => ups === 3 && svc._places.get(10));
+    await change('gc_c', 'Kim');
+    svc.cancelUploads();
+    assert.deepEqual([svc.question(), svc.unsent(), told.at(-1)], [null, 0, null]);
+  });
 
   it('files waiting for a second folder go on as well: where they go is known from the beginning', async () => {
     const { srv, svc, apiClient } = await setup();

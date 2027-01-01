@@ -372,8 +372,12 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
         // it waits, nothing goes out and nothing is lost, until the person says so
         await now.shopping();
         await now.check();
-        assert.deepEqual([sent(), dropped, asks, now.unsent()], [0, [], [{ count: 2, was: who === 'unknown' ? '' : 'Max Muster', now: srv.state.user.name, why: { unknown: 'unknown', 'other name': 'name', 'other installation': 'installation', 'other installation and name': 'name', 'other number': 'number' }[who] }], 2]);
-        now.answerLeft(running);
+        assert.deepEqual([sent(), dropped, asks, now.unsent()], [0, [], [{ id: asks[0].id, count: 2, was: who === 'unknown' ? '' : 'Max Muster', now: srv.state.user.name, why: { unknown: 'unknown', 'other name': 'name', 'other installation': 'installation', 'other installation and name': 'name', 'other number': 'number' }[who] }], 2]);
+        assert.deepEqual(now.question(), asks[0]);
+        for (const wrong of [[true], ['x', true], [asks[0].id]]) assert.equal(now.answerLeft(...wrong), false);
+        assert.deepEqual([sent(), dropped], [0, []]);
+        assert.equal(now.answerLeft(asks[0].id, running), true);
+        assert.deepEqual([now.question(), now.answerLeft(asks[0].id, running)], [null, false]);
         if (!running) assert.deepEqual([dropped, now.unsent()], [[{ count: 2 }], 0]);
       }
       if (who === 'same' || who === 'new name' || (asked && running)) {
@@ -389,6 +393,29 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
       assert.deepEqual(store.get('notesLeftQueues') || [], []);
     });
   }
+
+  it('an answer to the question of an access before does not count for the one of now', async () => {
+    const { srv, svc, store } = await setup({ features: [...ALL, 'calendarEvents'] });
+    const { list } = seed(srv);
+    await svc.shopping();
+    srv.down = true;
+    await svc.shoppingOps([{ op: 'item_check', id: list.items[0], checked: true }]);
+    srv.down = false;
+    srv.state.access = ['gc_token', 'gc_b', 'gc_c'];
+    const told = [];
+    svc.on('question', (q) => told.push(q && q.now));
+    const change = async (token, name) => { srv.state.user = { id: 1, name }; svc.api.http.apiClient.configure(srv.url, token); await svc.resetForNewServer(); await svc.check(); return svc.question(); };
+    const b = await change('gc_b', 'Jenny Muster');
+    const c = await change('gc_c', 'Kim Muster');
+    assert.notEqual(b.id, c.id);
+    assert.deepEqual(told, ['Jenny Muster', null, 'Kim Muster']);
+    assert.equal(svc.answerLeft(b.id, true), false);
+    await svc.shopping();
+    assert.deepEqual([srv.state.shopItems.get(list.items[0]).checked, svc.unsent(), store.get('notesLeftQueues').length], [false, 1, 1]);
+    assert.equal(svc.answerLeft(c.id, true), true);
+    for (let i = 0; i < 100 && !srv.state.shopItems.get(list.items[0]).checked; i++) await new Promise((r) => { setTimeout(r, 10); });
+    assert.equal(srv.state.shopItems.get(list.items[0]).checked, true);
+  });
 
   it('what waits keeps its person without a connection, and is never put with that of somebody unknown', async () => {
     const { srv, svc, store } = await setup({ features: [...ALL, 'calendarEvents'] });

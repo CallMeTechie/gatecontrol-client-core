@@ -271,7 +271,8 @@ class DriveService extends EventEmitter {
     this._person = null;           // whose Drive it is (account-job.js ownerOf), from the last GET me
     this._places = new Map();      // folder → its place (DriveApi.placeOf), of files on their way
     this._placing = new Map();
-    this._held = null;             // { jobs, asked }: files that waited when another server or token was set up
+    this._held = null;             // { jobs, asked }: asked: the number of the question; files that waited when another server or token was set up
+    this._questionTold = null;
     this._meCache = null;          // { links, guard, incidents, features, at } of the last GET me
     this._guardKey = '';
     this.api = api || new DriveApi({ apiClient, log: this.log, getLang });
@@ -454,9 +455,10 @@ class DriveService extends EventEmitter {
         held.push(job);
         this._set(id, { state: 'queued', sent: 0, code: null });
       }
-      if (job.abort) job.abort.abort();
+      if (job.abort) { job.abort.abort(); job.abort = null; }
     }
-    this._held = held.length ? { jobs: held, asked: false } : null;
+    this._held = held.length ? { jobs: held, asked: null } : null;
+    this._tellQuestion();
     this._person = null;
     this._places.clear();
     this._placing.clear();
@@ -2489,6 +2491,7 @@ class DriveService extends EventEmitter {
     const r = this._transfers.find((x) => x.id === job.id);
     if (r) Object.assign(r, { state: 'cancelled' });
     this._settleMove(job, 'skipped');
+    this._tellQuestion();
     return 1;
   }
 
@@ -2613,21 +2616,22 @@ class DriveService extends EventEmitter {
 
   /**
    * The files that waited at a change go on for the same person, into the same folder; those of somebody else are told as not
-   * sent ('dropped'). When it is not certain that it is the same person, they wait for an answer: 'ask' ({ count, was, now, why }:
-   * the names) → answerHeld(). `sure`: they said so.
+   * sent ('dropped'). When it is not certain that it is the same person, they wait for an answer:
+   * 'ask' (question()) → answerHeld(). `sure`: the question they said yes to.
    */
-  async _settleHeld({ sure = false } = {}) {
-    if (!this._held) return;
+  async _settleHeld({ sure = null } = {}) {
+    if (!this._held) return false;
     await this._meFresh(true);
     const held = this._held;
-    if (!held) return;
+    // another access while it was asked who is there: that answer was not for this one
+    if (!held || (sure && held.asked !== sure)) return false;
     const of = (job) => { const w = whose(job.owner, this._person); return w === 'unsure' && sure ? 'same' : w; };
     this._dropHeld((job) => ['server', 'person'].includes(of(job)));
     const stands = new Map();
     for (const job of held.jobs.filter((x) => of(x) === 'same')) {
       if (stands.has(job.folderId)) continue;
       stands.set(job.folderId, !!job.place && await accountJob(this.api, () => this.api.isPlace(job.folderId, job.place), { anew: true }));
-      if (this._held !== held) return; // once more another access
+      if (this._held !== held) return false; // once more another access
     }
     this._dropHeld((job) => of(job) === 'same' && !stands.get(job.folderId));
     for (const job of held.jobs.filter((x) => of(x) === 'same')) {
@@ -2637,18 +2641,44 @@ class DriveService extends EventEmitter {
     }
     held.jobs = held.jobs.filter((job) => this._jobs.has(job.id) && of(job) !== 'same');
     if (!held.jobs.length) this._held = null;
-    else if (!held.asked) {
-      held.asked = true;
-      this.emit('ask', { count: held.jobs.length, was: held.jobs[0].owner ? held.jobs[0].owner.name : '', now: this._person ? this._person.name : '', why: whyUnsure(held.jobs[0].owner, this._person) });
-    }
+    else if (!held.asked) held.asked = crypto.randomUUID();
+    this._tellQuestion();
     this._pump();
+    return true;
   }
 
-  /** The answer to 'ask': they are mine (`yes`) and go on, or they are not sent. */
-  async answerHeld(yes) {
-    if (!this._held || !this._held.asked) return;
-    if (yes === true) await this._settleHeld({ sure: true });
-    else { this._dropHeld(() => true); this._held = null; }
+  /** What waits for an answer, or null: { id, count, was, now, why }. `id` belongs to this question and this access. */
+  question() {
+    const held = this._held;
+    const jobs = held && held.asked ? held.jobs.filter((job) => this._jobs.has(job.id)) : [];
+    if (!jobs.length || !this._person) return null;
+    const { owner } = jobs[0];
+    return { id: held.asked, count: jobs.length, was: owner ? owner.name : '', now: this._person.name, why: whyUnsure(owner, this._person) };
+  }
+
+  /** 'question' (it, or null) when it or its count is another one; 'ask' for a new one. */
+  _tellQuestion() {
+    const q = this.question();
+    const key = q ? `${q.id} ${q.count}` : null;
+    if (key === this._questionTold) return;
+    const fresh = !!q && !(this._questionTold || '').startsWith(`${q.id} `);
+    this._questionTold = key;
+    this.emit('question', q);
+    if (fresh) this.emit('ask', q);
+  }
+
+  /**
+   * The answer to question `id`: they are mine (`yes`) and go on, or they are not sent. → false: that question is not open any
+   * more, nothing happens (question() says what is).
+   */
+  async answerHeld(id, yes) {
+    const q = this.question();
+    if (!q || q.id !== id || typeof yes !== 'boolean') return false;
+    if (yes) return this._settleHeld({ sure: id });
+    this._dropHeld(() => true);
+    this._held = null;
+    this._tellQuestion();
+    return true;
   }
 
   _dropHeld(which) {
@@ -2660,6 +2690,7 @@ class DriveService extends EventEmitter {
       this._set(job.id, { state: 'skipped' });
     }
     if (gone.length) this.emit('dropped', { count: gone.length });
+    this._tellQuestion();
   }
 
   /** "Abbrechen" came while a step ran: the job goes no further (the pump marks it 'cancelled'). */

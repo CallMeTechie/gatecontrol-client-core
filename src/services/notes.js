@@ -175,6 +175,9 @@ class NotesService extends EventEmitter {
     this._timer = null;
     this._retry = 0;
     this._checking = null;
+    this._questionKey = null;      // what waits for an answer (question())
+    this._questionId = null;
+    this._questionTold = null;
     this._started = false;
     this._unsub = [];
     this._nsx = null;            // the .nsx export picked: { archive, summary, close }
@@ -645,17 +648,18 @@ class NotesService extends EventEmitter {
     for (const { owner, shop, events } of fresh) left.push({ owner, shop, events });
     if (fresh.length) this._saveLeft(left);
     while (left.length > LEFT_MAX) { this._dropLeft(left.shift()); this._saveLeft(left); }
+    this._tellQuestion(); // nobody is known yet: a question of before is not open any more
   }
 
   /**
    * The person is known: what waited goes on when it is theirs, and is told as not sent ('dropped') when it is somebody
-   * else's. When that is not certain it waits for an answer: 'ask' ({ count, was, now, why }: the names, whyUnsure) → answerLeft(). `answer`:
+   * else's. When that is not certain it waits for an answer: 'ask' (question()) → answerLeft(). `answer`:
    * theirs (true) or not (false).
    */
   _takeQueues(answer = null) {
     this._leaveQueuesOfStart();
     const left = this._left();
-    if (!left.length) return;
+    if (!left.length) { this._tellQuestion(); return; }
     const now = this._owner();
     const mine = [];
     const gone = [];
@@ -677,15 +681,44 @@ class NotesService extends EventEmitter {
       if (answer === true && this._eventQueue().length) this._run(() => this._eventFlush()).catch(() => {});
     }
     if (gone.length) this._dropLeft({ shop: gone.flatMap((g) => g.shop), events: gone.flatMap((g) => g.events) });
-    const scope = this._scopeNow();
-    if (stay.length && this._askedFor !== scope) {
-      this._askedFor = scope;
-      this.emit('ask', { count: stay.reduce((n, g) => n + g.shop.length + g.events.length, 0), was: (stay.find((g) => g.owner) || { owner: { name: '' } }).owner.name, now: now ? now.name : '', why: whyUnsure((stay.find((g) => g.owner) || {}).owner, now) });
-    }
+    this._tellQuestion();
   }
 
-  /** The answer to 'ask': it is mine (`yes`) and goes on, or it is not sent. */
-  answerLeft(yes) { if (this._owner() && this._askedFor === this._scopeNow()) this._takeQueues(yes === true); }
+  /**
+   * What waits for an answer, or null: { id, count, was, now, why }. `id` belongs to this question: another access, another
+   * person or other changes make it a new one.
+   */
+  question() {
+    const now = this._owner();
+    if (!now) return null;
+    const open = this._left().filter((g) => whose(g.owner, now) === 'unsure');
+    if (!open.length) return null;
+    const key = JSON.stringify([this._scopeNow(), now, open]);
+    if (key !== this._questionKey) { this._questionKey = key; this._questionId = crypto.randomUUID(); }
+    const { owner } = open.find((g) => g.owner) || { owner: null };
+    return { id: this._questionId, count: open.reduce((n, g) => n + g.shop.length + g.events.length, 0), was: owner ? owner.name : '', now: now.name, why: whyUnsure(owner, now) };
+  }
+
+  /** 'question' (it, or null) when it is another one; 'ask' for a new one. */
+  _tellQuestion() {
+    const q = this.question();
+    const id = q ? q.id : null;
+    if (id === this._questionTold) return;
+    this._questionTold = id;
+    this.emit('question', q);
+    if (q) this.emit('ask', q);
+  }
+
+  /**
+   * The answer to question `id`: it is mine (`yes`) and goes on, or it is not sent. → false: that question is not open any
+   * more, nothing happens (question() says what is).
+   */
+  answerLeft(id, yes) {
+    const q = this.question();
+    if (!q || q.id !== id || typeof yes !== 'boolean') return false;
+    this._takeQueues(yes);
+    return true;
+  }
 
   /** Set up anew while the app was closed: the stored queues are of another access. */
   _leaveQueuesOfStart() {
