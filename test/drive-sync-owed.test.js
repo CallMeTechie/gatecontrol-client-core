@@ -173,6 +173,51 @@ describe('"Wiederherstellen" that ends halfway', () => {
     assert.equal(env.inDrive(), 5);
   });
 
+  /** Eleven deleted in Drive, one more on the PC. */
+  async function bothWays() {
+    const env = await setup();
+    for (const n of NAMES.slice(0, 11)) env.srv.mutate.remove(env.node(n).id);
+    fs.rmSync(path.join(env.root, 'bleibt.txt'));
+    assert.deepEqual(await env.run({}), ['confirm', 'mass_delete']);
+    const c = env.sync.status().folders[0].confirm;
+    assert.deepEqual([c.count, c.from, c.also], [11, 'drive', 1]);
+    return env;
+  }
+
+  it('deleted on both sides: the question names both, the answer is for both only when it says so', async () => {
+    let env = await bothWays();
+    env.sync.confirmDeletes(env.id, 'apply', { both: true });
+    await env.sync.idle();
+    assert.deepEqual([env.view(), env.here(), env.node('bleibt.txt')], [['idle', null], 1, null]);
+
+    env = await bothWays();
+    env.sync.confirmDeletes(env.id, 'apply');
+    await env.sync.idle();
+    const c = env.sync.status().folders[0].confirm;
+    assert.deepEqual([env.view(), env.here(), !!env.node('bleibt.txt'), c.count, c.from, c.also], [['confirm', 'mass_delete'], 1, true, 1, 'pc', undefined]);
+    env.sync.confirmDeletes(env.id, 'apply');
+    await env.sync.idle();
+    assert.deepEqual([env.view(), env.node('bleibt.txt')], [['idle', null], null]);
+
+    env = await bothWays();
+    env.sync.confirmDeletes(env.id, 'restore');
+    await env.sync.idle();
+    assert.deepEqual([env.view(), env.here(), env.inDrive(), exists(env.root, 'bleibt.txt')], [['idle', null], 12, 12, true]);
+  });
+
+  it('more deleted after the question: the answer is not for those, it is asked again', async () => {
+    const env = await setup();
+    for (const n of NAMES.slice(0, 10)) fs.rmSync(path.join(env.root, n));
+    assert.deepEqual(await env.run({}), ['confirm', 'mass_delete']);
+    for (const n of NAMES.slice(10)) fs.rmSync(path.join(env.root, n));
+    env.sync.confirmDeletes(env.id, 'apply');
+    await env.sync.idle();
+    assert.deepEqual([env.view(), env.inDrive(), env.sync.status().folders[0].confirm.count], [['confirm', 'mass_delete'], 12, 12]);
+    env.sync.confirmDeletes(env.id, 'apply');
+    await env.sync.idle();
+    assert.deepEqual([env.view(), env.inDrive()], [['idle', null], 0]);
+  });
+
   it('a delete Drive waits for is called off', async () => {
     const env = await setup({ mode: 'backup', features: ['deleteAfter'] });
     fs.rmSync(path.join(env.root, 'g0.txt'));
@@ -311,6 +356,45 @@ describe('held back after "Rückgängig machen"', () => {
       for (let i = 0; i < 2; i++) await env.run({});
       assert.deepEqual([env.sync.status().folders[0].held, bad(env), env.node('neu.txt'), env.inDrive()], [2, 0, null, 12], `${to} ${blind}`);
     }
+  });
+
+  for (const mode of ['sync', 'backup']) it(`${mode}, the folder has a name for a while that does not go to Drive`, async () => {
+    const env = await setup({ mode, dir: 'Ordner/' });
+    write(env.root, 'Ordner/g1.txt', 'schlecht');
+    env.sync._onGuard({ locked: false, decided: 'undo' });
+    await env.sync.idle();
+    const mv = (a, b) => fs.renameSync(path.join(env.root, a), path.join(env.root, b));
+    mv('Ordner', ' Ordner');
+    await env.run({});
+    // and once more, while it has that name
+    write(env.root, ' Ordner/g2.txt', 'schlecht zwei');
+    write(env.root, ' Ordner/neu.txt', 'schlecht neu');
+    env.sync._onGuard({ locked: false, decided: 'undo' });
+    await env.sync.idle();
+    await env.again();
+    mv(' Ordner', 'Gut');
+    for (let i = 0; i < 2; i++) await env.run({});
+    assert.deepEqual([bad(env), env.node('neu.txt'), env.sync.status().folders[0].held], [0, null, 3]);
+    assert.equal(env.inDrive(), 12);
+    // changed by the person after that: as any file
+    write(env.root, 'Gut/neu.txt', 'von der Person');
+    await env.run({});
+    assert.ok(env.node('neu.txt'));
+  });
+
+  it('the folder gets such a name before the files are back: they wait, and nothing of it is deleted in Drive', async () => {
+    const env = await setup({ dir: 'Ordner/' });
+    for (const n of NAMES.slice(0, 3)) write(env.root, `Ordner/${n}`, `schlecht ${n}`);
+    const mend = env.breakAfter(1, { code: 'network' });
+    env.sync._onGuard({ locked: false, decided: 'undo' });
+    await env.sync.idle();
+    fs.renameSync(path.join(env.root, 'Ordner'), path.join(env.root, ' Ordner'));
+    mend();
+    for (let i = 0; i < 2; i++) await env.run({});
+    assert.deepEqual([env.inDrive(), bad(env), exists(env.root, 'Ordner')], [12, 0, false]);
+    fs.renameSync(path.join(env.root, ' Ordner'), path.join(env.root, 'Ordner'));
+    for (let i = 0; i < 2; i++) await env.run({});
+    assert.deepEqual([env.view(), env.here(), env.inDrive(), bad(env), env.owed(), read(env.root, 'Ordner/g2.txt')], [['idle', null], 12, 12, 0, [], 'gut xx']);
   });
 
   it('the folder above is renamed before the files are back: what is to be replaced does not go up', async () => {
@@ -706,6 +790,20 @@ describe('a name the other side does not take', () => {
       assert.deepEqual(await env.run({}), ['confirm', 'mass_delete']);
     });
   }
+
+  it('a folder in which something changed before it was renamed is still it; one with other files is not', async () => {
+    const env = await setup({ dir: 'Ordner/' });
+    write(env.root, 'Ordner/g1.txt', 'geaendert');
+    fs.rmSync(path.join(env.root, 'Ordner/g2.txt'));
+    fs.renameSync(path.join(env.root, 'Ordner'), path.join(env.root, ' Ordner'));
+    assert.deepEqual(await env.run({}), ['idle', null]);
+    assert.deepEqual([env.inDrive(), apart(env).count], [12, 1]);
+
+    const two = await setup({ dir: 'Ordner/' });
+    fs.rmSync(path.join(two.root, 'Ordner'), { recursive: true });
+    for (const n of ['g1.txt', 'x.txt', 'y.txt']) write(two.root, ` Anderer/${n}`, n);
+    assert.deepEqual(await two.run({}), ['confirm', 'mass_delete']);
+  });
 
   it('the old name is used again on the PC, or gone in Drive: as any file', async () => {
     const env = await setup();
