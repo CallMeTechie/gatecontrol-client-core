@@ -326,7 +326,7 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
     assert.deepEqual([(await svc4.shopping()).pending, srv.state.shopItems.get(list.items[2]).checked], [0, false]);
   });
 
-  for (const [who, running] of [['same', true], ['same', false], ['other person', true], ['other person', false], ['other server', true], ['other server', false], ['unknown', false], ['other name', true], ['other name', false], ['new name', false]]) {
+  for (const [who, running] of [['same', true], ['same', false], ['other person', true], ['other person', false], ['other server', true], ['other server', false], ['unknown', false], ['other name', true], ['other name', false], ['new name', false], ['other installation', false]]) {
     it(`what waits at a new access: ${who}, ${running ? 'while the app runs' : 'set up while it was closed'}`, async () => {
       const { srv, svc, store } = await setup({ features: [...ALL, 'calendarEvents'] });
       const { list } = seed(srv);
@@ -352,9 +352,9 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
       const asks = [];
       now.on('dropped', (e) => dropped.push(e));
       now.on('ask', (e) => asks.push(e));
-      if (who === 'new name') {
+      if (who === 'new name' || who === 'other installation') {
         for (const k of ['notesShopQueue', 'notesEventQueue']) store.set(k, { ...store.get(k), owner: { ...store.get(k).owner, installation: 'c'.repeat(32) } });
-        now.api.http.apiClient.installation = 'c'.repeat(32);
+        now.api.http.apiClient.installation = (who === 'new name' ? 'c' : 'd').repeat(32);
       }
       if (running) {
         now.api.http.apiClient.configure(there.url, key);
@@ -380,6 +380,7 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
       } else {
         await now.shopping();
         assert.deepEqual([sent(), dropped], [0, [{ count: 2 }]]);
+        if (who !== 'other name' && who !== 'unknown') assert.deepEqual(asks, [], 'certainly somebody else: told, not asked');
       }
       assert.deepEqual(['notesShopQueue', 'notesEventQueue'].map((k) => store.get(k).ops.length), [0, 0]);
       assert.deepEqual(store.get('notesLeftQueues') || [], []);

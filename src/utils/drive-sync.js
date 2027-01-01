@@ -216,6 +216,9 @@ function normalizeFolder(raw) {
     nodeId: drive.posId(t.nodeId),
     areaId: drive.areaIdOf(t.areaId),
     label: drive.line(t.label, 600),
+    // as Drive named the folder ('': the top folder of its area) and its area when it was last looked at; null: not noted yet
+    name: typeof t.name === 'string' ? drive.line(t.name, 300) || '' : null,
+    area: drive.line(t.area, 200) || null,
   };
   if (mode === 'sync' && !target.nodeId) return null;
   return {

@@ -308,9 +308,22 @@ class DriveSync extends EventEmitter {
     // nothing was sent yet: its folder is made on the first run
     if (!nodeId) return f.mode === 'backup';
     const names = String(label || '').split(' › ');
-    if (f.mode === 'backup') return this.api.isPlace(nodeId, { name: f.remoteName || '-', areaId, area: names[0] });
-    // an area may have the separator in its name: then it does not fit, and the folder waits for an answer
-    return this.api.isPlace(nodeId, { name: names.length > 1 ? names[names.length - 1] : '', areaId, area: names[0] });
+    // not noted yet (_noteTarget): from the label. An area may have the separator in its name: then it does not fit
+    const name = f.target.name !== null ? f.target.name : f.mode === 'backup' ? f.remoteName || '-' : names.length > 1 ? names[names.length - 1] : '';
+    return this.api.isPlace(nodeId, { name, areaId, area: f.target.area || names[0] });
+  }
+
+  /** Renamed in Drive: what its folder and its area are called now, to find it again with another access (_targetStands). */
+  _noteTarget(f, n, areas) {
+    const t = f.target;
+    const a = (areas || []).find((x) => x.id === n.areaId);
+    const next = { name: n.parentId === null ? '' : n.name, area: a ? a.label : t.area, areaId: n.areaId };
+    if (next.name === t.name && next.area === t.area && next.areaId === t.areaId) return;
+    let label = String(t.label || '');
+    const was = t.name !== null ? t.name : label.split(' › ').pop();
+    if (next.name && was && label.endsWith(` › ${was}`)) label = `${label.slice(0, -was.length)}${next.name}`.slice(0, 600);
+    f.target = { ...t, ...next, label };
+    this._save();
   }
 
   /**
@@ -624,7 +637,7 @@ class DriveSync extends EventEmitter {
     if (blocked.length && S.overlaps(abs, blocked.map((b) => ({ path: b })), path.sep)) throw new DriveError('lies in Drive itself', { code: 'in_drive' });
     const s = this._cfg.settings;
     if (!s.deviceName) s.deviceName = S.deviceName(this._host());
-    const folder = { id: crypto.randomBytes(8).toString('hex'), path: abs, mode, remoteName: null, target: { nodeId: null, areaId: null, label: null }, scope: this._scopeKey(), paused: false, addedAt: this.now(), lastSyncAt: null };
+    const folder = { id: crypto.randomBytes(8).toString('hex'), path: abs, mode, remoteName: null, target: { nodeId: null, areaId: null, label: null, name: null, area: null }, scope: this._scopeKey(), paused: false, addedAt: this.now(), lastSyncAt: null };
     if (mode === 'sync') {
       const id = drive.posId(targetId);
       if (!id) throw new DriveError('no Drive folder', { code: 'invalid' });
@@ -639,7 +652,7 @@ class DriveSync extends EventEmitter {
         if (area && names.length) names[0] = area.label;
         names.push(r.node.name);
       }
-      folder.target = { nodeId: r.node.id, areaId: r.node.areaId, label: names.join(' › ').slice(0, 600) };
+      folder.target = { nodeId: r.node.id, areaId: r.node.areaId, label: names.join(' › ').slice(0, 600), name: r.node.parentId === null ? '' : r.node.name, area: area ? area.label : null };
     } else {
       const base = drive.safeName(path.basename(abs)) || 'Ordner';
       const taken = new Set(this._cfg.folders.filter((f) => f.mode === 'backup' && f.remoteName).map((f) => S.keyOf(f.remoteName)));
@@ -1236,7 +1249,7 @@ class DriveSync extends EventEmitter {
     if (f.mode === 'sync') {
       if (st.rootId !== f.target.nodeId) Object.assign(st, freshState(st.scope), { rootId: f.target.nodeId });
       try {
-        await this.api.node(f.target.nodeId);
+        this._noteTarget(f, await this.api.node(f.target.nodeId), ctx.me && ctx.me.areas);
       } catch (err) {
         if (err && err.status === 404) throw new DriveError('Drive folder gone', { code: 'target_gone' });
         throw err;
@@ -1248,6 +1261,7 @@ class DriveSync extends EventEmitter {
         const n = await this.api.node(f.target.nodeId);
         if (n.isDir && !n.deleted) {
           if (st.rootId !== n.id) Object.assign(st, freshState(st.scope), { rootId: n.id });
+          this._noteTarget(f, n, ctx.me && ctx.me.areas);
           return;
         }
       } catch (err) {
@@ -1272,7 +1286,7 @@ class DriveSync extends EventEmitter {
         }
       }
       if (!n || !n.isDir) throw new DriveError('a file is in the way', { code: 'exists' });
-      f.target = { nodeId: n.id, areaId: n.areaId || dev.folder.areaId, label: ['Meine Dateien', S.DEVICES_FOLDER, dev.name || dev.folder.name, leaf].join(' › ') };
+      f.target = { nodeId: n.id, areaId: n.areaId || dev.folder.areaId, label: ['Meine Dateien', S.DEVICES_FOLDER, dev.name || dev.folder.name, leaf].join(' › '), name: n.name || null, area: null };
       this._save();
       Object.assign(st, freshState(st.scope), { rootId: n.id, base: st.rootId ? {} : st.base });
       return;
@@ -1298,7 +1312,7 @@ class DriveSync extends EventEmitter {
       if (!n || !n.isDir) throw new DriveError('a file is in the way', { code: 'exists' });
       parent = n.id;
     }
-    f.target = { nodeId: parent, areaId: mine.id, label: ['Meine Dateien', ...segs].join(' › ') };
+    f.target = { nodeId: parent, areaId: mine.id, label: ['Meine Dateien', ...segs].join(' › '), name: segs[segs.length - 1], area: mine.label };
     this._save();
     Object.assign(st, freshState(st.scope), { rootId: parent, base: st.rootId ? {} : st.base });
   }

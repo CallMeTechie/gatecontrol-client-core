@@ -1154,6 +1154,26 @@ describe('DriveSync: control', () => {
       });
     }
 
+    for (const mode of ['backup', 'sync']) {
+      it(`renamed in Drive before the new access: found again under its new name (${mode})`, async () => {
+        const t = await moved(mode);
+        const f = () => t.sync._folder(t.folder.id);
+        const target = t.srv.state.nodes.get(f().target.nodeId);
+        const { label } = f().target;
+        target.name = 'Neuer Name';
+        t.sync.sync(t.folder.id, { full: true });
+        await t.sync.idle();
+        assert.deepEqual([f().target.name, f().target.label], ['Neuer Name', label.replace(/[^›]+$/, ' Neuer Name')]);
+        await t.change();
+        assert.deepEqual([t.view().state, t.stopped, f().target.nodeId], ['idle', [], target.id]);
+        // stored and read again it is the same; noted by no version before: from the label
+        const S = require('../src/utils/drive-sync');
+        assert.deepEqual(S.normalizeFolder(JSON.parse(JSON.stringify(f()))).target, f().target);
+        const { name, area, ...old } = f().target;
+        assert.deepEqual([name, S.normalizeFolder({ ...f(), target: old }).target.name], ['Neuer Name', null]);
+      });
+    }
+
     it('a whole area: "Weiter sichern" only into the area it was', async () => {
       const t = await moved('sync');
       const f = t.sync._folder(t.folder.id);
@@ -1166,7 +1186,7 @@ describe('DriveSync: control', () => {
         [{ nodeId: 2, areaId: 'family:1', label: 'Familie Muster › Fotos' }, false],
         [{ nodeId: 10, areaId: 'mine:2', label: 'Meine Dateien' }, false],
         [{ nodeId: 2, areaId: null, label: 'Familie Muster' }, false],
-      ]) assert.equal(await t.sync._targetStands({ ...f, mode: 'sync', target }), fits, JSON.stringify(target));
+      ]) assert.equal(await t.sync._targetStands({ ...f, mode: 'sync', target: { name: null, area: null, ...target } }), fits, JSON.stringify(target));
     });
 
     it('a folder of an earlier version, nobody knows whose: "Weiter sichern", only with its own folder in Drive', async () => {
