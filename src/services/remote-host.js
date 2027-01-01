@@ -266,9 +266,13 @@ class RemoteHost extends EventEmitter {
     this._update({ deviceId: null, status: this._wanted() ? 'starting' : 'off', screenStatus: 'off', shareMode: 'code', allowOpen: true, code: null, codeExpiresAt: null, request: null, error: null });
     this.emit('request', null);
     if (this.screenShare && this.screenShare.busy) this.screenShare.stop('switched_off');
+    // from here on no signal counts until it is decided (_push)
+    return this._decide(() => this._closeEvery());
+  }
+
+  async _closeEvery() {
     for (const key of [...this._rules.keys()]) await this._closeRule(key, false);
     await this._closeAll();
-    return this._wanted() ? this._decide() : this.status();
   }
 
   /** For whom the switches are on: { access, owner }, or null (never registered, or before this was kept). */
@@ -289,8 +293,9 @@ class RemoteHost extends EventEmitter {
     if (same() && owner) this.store.set(OWNER_KEY, { access, owner });
   }
 
-  _decide() {
-    const mine = this._askWho().finally(() => { if (this._deciding === mine) this._deciding = null; });
+  _decide(before = async () => {}) {
+    const same = this._sameAccess();
+    const mine = (async () => { await before(); return same() && this._wanted() ? this._askWho() : false; })().finally(() => { if (this._deciding === mine) this._deciding = null; });
     this._deciding = mine;
     return mine.then((go) => (go && this._wanted() ? this._register() : this.status()));
   }
@@ -317,7 +322,9 @@ class RemoteHost extends EventEmitter {
     if (this.store) this.store.set(OWNER_KEY, null);
     this.log.info('Remote host: off, it is not certain that it is the same person');
     this._update({ enabled: false, screenEnabled: false, screenStatus: 'off', status: 'off' });
+    if (this._state.request) this._endRequest(false);
     this.emit('switchedOff', was);
+    await this._closeEvery();
     return false;
   }
 

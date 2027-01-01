@@ -449,3 +449,38 @@ test('session firewall: a rule that is still there is no closed one', async () =
   await assert.rejects(fw(true).close(KEY), /still there/);
   assert.equal(await fw(true).closeAll(), null);
 });
+
+test('another access: signals while the rules are being closed open nothing and ask nothing', async () => {
+  for (const user of [4, 3]) {
+    const api = fakeApi();
+    const fw = fakeFirewall();
+    const host = new RemoteHost({ api, firewall: fw, info: info(), name: 'PC-MARC', store: memStore(), setTimer: (fn, ms) => ({ fn, ms }), clearTimer: () => {} });
+    await host.start(true);
+    await settled();
+    const { closeAll } = fw;
+    let go;
+    const gate = new Promise((r) => { go = r; });
+    fw.closeAll = async () => { await gate; return closeAll(); };
+    api.access = () => 'b';
+    api.person = async () => ({ ...ME, user });
+    const reset = host.resetForNewServer();
+    const signals = async () => {
+      for (const d of [{ type: 'remote.firewall.open', sessionKey: KEY, allow: '10.8.0.9', port: 3389, until: new Date(Date.now() + 60000).toISOString() }, { type: 'remote.request', requestId: RQ, mode: 'view' }]) {
+        assert.equal(host._push({ kind: 'data', topic: RemoteHost.SIGNAL_TOPIC, data: d }), 'consumed');
+      }
+      await settled();
+    };
+    await signals();
+    const on = user === 3 ? null : host.enable(); // also this waits
+    await settled();
+    assert.equal(api.calls.filter((c) => c[0] === 'register').length, 1);
+    go();
+    await signals();
+    await reset;
+    if (on) await on;
+    assert.deepEqual([user, fw.rules.size, host.status().request, host.status().sessions], [user, 0, null, 0]);
+    // decided: they count again
+    await signals();
+    assert.deepEqual([fw.rules.size, !!host.status().request], [1, true]);
+  }
+});
