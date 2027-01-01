@@ -1135,7 +1135,7 @@ describe('DriveSync: control', () => {
 
     for (const mode of ['backup', 'sync']) {
       it(`the same person, but the number is another folder now: stands still, nothing goes there (${mode})`, async () => {
-        for (const other of [{ name: 'Gemeinsame Fotos' }, { areaId: 'family:1' }, { isDir: false }]) {
+        for (const other of [{ name: 'Gemeinsame Fotos' }, { name: 'Gemeinsame Fotos', areaId: 'family:1' }, { isDir: false }]) {
           const t = await moved(mode);
           const target = t.srv.state.nodes.get(t.sync._folder(t.folder.id).target.nodeId);
           const was = { ...target };
@@ -1208,6 +1208,14 @@ describe('DriveSync: control', () => {
         assert.equal((await t.sync.continueFolder(t.folder.id, { area: 'team:1' })).code, 'changed');
         assert.equal(t.writes(), n);
 
+        // moved on meanwhile, and an answer that names no area
+        target.parentId = 4;
+        areaOf(target.id, 'team:1');
+        await run();
+        assert.equal(t.view().moved.area, 'Büro');
+        for (const o of [undefined, { area: 'family:1' }]) assert.equal((await t.sync.continueFolder(t.folder.id, o)).code, 'changed');
+        assert.equal(t.writes(), n);
+
         // back where it was: nothing was decided, it goes on by itself
         Object.assign(target, before);
         areaOf(target.id, before.areaId);
@@ -1240,6 +1248,75 @@ describe('DriveSync: control', () => {
       await t.sync.idle();
       assert.ok(commits < 6, String(commits));
       assert.equal(t.view().reason, 'moved_area');
+
+      // just before a commit: not even that one
+      const u = await moved('backup');
+      const root = u.srv.state.nodes.get(u.sync._folder(u.folder.id).target.nodeId);
+      write(u.root, 'x.txt', 'x');
+      const upload = u.sync.api.upload.bind(u.sync.api);
+      u.sync.api.upload = async (...a) => { const r = await upload(...a); root.areaId = 'family:1'; root.parentId = 2; return r; };
+      u.sync.sync(u.folder.id, { full: true });
+      await u.sync.idle();
+      assert.deepEqual([u.view().reason, [...u.srv.state.nodes.values()].some((n) => n.name === 'x.txt')], ['moved_area', false]);
+    });
+
+    it('moved into another area, and then a new access: the question names the area, for the same person', async () => {
+      for (const name of ['Marc', 'Anna']) {
+        const t = await moved('backup');
+        const f = () => t.sync._folder(t.folder.id);
+        const target = t.srv.state.nodes.get(f().target.nodeId);
+        target.parentId = 2;
+        for (const n of [target, ...[...t.srv.state.nodes.values()].filter((x) => x.parentId === target.id)]) n.areaId = 'family:1';
+        t.srv.state.meName = name;
+        const n = t.writes();
+        await t.change();
+        if (name === 'Anna') {
+          assert.deepEqual([t.view().reason, t.view().why], ['unsure', 'name']);
+          assert.equal((await t.sync.continueFolder(t.folder.id)).code, 'changed');
+        }
+        assert.deepEqual([t.view().reason, t.view().moved, t.writes()], ['moved_area', { areaId: 'family:1', area: 'Familie Muster' }, n], name);
+        assert.deepEqual(await t.sync.continueFolder(t.folder.id, { area: 'family:1' }), { ok: true });
+        await t.sync.idle();
+        assert.deepEqual([t.view().state, t.view().target.label], ['idle', `Familie Muster › ${target.name}`]);
+      }
+    });
+
+    it('the same name with another number at the same installation: asked, and only its own folder goes on', async () => {
+      const t = await moved('sync');
+      const api = t.api.http.apiClient;
+      api.installation = 'c'.repeat(32);
+      t.sync._meAt = 0;
+      t.sync.syncAll({ full: true });
+      await t.sync.idle();
+      const n = t.writes();
+      t.srv.state.meId = 3;
+      t.srv.state.tokens = ['gc_token', 'gc_new'];
+      api.configure(t.srv.url, 'gc_new');
+      api.installation = 'c'.repeat(32);
+      await t.sync.resetForNewServer();
+      t.sync.syncAll({ full: true });
+      await t.sync.idle();
+      assert.deepEqual([t.view().reason, t.view().why, t.view().canContinue, t.writes()], ['unsure', 'installation', true, n]);
+      const target = t.srv.state.nodes.get(t.sync._folder(t.folder.id).target.nodeId);
+      const { name } = target;
+      target.name = 'Anderes';
+      assert.equal((await t.sync.continueFolder(t.folder.id)).code, 'target_other');
+      target.name = name;
+      assert.deepEqual(await t.sync.continueFolder(t.folder.id), { ok: true });
+      await t.sync.idle();
+      assert.equal(t.view().state, 'idle');
+    });
+
+    it('its area was never noted: goes on where its place fits, asks where it does not', async () => {
+      for (const away of [false, true]) {
+        const t = await moved('backup');
+        const f = t.sync._folder(t.folder.id);
+        Object.assign(f.target, { areaId: null, area: null, name: null });
+        if (away) Object.assign(t.srv.state.nodes.get(f.target.nodeId), { areaId: 'family:1', parentId: 2 });
+        t.sync.sync(t.folder.id, { full: true });
+        await t.sync.idle();
+        assert.deepEqual([t.view().state, t.view().reason], away ? ['error', 'moved_area'] : ['idle', null]);
+      }
     });
 
     it('a whole area: "Weiter sichern" only into the area it was', async () => {

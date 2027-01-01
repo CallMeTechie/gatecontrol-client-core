@@ -440,8 +440,8 @@ describe('whose something is', () => {
       [{}, 'same'], [{ name: 'Anna' }, 'unsure'], [{ user: 3 }, 'person'], [{ server: 'e'.repeat(16) }, 'server'],
       [{ installation: A }, 'same'], [{ installation: A, name: 'Anna' }, 'unsure'],
       [{ installation: A, name: 'Anna' }, 'same', { installation: A }], [{ installation: B }, 'unsure', { installation: A }],
-      [{ installation: B, name: 'Anna' }, 'server', { installation: A }], [{ installation: B, user: 3 }, 'server', { installation: A }],
-      [{ installation: A, user: 3 }, 'person', { installation: A }], [{ name: '' }, 'unsure', { name: '' }],
+      [{ installation: B, name: 'Anna' }, 'unsure', { installation: A }], [{ installation: B, user: 3, name: 'Anna' }, 'server', { installation: A }], [{ installation: A, user: 3, name: 'Anna' }, 'person', { installation: A }],
+      [{ installation: A, user: 3 }, 'unsure', { installation: A }], [{ installation: B, user: 3 }, 'unsure', { installation: A }], [{ name: '' }, 'unsure', { name: '' }],
     ]) assert.equal(whose({ ...was, ...before }, { ...was, ...now }), expected, JSON.stringify([before, now]));
     assert.deepEqual([[null, was], [was, { ...was, name: 'Anna' }], [was, { ...was, installation: B }], [was, { ...was, name: '' }]].map((x) => whyUnsure(...x)), ['unknown', 'name', 'installation', 'unknown']);
     assert.deepEqual([whose(null, was), whose(was, null)], ['unsure', 'unsure']);

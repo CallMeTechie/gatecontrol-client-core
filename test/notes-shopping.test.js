@@ -326,7 +326,7 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
     assert.deepEqual([(await svc4.shopping()).pending, srv.state.shopItems.get(list.items[2]).checked], [0, false]);
   });
 
-  for (const [who, running] of [['same', true], ['same', false], ['other person', true], ['other person', false], ['other server', true], ['other server', false], ['unknown', false], ['other name', true], ['other name', false], ['new name', false], ['other installation', false], ['other installation', true], ['other installation and name', false]]) {
+  for (const [who, running] of [['same', true], ['same', false], ['other person', true], ['other person', false], ['other server', true], ['other server', false], ['unknown', false], ['other name', true], ['other name', false], ['new name', false], ['other installation', false], ['other installation', true], ['other installation and name', false], ['other number', false]]) {
     it(`what waits at a new access: ${who}, ${running ? 'while the app runs' : 'set up while it was closed'}`, async () => {
       const { srv, svc, store } = await setup({ features: [...ALL, 'calendarEvents'] });
       const { list } = seed(srv);
@@ -352,9 +352,10 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
       const asks = [];
       now.on('dropped', (e) => dropped.push(e));
       now.on('ask', (e) => asks.push(e));
-      if (who === 'new name' || who.startsWith('other installation')) {
+      if (who === 'other number') srv.state.user = { id: 12, name: 'Max Muster' };
+      if (who === 'new name' || who === 'other number' || who.startsWith('other installation')) {
         for (const k of ['notesShopQueue', 'notesEventQueue']) store.set(k, { ...store.get(k), owner: { ...store.get(k).owner, installation: 'c'.repeat(32) } });
-        now.api.http.apiClient.installation = (who === 'new name' ? 'c' : 'd').repeat(32);
+        now.api.http.apiClient.installation = (who === 'new name' || who === 'other number' ? 'c' : 'd').repeat(32);
       }
       if (running) {
         now.api.http.apiClient.configure(there.url, key);
@@ -366,12 +367,12 @@ describe('NotesService: plugin 1.4.0 (shopping lists, a list at a task)', () => 
         await now.check();
       }
       const sent = () => there.state.requests.filter((r) => r.method === 'POST' && /shopping\/ops|events$/.test(r.path)).length;
-      const asked = ['unknown', 'other name', 'other installation'].includes(who);
+      const asked = ['unknown', 'other name', 'other installation', 'other installation and name', 'other number'].includes(who);
       if (asked) {
         // it waits, nothing goes out and nothing is lost, until the person says so
         await now.shopping();
         await now.check();
-        assert.deepEqual([sent(), dropped, asks, now.unsent()], [0, [], [{ count: 2, was: who === 'unknown' ? '' : 'Max Muster', now: srv.state.user.name, why: { unknown: 'unknown', 'other name': 'name', 'other installation': 'installation' }[who] }], 2]);
+        assert.deepEqual([sent(), dropped, asks, now.unsent()], [0, [], [{ count: 2, was: who === 'unknown' ? '' : 'Max Muster', now: srv.state.user.name, why: { unknown: 'unknown', 'other name': 'name', 'other installation': 'installation', 'other installation and name': 'name', 'other number': 'installation' }[who] }], 2]);
         now.answerLeft(running);
         if (!running) assert.deepEqual([dropped, now.unsent()], [[{ count: 2 }], 0]);
       }

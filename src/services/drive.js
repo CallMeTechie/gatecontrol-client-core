@@ -270,6 +270,7 @@ class DriveService extends EventEmitter {
     this.readPdfText = typeof readPdfText === 'function' ? readPdfText : (file, o) => pdfText(file, { ...o, log: this.log });
     this._person = null;           // whose Drive it is (account-job.js ownerOf), from the last GET me
     this._places = new Map();      // folder → its place (DriveApi.placeOf), of files on their way
+    this._placing = new Map();
     this._held = null;             // { jobs, asked }: files that waited when another server or token was set up
     this._meCache = null;          // { links, guard, incidents, features, at } of the last GET me
     this._guardKey = '';
@@ -2590,11 +2591,14 @@ class DriveService extends EventEmitter {
 
   /** Where files on their way go, to find it again should another access be set up meanwhile. */
   _notePlace(folderId) {
-    if (this._places.has(folderId) || typeof this.api.placeOf !== 'function') return null;
+    if (typeof this.api.placeOf !== 'function') return null;
+    if (this._places.has(folderId)) return this._placing.get(folderId); // also one that is being asked for
     if (this._places.size > 20000) this._places.clear();
     this._places.set(folderId, null);
     const places = this._places;
-    return accountJob(this.api, () => this.api.placeOf(folderId), { anew: true }).then((p) => { if (places.has(folderId)) places.set(folderId, p); }, () => { places.delete(folderId); });
+    const asked = accountJob(this.api, () => this.api.placeOf(folderId), { anew: true }).then((p) => { if (places.has(folderId)) places.set(folderId, p); }, () => { places.delete(folderId); }).finally(() => { if (this._placing.get(folderId) === asked) this._placing.delete(folderId); });
+    this._placing.set(folderId, asked);
+    return asked;
   }
 
   /** … of a folder just made in `parentId`, known without asking. */
