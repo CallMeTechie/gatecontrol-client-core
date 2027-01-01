@@ -709,6 +709,15 @@ class MailService extends EventEmitter {
     return on === true && this._has('threadScope');
   }
 
+  /** How a change to many mails is asked for: the conversations, as a job (Mail 1.23) and who hears how far it is (`op`: the page's name for it). */
+  async _bulkOpts(threads, op, total = 0) {
+    const step = { base: 0, total };
+    return {
+      threads: await this._threads(threads), jobs: await this._has('jobs'), step,
+      onProgress: (p) => { if (op) this.emit('progress', { op, done: step.base + p.done, total: Math.max(step.total, step.base + p.total), ids: p.ids }); },
+    };
+  }
+
   /** The mails a bulk answer touched: its `ids` (Mail 1.13, with the conversations), else those asked for. */
   _touched(r, ids) {
     const asked = mail.idList(ids, mail.BULK_MAX) || [];
@@ -721,8 +730,9 @@ class MailService extends EventEmitter {
       const p = {};
       if (patch && typeof patch.unread === 'boolean') p.unread = patch.unread;
       if (patch && typeof patch.flagged === 'boolean') p.flagged = patch.flagged;
-      const r = await this.api.flags(ids, { ...p, threads: await this._threads(patch && patch.threads) });
-      await this.cache.patch(this._touched(r, ids), (m) => ({ ...m, ...p }));
+      const r = await this.api.flags(ids, { ...p, ...(await this._bulkOpts(patch && patch.threads, patch && patch.op)) });
+      const left = new Set(r.partial ? r.partial.ids : []);
+      await this.cache.patch(this._touched(r, ids).filter((id) => !left.has(id)), (m) => ({ ...m, ...p }));
       return r;
     });
   }
@@ -733,9 +743,9 @@ class MailService extends EventEmitter {
    * (a copy leaves them where they are). `purge` (delete): those of `ids` the person was shown in the trash and agreed
    * to delete for good — with Mail 1.20.4 (`purge`) only they go for good, the others into the trash in any case.
    */
-  async act(action, ids, { folderId = null, tab = null, threads = false, purge = [] } = {}) {
+  async act(action, ids, { folderId = null, tab = null, threads = false, purge = [], op = null } = {}) {
     return this._run(async () => {
-      const th = { threads: await this._threads(threads) };
+      const th = await this._bulkOpts(threads, op, Array.isArray(ids) ? ids.length : 0);
       let r;
       if (action === 'move') r = await this.api.move(ids, folderId, th);
       else if (action === 'copy') { await this._need13('copy'); r = await this.api.copy(ids, folderId, th); }
@@ -764,10 +774,12 @@ class MailService extends EventEmitter {
     if (!gone.size) return this.api.act('delete', rest, { ...th, purge: false });
     const first = await this.api.act('delete', [...gone], { ...th, purge: true });
     if (!rest.length) return first;
+    if (th.step) th.step.base = typeof first.count === 'number' ? first.count : gone.size;
     // not all of the trash went: the rest waits for the next try too
     if (first.partial) { first.partial.ids.push(...rest); return first; }
     let second;
     try { second = await this.api.act('delete', rest, { ...th, purge: false }); } catch (err) {
+      if (err.code === 'server_changed') throw err;
       first.partial = { code: err.code || 'error', ids: rest };
       return first;
     }
@@ -780,16 +792,17 @@ class MailService extends EventEmitter {
    * Takes a bulk action back (Mail 1.13 `undo`): the tokens of its parts (mergeBulk's `undo.tokens`) →
    * { ok, kind, restored, failed, items }. A token refused (expired, used) counts as failed while another went through.
    */
-  async undo(tokens) {
+  async undo(tokens, { op = null } = {}) {
     return this._run(async () => {
       await this._need13('undo');
       const list = mail.undoTokens(tokens);
       if (!list) throw new MailError('invalid token', { code: 'invalid' });
+      const jobs = await this._has('jobs');
       const out = { ok: true, kind: null, restored: 0, failed: 0, items: [] };
       let first = null;
       for (const token of list) {
         try {
-          const r = await this.api.undo(token);
+          const r = await this.api.undo(token, { jobs, onProgress: (p) => { if (op) this.emit('progress', { op, done: p.done, total: p.total, ids: [] }); } });
           out.kind = out.kind || r.kind;
           out.restored += r.restored;
           out.failed += r.failed;
