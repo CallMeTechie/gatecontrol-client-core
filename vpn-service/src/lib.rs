@@ -1,8 +1,10 @@
 //! GateControl – Dienst für das VPN. Das Gerüst: Pipe, Format, Grenzen, wer schalten darf (PROTOCOL.md).
 
+pub mod conf;
 pub mod hub;
 pub mod limits;
 pub mod protocol;
 pub mod rules;
+pub mod store;
 #[cfg(windows)]
 pub mod win;

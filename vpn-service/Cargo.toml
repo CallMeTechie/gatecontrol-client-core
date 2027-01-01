@@ -25,7 +25,7 @@ required-features = ["test-probe"]
 test-probe = ["windows/Win32_Security_Isolation"]
 
 [dependencies]
-serde = { version = "1", default-features = false, features = ["std"] }
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
@@ -34,6 +34,7 @@ windows = { version = "0.62", features = [
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_Com",
   "Win32_System_EventLog",
   "Win32_System_IO",
   "Win32_System_Pipes",
@@ -41,6 +42,7 @@ windows = { version = "0.62", features = [
   "Win32_System_Services",
   "Win32_System_SystemServices",
   "Win32_System_Threading",
+  "Win32_UI_Shell",
 ] }
 
 [profile.release]

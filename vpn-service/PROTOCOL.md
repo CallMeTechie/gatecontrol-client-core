@@ -22,10 +22,13 @@ und die vorige; sonst `{"ok":false,"code":"version","versions":[älteste, neuest
 
 | Auftrag | Antwort |
 |---|---|
-| `{"order":"status"}` | `{"ok":true,"vpn":{"state"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
+| `{"order":"status"}` | `{"ok":true,"vpn":{"state","problem"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
 | `{"order":"connect"}` | `{"ok":true,"n"}` |
 | `{"order":"disconnect"}` | `{"ok":true,"n"}`; beendet ein laufendes Verbinden (dort `ended`) |
 | `{"order":"killswitch","on":true}` oder `false` | `{"ok":true,"n"}` |
+
+`problem` fehlt, wenn alles stimmt. `folder`: Der geschützte Ordner ließ sich nicht anlegen. `store`: Was darin steht, ist nicht zu
+lesen; der Dienst lässt es, wie es ist.
 
 `recent` sind die letzten 20 Schaltvorgänge seit dem Start des Dienstes. `n` zählt sie und steht auch in der Antwort auf den
 Auftrag: So erkennt die App, ob sie selbst geschaltet hat. `you` heißt: dasselbe Konto. `program` ist nur ein Hinweis und bei
@@ -54,3 +57,13 @@ Je Konto höchstens 4 von 16 Verbindungen. Eine fünfte ist nur zum Trennen: beg
 Zeile ist Schluss; jeder andere Auftrag endet mit `too_many`. Auch wenn alle Konten zusammen 15 belegen, bleibt so eine frei. Jede
 weitere schließt der Dienst sofort. Kommt 2 Sekunden lang keine ganze Zeile, schließt
 er auch.
+
+## Ablage
+
+`%ProgramData%\GateControlVpnService`, der Ort kommt von Windows. Der Ordner entsteht in einem Schritt mit seinen Rechten: nur System
+und Administratoren, nichts geerbt. Liegt dort schon etwas mit anderem Besitzer, anderen Rechten oder ein Verweis, kommt es daneben
+(`….fremd-0`) und wird nie übernommen. Darin steht `state.json`: Server, Zugangsschlüssel, die letzte gültige Konfiguration. Geschrieben
+wird erst vollständig daneben, dann umbenannt. Felder, die der Dienst nicht kennt, bleiben erhalten.
+
+Die Konfiguration (`src/conf.rs`) wird streng gelesen: nur bekannte Felder, jedes höchstens einmal, genau eine Gegenstelle, höchstens 16 KB.
+Befehle (`PostUp` und ähnliche) gibt es nicht.

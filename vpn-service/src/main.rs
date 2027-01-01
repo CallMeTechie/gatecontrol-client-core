@@ -12,7 +12,8 @@ fn main() {
 #[cfg(windows)]
 mod service {
     use gc_vpn::hub::{Hub, NotSetUp};
-    use gc_vpn::win::{pipe, wide, Owned, SERVICE};
+    use gc_vpn::store::Store;
+    use gc_vpn::win::{folder, log, pipe, wide, Failed, Owned, SERVICE};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicPtr, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -59,10 +60,32 @@ mod service {
         }
     }
 
+    /// Der geschützte Ordner und was darin steht. Stimmt etwas nicht, läuft der Dienst trotzdem, nur ohne VPN.
+    fn kept() -> Option<&'static str> {
+        let dir = match folder::place().and_then(|d| folder::prepare(&d).map(|n| (d, n))) {
+            Ok((d, 0)) => d,
+            Ok((d, _)) => {
+                log::info("An der Stelle des geschützten Ordners lag etwas Fremdes. Es liegt jetzt daneben.");
+                d
+            }
+            Err(f) => {
+                log::warn("Der geschützte Ordner ließ sich nicht anlegen", f);
+                return Some("folder");
+            }
+        };
+        match Store::new(&dir).load() {
+            Ok(_) => None,
+            Err(b) => {
+                log::warn("Was der Dienst sich gemerkt hat, ist nicht zu lesen", Failed("store", b as u32));
+                Some("store")
+            }
+        }
+    }
+
     unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
         let name = wide(SERVICE);
         let Ok(stop) = Owned::event().map(Arc::new) else { return };
-        let hub = Arc::new(Hub::new(NotSetUp));
+        let hub = Arc::new(Hub::new(NotSetUp { problem: kept() }));
         let _ = STOP.set((hub.clone(), stop.clone()));
         let Ok(handle) = (unsafe { RegisterServiceCtrlHandlerExW(PCWSTR(name.as_ptr()), Some(handler), None) }) else { return };
         STATUS.store(handle.0, Ordering::SeqCst);

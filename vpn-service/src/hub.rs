@@ -20,13 +20,20 @@ pub trait Engine: Send + Sync {
 }
 
 /// Solange nichts eingerichtet ist.
-pub struct NotSetUp;
+#[derive(Default)]
+pub struct NotSetUp {
+    /// Warum der Dienst sich nichts merken kann: `folder` (der geschützte Ordner), `store` (die Datei darin)
+    pub problem: Option<&'static str>,
+}
 impl Engine for NotSetUp {
     fn rules(&self) -> Rules {
         Rules::default()
     }
     fn status(&self) -> Value {
-        json!({ "state": "not_set_up" })
+        match self.problem {
+            None => json!({ "state": "not_set_up" }),
+            Some(p) => json!({ "state": "not_set_up", "problem": p }),
+        }
     }
     fn run(&self, _: Order, _: &dyn Fn() -> bool) -> Result<(), &'static str> {
         Err("not_set_up")
@@ -296,8 +303,14 @@ mod tests {
     }
 
     #[test]
+    fn says_why_nothing_can_be_kept() {
+        assert_eq!(NotSetUp::default().status(), json!({ "state": "not_set_up" }));
+        assert_eq!(NotSetUp { problem: Some("folder") }.status(), json!({ "state": "not_set_up", "problem": "folder" }));
+    }
+
+    #[test]
     fn too_many_and_not_set_up() {
-        let hub = Hub::new(NotSetUp);
+        let hub = Hub::new(NotSetUp::default());
         let codes: Vec<_> = (0..12).map(|_| ask(&hub, CONNECT, "a")["code"].as_str().unwrap().to_string()).collect();
         assert!(codes[..10].iter().all(|c| c == "not_set_up") && codes[10..].iter().all(|c| c == "too_many"));
         let s = ask(&hub, STATUS, "a");
