@@ -53,6 +53,7 @@ describe('explorerShell: files, folders and links through the desktop of the per
       'https://x.example/ä?ö': 'https://x.example/%C3%A4?%C3%B6', "https://x.example/it's": "https://x.example/it's",
     };
     for (const [raw, href] of Object.entries(forms)) assert.equal(linkFor(raw), href, JSON.stringify(raw));
+    assert.equal(linkFor('https://x.example/?a=b\\c#d\\e'), 'https://x.example/?a=b%5Cc#d%5Ce');
     for (const raw of ['https://x"y.example/', 'https://x y.example/', 'https://', 'tel:+49 89', 'tel:110 ', 'ms-settings:signinoptions ']) {
       const out = linkFor(raw);
       assert.ok(out === null || out === raw.trim(), raw);
@@ -113,6 +114,12 @@ describe('explorerShell: files, folders and links through the desktop of the per
     const fails = { no_desktop: (c) => c.emit('message', { code: 'no_desktop', detail: 'd' }), failed: (c) => c.emit('exit', 1), timeout: () => {} };
     for (const [code, does] of Object.entries(fails)) await assert.rejects(openOnDesktop('x', { limitMs: 30, start: child(does) }), (e) => e.code === code);
     await assert.rejects(openOnDesktop('x', { start: () => { throw Object.assign(new Error('spawn'), { code: 'ENOENT' }); } }), (e) => e.code === 'failed');
+    // handed over, and Windows still asks the person: no error, and the process ends all the same
+    const start = Date.now();
+    await openOnDesktop('x', { limitMs: 60, start: child((c) => c.emit('message', { given: true })) });
+    assert.ok(Date.now() - start >= 50);
+    await openOnDesktop('x', { start: child((c) => { c.emit('message', { given: true }); c.emit('message', { ok: true }); }) });
+    await assert.rejects(openOnDesktop('x', { start: child((c) => { c.emit('message', { given: true }); c.emit('message', { code: 'failed' }); }) }), (e) => e.code === 'failed');
     assert.ok(made.every((c) => c.killed === 1));
     for (const bad of ['', null, 'a\0b']) await assert.rejects(openOnDesktop(bad), (e) => e.code === 'failed');
 
