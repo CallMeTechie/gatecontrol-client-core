@@ -6,7 +6,8 @@
  * app says once why, and goes on, less often and quietly.
  *
  *   const auto = createAutoConnect({ flow, handlers, wanted, log });
- *   await auto.run()             until it is connected or somebody disconnects; while it runs a second call changes nothing
+ *   await auto.run()             until it is connected or somebody disconnects; while it runs a second call changes nothing.
+ *                                { keep: true }: also without the setting (it was connected before an update)
  *   await auto.restart(steps)    disconnect and connect again (another server, a policy). When that fails it goes on: the VPN
  *                                was on, or wanted
  *   auto.byHand()                the person wants to connect now: what comes of it is said
@@ -62,9 +63,9 @@ function createAutoConnect({ flow, handlers, wanted, log, sleep = (ms) => new Pr
       return true;
     },
     wantsNoMore() { return going() && !flow.up && !current.keep && !current.hand && !wanted(); },
-    async run() {
+    async run({ keep = false } = {}) {
       if (going() || flow.up) return;
-      const run = { stops: flow.stops, keep: false, quiet: !flow.busy, hand: flow.busy };
+      const run = { stops: flow.stops, keep, quiet: !flow.busy, hand: flow.busy };
       current = run;
       await go(run, () => flow.connect(auto));
     },

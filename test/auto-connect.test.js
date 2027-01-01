@@ -134,6 +134,14 @@ describe('connecting without the person', () => {
     assert.deepEqual(s.said, ['said']);
   });
 
+  it('without the setting: one attempt, with keep until it works', async () => {
+    for (const [keep, attempts] of [[false, 1], [true, 3]]) {
+      const s = setup({ works: (n) => n === 3, wanted: () => false });
+      await s.auto.run({ keep });
+      assert.equal(s.attempts, attempts);
+    }
+  });
+
   it('what has to be said at once is said once', async () => {
     const told = [];
     const s = setup({ works: (n) => n === 4, during: (n, x) => told.push(x.auto.tell()) });
