@@ -205,6 +205,14 @@ function sidFromLoadedHives(api, account) {
   return null;
 }
 
+/** The SID of the person signed in to this session, or null. */
+function sessionSid({ account = defaultSessionAccount(), api = loadWinApi() } = {}) {
+  if (!account || !account.user || !api) return null;
+  let sid = null;
+  try { sid = api.lookupSid(account.domain || null, account.user); } catch { sid = null; }
+  return sid || sidFromLoadedHives(api, account);
+}
+
 /**
  * The folders of `account` from the registry (no reachability check)
  * → { sid, profile, folders: { key: { path, source } } } or null.
@@ -219,9 +227,7 @@ function sidFromLoadedHives(api, account) {
 function resolveFolders({ account, api, env = process.env, log = noopLog() }) {
   if (!account || !account.user || !api) return null;
   const get = (hive, key, name) => { try { return api.regGet(hive, key, name) || null; } catch { return null; } };
-  let sid = null;
-  try { sid = api.lookupSid(account.domain || null, account.user); } catch { sid = null; }
-  if (!sid) sid = sidFromLoadedHives(api, account);
+  const sid = sessionSid({ account, api });
   if (!sid) {
     log.warn(`User folders: no SID for "${account.domain ? `${account.domain}\\` : ''}${account.user}"`);
     return null;
@@ -420,6 +426,6 @@ function dialogPath(key, name) { return sharedFolders().dialogPath(key, name); }
 function userFolders() { return sharedFolders().info(); }
 
 module.exports = {
-  userPath, dialogPath, userFolders, createUserFolders, resolveFolders, expandVars, sidToString, loadWinApi,
+  userPath, dialogPath, sessionSid, userFolders, createUserFolders, resolveFolders, expandVars, sidToString, loadWinApi,
   FOLDERS, HKEY_LOCAL_MACHINE, HKEY_USERS,
 };

@@ -175,6 +175,8 @@ const { pdfText, isPdf } = require('../utils/pdf-text');
 const { shot: readShot, isMediaName } = require('../utils/taken-at');
 const { safeFileName } = require('../utils/messenger');
 const { unsafeToOpen, openForeign, stripHidden, markInternet, markedStream, closed, writeMarked } = require('../utils/foreign-file');
+const { OpenedCopies, vaultPlace, removeOld } = require('../utils/opened-copies');
+const { removeTree } = require('../utils/remove-tree');
 const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
@@ -198,9 +200,11 @@ const FOLDER_MAX_FILES = 20000;   // a dropped folder: at most this many files �
 const FOLDER_MAX_DIRS = 5000;     // … and folders
 const ME_MAX_AGE = 10 * 60 * 1000;
 // "Mit anderem Programm öffnen" of a vault file (an explicit export since Drive plugin 1.22): the decrypted copy goes
-// as soon as the program had time to read it …
+// as soon as the program had time to read it, or later while it still holds it (utils/opened-copies.js)
 const VAULT_OPEN_KEEP_MS = 60 * 1000;
-const VAULT_OPEN_RETRY_MS = 30 * 1000;       // … or later while a program still holds it
+const VAULT_TEMP = ['vault', 'vault-dl', 'vault-up', 'vault-view'];
+/** What failed because the vaults were locked meanwhile says so, whatever broke first. */
+const lockedOr = (err, after) => { try { after(); return err; } catch (locked) { return locked; } };
 const DEADLINE_TOPIC = `plugin:${drive.PLUGIN_ID}:deadline`;
 const VAULT_TOPIC = `plugin:${drive.PLUGIN_ID}:vault`;
 const SCAN_KEEP_MS = 30 * 60 * 1000;          // a prepared scan (its pictures on this PC) is dropped after this
@@ -230,6 +234,8 @@ class DriveService extends EventEmitter {
    * @param {object} [opts.dialog] - Electron dialog (pick files, save as)
    * @param {Function} [opts.getMainWindow]
    * @param {() => string} [opts.tempDir] - folder for opened files (%TEMP%\gatecontrol-drive)
+   * @param {(o: { make: boolean }) => string|null} [opts.vaultDir] - folder for what comes out of vaults, only the app may change
+   *   it (utils/admin-dir.js personDir); without one it is the temp folder
    * @param {(key: string, name?: string) => string|undefined} [opts.dialogPath] - where the dialogs start
    *   (utils/user-folders dialogPath: the folders of the person signed in, also when the app runs as another Windows user)
    * @param {() => string} [opts.getLang] - 'de' | 'en'
@@ -251,7 +257,7 @@ class DriveService extends EventEmitter {
    */
   constructor({
     apiClient, log, api = null, store = null, shell = null, dialog = null, getMainWindow = null,
-    tempDir = null, getLang = null, pushClient = null, timing = {}, now = Date.now, allowedHosts = null, readPdfText = null,
+    tempDir = null, vaultDir = null, getLang = null, pushClient = null, timing = {}, now = Date.now, allowedHosts = null, readPdfText = null,
     protect = null, notificationCenter = null, deviceName = null, consent, powerMonitor = null, ocr = null,
     dialogPath = defaultDialogPath,
   } = {}) {
@@ -286,11 +292,12 @@ class DriveService extends EventEmitter {
     this.vaultLock.on('unlock', () => this.emit('vaultLock', { locked: false, reason: null }));
     this._vaultActive = 0;          // vault uploads / downloads running (the lock's time without use waits)
     this.vault = new DriveVault({ api: this.api, store, protect, scope: () => this._scopeNow(), deviceName, log: this.log, now, isUnlocked: () => this.vaultLock.isUnlocked() });
-    this._vaultOpened = new Map();  // a decrypted file's folder → its removal timer
-    this._vaultOpenedIn = new Map(); // a decrypted file's folder → its vault id (Drive 1.35: removed when it is deleted)
+    // the decrypted copies opened with another program; those of a vault go when it is deleted (Drive 1.35)
+    this.vaultDir = typeof vaultDir === 'function' ? vaultDir : null;
+    this.vaultCopies = new OpenedCopies({ place: vaultPlace(this, 'vault'), keepMs: VAULT_OPEN_KEEP_MS });
+    this._vaultLocks = 0;           // how often they were locked: what was under way before ends
     // Drive plugin 1.22: the viewer of vault files — ciphertext on the disk, plaintext only in memory (gcvault:)
-    this.vaultViews = new DriveVaultViews({ dir: () => path.join(this.tempDir(), 'vault-view'), log: this.log });
-    this._vaultSweep = null;        // the running sweep of the vault's temp folders (_sweepVaultTemp)
+    this.vaultViews = new DriveVaultViews({ dir: () => this._vaultTemp('vault-view'), log: this.log });
     this._vaultRoots = new Map();   // vault id → the node id of its folder
     this.now = now;
     // Drive 1.12: jobs for many nodes at once (services/drive-ops.js); their rows are part of the transfer list
@@ -366,7 +373,7 @@ class DriveService extends EventEmitter {
     }
     this.vaultLock.start();
     // decrypted files a crash left behind
-    this._sweepVaultTemp().catch(() => {});
+    this._sweepVaultTemp();
     this.check().catch(() => {});
   }
 
@@ -381,9 +388,8 @@ class DriveService extends EventEmitter {
     this.ops.stop();
     this.vault.clear();
     this.vaultViews.closeAll().catch(() => {});
-    for (const t of this._vaultOpened.values()) clearTimeout(t);
-    this._vaultOpened.clear();
-    this._sweepVaultTemp().catch(() => {});
+    this.vaultCopies.stop();
+    this._sweepVaultTemp();
     for (const id of [...this._scans.keys()]) this.scanDiscard(id);
   }
 
@@ -841,16 +847,8 @@ class DriveService extends EventEmitter {
     this.vault.forget();
     // the viewer first: its tokens, file keys and ciphertexts go (the page closes it on the event)
     this.vaultViews.closeAll().catch(() => {});
-    for (const t of this._vaultOpened.values()) clearTimeout(t);
-    this._vaultOpened.clear();
-    this._vaultOpenedIn.clear();
-    const dir = path.join(this.tempDir(), 'vault');
-    fs.promises.readdir(dir).then((names) => {
-      for (const n of names) {
-        const d = path.join(dir, n);
-        fs.promises.rm(d, { recursive: true, force: true }).catch(() => this._forgetOpened(d, VAULT_OPEN_RETRY_MS));
-      }
-    }).catch(() => {});
+    this._vaultLocks += 1;
+    this.vaultCopies.removeAll();
     this.emit('vaultLock', { locked: true, reason });
   }
 
@@ -1016,17 +1014,7 @@ class DriveService extends EventEmitter {
     this.vault.drop(vaultId);
     this._vaultRoots.delete(vaultId);
     await this.vaultViews.closeVault(vaultId).catch(() => {});
-    for (const [dir, vid] of [...this._vaultOpenedIn]) {
-      if (vid !== vaultId) continue;
-      clearTimeout(this._vaultOpened.get(dir));
-      this._vaultOpened.delete(dir);
-      try {
-        await fs.promises.rm(dir, { recursive: true, force: true });
-        this._vaultOpenedIn.delete(dir);
-      } catch {
-        this._forgetOpened(dir, VAULT_OPEN_RETRY_MS);
-      }
-    }
+    this.vaultCopies.remove(vaultId);
     let n = 0;
     for (const job of [...this._jobs.values()]) if (job.vault === vaultId) n += this._cancelJob(job);
     if (n) this._emitTransfers(true);
@@ -1056,39 +1044,30 @@ class DriveService extends EventEmitter {
     return this._vaultMkdir(vaultId, parentId, name, { free: same.length > 0 });
   }
 
-  /**
-   * Removes the folders of decrypted files (all of them: at stop / start). What writes there next waits for it
-   * (_vaultTempReady): an upload or opening right after start() would else lose its file to the sweep.
-   */
+  /** Removes what vault files left behind, decrypted or not (at stop / start): at once, before anything new is written. */
   _sweepVaultTemp() {
-    const run = async () => {
-      for (const d of ['vault', 'vault-dl', 'vault-up', 'vault-view']) {
-        await fs.promises.rm(path.join(this.tempDir(), d), { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
-      }
-    };
-    this._vaultSweep = Promise.resolve(this._vaultSweep).then(run, run);
-    return this._vaultSweep;
+    for (const name of VAULT_TEMP) {
+      let place = null;
+      try { place = vaultPlace(this, name)({ make: false }); } catch (err) { this.log.warn(`Drive vault folder: ${err.message}`); }
+      if (place) removeTree(place[0], place.slice(1));
+    }
+    removeOld(this, VAULT_TEMP);
   }
 
-  /** Resolves once no sweep of the vault's temp folders runs. */
-  async _vaultTempReady() {
-    await Promise.resolve(this._vaultSweep).catch(() => {});
+  /** The folder `name` for vault files on their way (its path; not made yet). */
+  _vaultTemp(name) {
+    try { return path.join(...vaultPlace(this, name)({ make: true })); } catch (err) {
+      this.log.warn(`Drive vault folder: ${err.message}`);
+      throw new DriveError('no safe folder', { code: 'file_access' });
+    }
   }
 
-  /** The decrypted copy in `dir` goes after VAULT_OPEN_KEEP_MS — later while a program still holds it. */
-  _forgetOpened(dir, delay = VAULT_OPEN_KEEP_MS) {
-    clearTimeout(this._vaultOpened.get(dir));
-    const t = setTimeout(async () => {
-      this._vaultOpened.delete(dir);
-      try {
-        await fs.promises.rm(dir, { recursive: true, force: true });
-        this._vaultOpenedIn.delete(dir);
-      } catch {
-        this._forgetOpened(dir, VAULT_OPEN_RETRY_MS);
-      }
-    }, delay);
-    if (t.unref) t.unref();
-    this._vaultOpened.set(dir, t);
+  /** A new folder for a decrypted copy, and after(): throws when the vaults were locked since. */
+  _vaultCopy(vaultId) {
+    this._vaultTemp('vault');
+    const locks = this._vaultLocks;
+    const after = () => { if (this._vaultLocks !== locks) throw new DriveError('vault locked', { code: 'vault_locked' }); this.vault.keys(vaultId); };
+    return { dir: this.vaultCopies.folder(), after };
   }
 
   /** The ciphertext of a vault file (or a version) decrypted into `file` → node content info. */
@@ -1106,8 +1085,7 @@ class DriveService extends EventEmitter {
     const keys = this.vault.keys(node.vaultId);
     const c = await this.api.content(node.id, versionId);
     if (c.empty || !c.mediaId) throw new DriveError('no content', { code: 'invalid' });
-    await this._vaultTempReady();
-    const tmpDir = path.join(this.tempDir(), 'vault-dl');
+    const tmpDir = this._vaultTemp('vault-dl');
     await fs.promises.mkdir(tmpDir, { recursive: true });
     const enc = path.join(tmpDir, `${crypto.randomBytes(8).toString('hex')}.enc`);
     const part = `${file}.${crypto.randomBytes(4).toString('hex')}.part`;
@@ -2663,8 +2641,7 @@ class DriveService extends EventEmitter {
       if (hit) opaque = hit.node.name;
     }
     if (!opaque && siblings.some(same)) name = freeFileName(job.name, new Set(siblings.map((x) => S.keyOf(x.name))));
-    await this._vaultTempReady();
-    const dir = path.join(this.tempDir(), 'vault-up');
+    const dir = this._vaultTemp('vault-up');
     await fs.promises.mkdir(dir, { recursive: true });
     const tmp = path.join(dir, `${job.id}-${crypto.randomBytes(6).toString('hex')}.enc`);
     let r;
@@ -2825,14 +2802,16 @@ class DriveService extends EventEmitter {
         await this.vault.tryOpen(node.vaultId);
         this.vault.keys(node.vaultId);
         const name = drive.safeName(this.vault.nameOf(node) || '') || 'Datei';
-        const dir = path.join(this.tempDir(), 'vault', crypto.randomBytes(8).toString('hex'));
+        const { dir, after } = this._vaultCopy(node.vaultId);
         const file = path.join(dir, safeFileName(name, 'Datei'));
-        const dispose = () => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
+        const dispose = async () => { this.vaultCopies.drop(dir, node.vaultId); };
         const row = this._downloadRow(name, node.size);
         try {
           await this._vaultFetchTo(node, null, file, row);
+          after();
           this._set(row.id, { state: 'done', sent: row.total });
-        } catch (err) {
+        } catch (e) {
+          const err = lockedOr(e, after);
           this._set(row.id, { state: 'failed', code: drive.errorCode(err) });
           await dispose();
           throw err;
@@ -2883,19 +2862,20 @@ class DriveService extends EventEmitter {
     this.vault.keys(node.vaultId);
     const name = drive.safeName(this.vault.nameOf(node) || '') || 'Datei';
     if (unsafeToOpen(safeFileName(name, 'Datei'))) return { ok: false, code: 'unsafe', error: 'file type is not opened directly' };
-    const dir = path.join(this.tempDir(), 'vault', crypto.randomBytes(8).toString('hex'));
+    const { dir, after } = this._vaultCopy(node.vaultId);
     const file = path.join(dir, safeFileName(name, 'Datei'));
     const row = this._downloadRow(name, node.size);
     try {
       await this._vaultFetchTo(node, versionId, file, row);
+      after();
       this._set(row.id, { state: 'done', sent: row.total });
-    } catch (err) {
+    } catch (e) {
+      const err = lockedOr(e, after);
       this._set(row.id, { state: 'failed', code: drive.errorCode(err) });
-      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+      this.vaultCopies.drop(dir, node.vaultId);
       throw err;
     }
-    this._forgetOpened(dir);
-    this._vaultOpenedIn.set(dir, node.vaultId);
+    this.vaultCopies.keep(dir, node.vaultId);
     const r = await openForeign(this.shell, file);
     if (r.code === 'open_failed') this.log.warn(`Opening a Drive vault file failed: ${r.error}`);
     return r.ok ? { ok: true, path: file } : r;
