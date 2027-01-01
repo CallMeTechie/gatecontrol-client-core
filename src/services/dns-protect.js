@@ -12,6 +12,9 @@
  *   GET  …/plugins/<plugin>/api/status   state of this device, counters, what the person may do
  *   POST …/api/pause                     { minutes } | { forever: true } | { extend }
  *   POST …/api/resume                    {}
+ *   …/api/pages/…                        plugin 1.3.0: one page for a while (recent, check, allow, end, ask, answer).
+ *                                        What was last blocked is handed to the card and kept nowhere, not in the
+ *                                        snapshot and not in the log.
  *
  * - Availability: only while `permissions.vpnDns` is an object. The field
  *   missing (server < 1.264.0) or null (no plugin, off, no licence): no card,
@@ -382,6 +385,37 @@ class DnsProtectService extends EventEmitter {
   async resume() {
     const raw = await this._change('resume', {});
     return { ok: true, resumed: raw.resumed !== false, snapshot: this.snapshot() };
+  }
+
+  /** GET pages/recent → { ok, entries }: what was last blocked on this device. Only for the card that asks. */
+  async recentPages() {
+    const raw = await this._pages((base) => this.api._call('GET', `${base}pages/recent`, { params: this._params() }));
+    return { ok: true, entries: dns.normalizeRecent(raw) };
+  }
+
+  /** POST pages/check → { ok, page }: what a typed address is about, before anything is opened. */
+  async checkPage(args) {
+    const body = dns.pageBody('check', args);
+    if (!body) throw new MessengerError('invalid argument', { code: 'invalid' });
+    const page = dns.normalizeCheck(await this._pages((base) => this.api._call('POST', `${base}pages/check`, { body, params: this._params() })));
+    if (!page) throw new MessengerError('unexpected answer', { code: 'bad_response', status: 502 });
+    return { ok: true, page };
+  }
+
+  /** pages/allow | end | ask | answer → { ok, stronger, snapshot }; refusals throw like pause(). */
+  async changePage(op, args) {
+    const body = ['allow', 'end', 'ask', 'answer'].includes(op) ? dns.pageBody(op, args) : null;
+    if (!body) throw new MessengerError('invalid argument', { code: 'invalid' });
+    const raw = await this._change(`pages/${op}`, body);
+    const s = raw.stronger || (raw.grant && raw.grant.stronger);
+    return { ok: true, stronger: typeof s === 'string' && s !== '', snapshot: this.snapshot() };
+  }
+
+  async _pages(call) {
+    this._ensureScope();
+    const base = dns.apiBase(this._avail.plugin);
+    if (!this.available() || !base) throw new MessengerError('not available', { code: 'unavailable' });
+    try { return await call(base); } catch (err) { throw err instanceof MessengerError ? err : MessengerApi.toMessengerError(err); }
   }
 
   async _change(op, body) {

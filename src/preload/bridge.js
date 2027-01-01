@@ -422,6 +422,10 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       // how: exactly one of { minutes } | { forever: true } | { extend }
       pause:     (how) => ipcRenderer.invoke('dnsprotect:pause', how && typeof how === 'object' ? { minutes: how.minutes, forever: how.forever, extend: how.extend } : {}),
       resume:    () => ipcRenderer.invoke('dnsprotect:resume'),
+      // one page for a while (plugin 1.3.0): what was last blocked here, an address, opening / ending / asking / answering
+      recentPages: () => ipcRenderer.invoke('dnsprotect:pages-recent'),
+      checkPage:   (q) => ipcRenderer.invoke('dnsprotect:pages-check', q && typeof q === 'object' ? { domain: q.domain, peerId: q.peerId } : {}),
+      changePage:  (op, q) => ipcRenderer.invoke('dnsprotect:pages-change', { ...(q && typeof q === 'object' ? { id: q.id, domain: q.domain, peerId: q.peerId, for: q.for, danger: q.danger, allow: q.allow } : {}), op }),
       // the card is on screen: the status is asked more often
       watch:     (on) => ipcRenderer.invoke('dnsprotect:watch', { on: on === true }),
       onChange:  (cb) => subscribe('dnsprotect:change', cb),
