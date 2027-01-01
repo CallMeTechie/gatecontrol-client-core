@@ -2,7 +2,7 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const { createConnectionFlow } = require('../src/lifecycle/connection-flow');
+const { createConnectionFlow, inOrder } = require('../src/lifecycle/connection-flow');
 
 const turn = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 
@@ -136,6 +136,13 @@ describe('connection flow', () => {
     const s = setup({ verify: () => false });
     assert.equal(await s.connect(), false);
     assert.deepEqual([s.says, s.world.tunnel], [['failed no_handshake'], false]);
+    // restoring does not ask: without a network there is no answer yet
+    let answers = true;
+    const t = setup({ verify: () => answers });
+    await t.connect();
+    answers = false;
+    assert.equal(await t.flow.reconnect(t.handlers), true);
+    assert.equal(t.world.tunnel, true);
   });
 
   it('restoring: tries again after errors, never after „aborted“; gives up after maxRetries', async () => {
@@ -242,6 +249,22 @@ describe('connection flow', () => {
     const s = setup();
     await assert.rejects(s.flow.disconnect(async () => { throw new Error('no'); }), /no/);
     assert.equal(s.flow.stops, 1);
+    assert.equal(await s.connect(), true);
+  });
+
+  it('the steps of a disconnect: one that fails or hangs does not stop the next ones, and a connect works afterwards', async () => {
+    const s = setup();
+    await s.connect();
+    const did = []; let failed = null;
+    await s.flow.disconnect(async () => {
+      failed = await inOrder([
+        ['monitor', () => { throw new Error('x'); }],
+        ['names', () => new Promise(() => {}), 10],
+        ['tunnel', async () => { did.push('tunnel'); s.world.tunnel = false; }],
+        ['kill switch', () => { did.push('kill switch'); }],
+      ], { log: { error() {} } });
+    });
+    assert.deepEqual([failed, did], [['monitor', 'names'], ['tunnel', 'kill switch']]);
     assert.equal(await s.connect(), true);
   });
 });

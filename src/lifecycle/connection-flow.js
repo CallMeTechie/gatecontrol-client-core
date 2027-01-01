@@ -43,7 +43,7 @@ const aborted = (err) => !!err && (err.outdated === true || err.code === 'aborte
  * @param {object} o.log
  * @param {{ connect: () => Promise<void>, disconnect: () => Promise<void> }} o.tunnel
  * @param {{ wanted: () => boolean, enabled: () => boolean, enable: () => Promise<void> }} o.killSwitch
- * @param {() => Promise<boolean>} [o.verify] - does the other end answer? (handshake)
+ * @param {() => Promise<boolean>} [o.verify] - does the other end answer? (handshake); asked when connecting, not when restoring
  * @param {(attempt: number) => number} o.reconnectDelay
  * @param {number} [o.maxRetries=10]
  */
@@ -85,7 +85,8 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
     await run.step(() => (killSwitch.wanted() && !(run.kind === 'reconnect' && killSwitch.enabled()) ? killSwitch.enable() : undefined));
     try {
       await run.step(() => { isUp = false; return tunnel.connect(); }); // until here the tunnel before is still there
-      if (verify && !(await run.step(verify))) throw Object.assign(new Error('No WireGuard handshake'), { code: 'no_handshake' });
+      // Not when restoring: without a network there is no answer, and the tunnel comes back by itself once there is one.
+      if (verify && run.kind === 'connect' && !(await run.step(verify))) throw Object.assign(new Error('No WireGuard handshake'), { code: 'no_handshake' });
       await run.step(() => (killSwitch.wanted() && !killSwitch.enabled() ? killSwitch.enable() : undefined));
       if (killSwitch.wanted() && !killSwitch.enabled()) throw Object.assign(new Error('The kill switch does not block'), { code: 'kill_switch' });
     } catch (err) {
@@ -197,4 +198,29 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, reconnec
   return flow;
 }
 
-module.exports = { createConnectionFlow };
+/**
+ * The app's steps of a disconnect, in their order. A step that fails or takes too long does not keep the next ones from
+ * running, and the flow goes on: a disconnect always ends.
+ *
+ * @param {Array<[string, () => any, number?]>} steps - name, what is done, its own limit in ms
+ * @param {{ log: object, limitMs?: number }} o
+ * @returns {Promise<string[]>} the names of the steps that failed
+ */
+async function inOrder(steps, { log, limitMs = 45000 }) {
+  const failed = [];
+  for (const [name, fn, ms = limitMs] of steps) {
+    let timer;
+    try {
+      const late = new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error(`no answer after ${ms} ms`)), ms); });
+      await Promise.race([Promise.resolve().then(fn), late]);
+    } catch (err) {
+      failed.push(name);
+      log.error(`Disconnecting, ${name}: ${err && err.message}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return failed;
+}
+
+module.exports = { createConnectionFlow, inOrder };

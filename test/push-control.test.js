@@ -488,6 +488,27 @@ describe('ConnectionMonitor peer-info cadence', () => {
     await waitFor(() => count() > before, 1000, 'peer-info right after reverting');
   });
 
+  it('a device disabled while the connection is being restored: the connect ends, the tunnel stays down', async () => {
+    const { createConnectionFlow } = require('../src/lifecycle/connection-flow');
+    const log = { info() {}, warn() {}, debug() {}, error() {} };
+    let tunnel = false; let connects = 0;
+    const flow = createConnectionFlow({
+      log, reconnectDelay: () => 20,
+      tunnel: { connect: async () => { connects++; tunnel = true; }, disconnect: async () => { tunnel = false; } },
+      killSwitch: { wanted: () => false, enabled: () => false, enable: async () => {} },
+    });
+    const m = new ConnectionMonitor({ interval: 1000, log, isConnecting: () => flow.busy, onPeerDisabled: () => flow.disconnect(async () => { tunnel = false; }) });
+    const quiet = { connected() {}, failed() {} };
+    await flow.connect(quiet);
+    const restoring = flow.reconnect(quiet); // the monitor stands still meanwhile
+    assert.equal(m.running, false);
+    assert.equal(m.peerDisabled({ enabled: false }), true);
+    assert.equal(await restoring, false);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual([tunnel, connects], [false, 1]);
+    assert.equal(m.peerDisabled({ enabled: false }), false, 'once');
+  });
+
   it('peerDisabled() and supportBundleRequest() are safe handlers', () => {
     const { m, support } = monitorWith();
     assert.equal(m.peerDisabled({}), false, 'not running → no handler');
