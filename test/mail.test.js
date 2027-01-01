@@ -399,6 +399,33 @@ describe('MailService', () => {
     assert.ok(thread.items[0].doc.startsWith('<!doctype html>'));
   });
 
+  it('a large cache goes with pauses, what is new waits for it; at the end of the app it goes at once', async () => {
+    const dir = path.join(tmpDir('mail-cache-'), 'mail-cache');
+    const cache = new MailCache({ dir: () => dir, protect: fakeProtect() });
+    cache.setScope('a');
+    const fill = () => { const d = path.join(dir, 'x'); fs.mkdirSync(d, { recursive: true }); for (let i = 0; i < 1000; i++) fs.writeFileSync(path.join(d, `m-${i}.bin`), 'x'); };
+    const left = () => fs.readdirSync(path.join(dir, 'x')).length;
+    fill();
+    const cleared = cache.clear();
+    assert.equal(left(), 800, 'the others later');
+    let others = 0;
+    const tick = () => { if (fs.existsSync(path.join(dir, 'x'))) { others++; setImmediate(tick); } };
+    setImmediate(tick);
+    await cache.putFolders([{ id: 1 }]);
+    await cache.flush();
+    await cleared;
+    assert.ok(others >= 3, 'the app goes on meanwhile');
+    assert.equal(fs.existsSync(path.join(dir, 'x')), false);
+    assert.equal(fs.readdirSync(dir).length, 1, 'what was written since stays');
+
+    fill();
+    const again = cache.clear();
+    cache.finishClear();
+    assert.equal(fs.existsSync(dir), false);
+    await again;
+    cache.finishClear();
+  });
+
   it('acting on mails: flags, archive, delete, Relevant / Sonstige — the cache follows', async () => {
     const { svc, srv } = await setup();
     const key = mail.listKey(mail.listQuery({ box: 'all', tab: 'relevant' }));
