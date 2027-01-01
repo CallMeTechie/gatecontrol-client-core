@@ -1,0 +1,75 @@
+name: VPN service (gc-vpn-service)
+
+# gc-vpn-service.exe (vpn-service/, Rust): der Dienst für das VPN. Noch liefert ihn keine App aus.
+#   - Linux: Format, Clippy, Tests von Format, Grenzen, Regeln und Reihenfolge.
+#   - Windows: dasselbe, dazu der echte Dienst mit einem gewöhnlichen Konto (test/vpn-service.win.test.js).
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vpn-service-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  linux:
+    name: vpn-service (Linux, Tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: vpn-service
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked
+
+  windows:
+    name: vpn-service (Windows, echter Dienst)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Clippy and tests
+        shell: bash
+        working-directory: vpn-service
+        run: |
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo test --locked
+      - name: Build
+        shell: bash
+        working-directory: vpn-service
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --release --locked --features test-probe
+          mkdir -p "/c/Program Files/gc-vpn-test"
+          cp target/release/gc-vpn-service.exe target/release/gc-vpn-probe.exe "/c/Program Files/gc-vpn-test/"
+      - name: The service
+        run: node --test test/vpn-service.win.test.js
+        timeout-minutes: 10
+        env:
+          GC_VPN_BIN: C:\Program Files\gc-vpn-test

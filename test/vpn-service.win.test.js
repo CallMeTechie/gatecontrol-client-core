@@ -1,0 +1,156 @@
+'use strict';
+
+// The VPN service (vpn-service/) as a real Windows service, with an ordinary account beside the administrator of the runner.
+// GC_VPN_BIN: a folder below „Program Files“ with gc-vpn-service.exe and gc-vpn-probe.exe (job vpn-service).
+
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn, spawnSync } = require('node:child_process');
+
+const BIN = process.env.GC_VPN_BIN;
+const SERVICE = 'GateControlVpn';
+const PERSON = 'gcvpnperson';
+const password = `${crypto.randomBytes(12).toString('hex')}aA1!`;
+const probe = BIN && path.join(BIN, 'gc-vpn-probe.exe');
+const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
+
+const sc = (...args) => spawnSync('sc.exe', args, { encoding: 'utf8' });
+const env = { ...process.env, GC_PW: password };
+delete env.PSModulePath; // of PowerShell 7
+const powershell = (script, more = {}) => {
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; ${script}`], { encoding: 'utf8', env: { ...env, ...more } });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+};
+const lines = (out) => out.trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+
+/** As the administrator of the runner. */
+function admin(...args) {
+  const r = spawnSync(probe, args, { encoding: 'utf8', timeout: 60000 });
+  assert.equal(r.status, 0, r.stderr);
+  return lines(r.stdout);
+}
+
+/** As the ordinary account, in the same session: → what it says. */
+function asPerson(...args) {
+  const quoted = args.map((a) => `"${a.replace(/"/g, '\\"')}"`).join(' ');
+  return new Promise((resolve, reject) => {
+    const c = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'
+$i = New-Object Diagnostics.ProcessStartInfo $env:GC_EXE, $env:GC_ARGS
+$i.UserName = '${PERSON}'; $i.Domain = $env:COMPUTERNAME; $i.Password = ConvertTo-SecureString $env:GC_PW -AsPlainText -Force
+$i.UseShellExecute = $false; $i.RedirectStandardOutput = $true; $i.RedirectStandardError = $true; $i.WorkingDirectory = $env:SystemRoot
+$p = [Diagnostics.Process]::Start($i); $o = $p.StandardOutput.ReadToEnd(); $e = $p.StandardError.ReadToEnd(); $p.WaitForExit()
+[Console]::Out.Write($o); [Console]::Error.Write($e); exit $p.ExitCode`], { env: { ...env, GC_EXE: probe, GC_ARGS: quoted } });
+    let out = '';
+    let err = '';
+    c.stdout.on('data', (d) => { out += d; });
+    c.stderr.on('data', (d) => { err += d; });
+    c.on('error', reject);
+    c.on('close', (code) => (code === 0 ? resolve(lines(out)) : reject(new Error(`${code}: ${err}`))));
+  });
+}
+
+const state = () => /STATE\s+:\s+\d+\s+(\w+)/.exec(sc('query', SERVICE).stdout)?.[1];
+async function until(want) {
+  for (let i = 0; i < 100; i++) { if (state() === want) return; await sleep(200); }
+  assert.fail(`${state()} instead of ${want}`);
+}
+async function stop() { sc('stop', SERVICE); await until('STOPPED'); }
+async function start() { const r = sc('start', SERVICE); assert.equal(r.status, 0, r.stdout); await until('RUNNING'); }
+const order = (o, more = {}) => JSON.stringify({ order: o, ...more });
+const hello = { ok: true, version: 1 };
+const refused = (code) => ({ ok: false, code });
+
+describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () => {
+  before(async () => {
+    powershell(`New-LocalUser -Name '${PERSON}' -Password (ConvertTo-SecureString $env:GC_PW -AsPlainText -Force) | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member '${PERSON}'`);
+    const r = sc('create', SERVICE, 'binPath=', `"${path.join(BIN, 'gc-vpn-service.exe')}"`, 'start=', 'demand', 'obj=', 'LocalSystem');
+    assert.equal(r.status, 0, r.stdout);
+    await start();
+  });
+  after(() => { sc('stop', SERVICE); sc('delete', SERVICE); powershell(`Remove-LocalUser -Name '${PERSON}'`); });
+
+  it('answers the administrator and an ordinary account', async () => {
+    for (const who of [admin, asPerson]) {
+      const [first, status, ...rest] = await who('ask', order('status'), order('connect'), order('disconnect'), order('killswitch', { on: true }));
+      assert.deepEqual(first, hello);
+      assert.deepEqual(status, { ok: true, vpn: { state: 'not_set_up' }, rules: { always_on: false, kill_switch: false, admin_only: false }, recent: [] });
+      assert.deepEqual(rest, Array(3).fill(refused('not_set_up')));
+    }
+  });
+
+  it('takes nothing that is not exactly a message', () => {
+    assert.deepEqual(admin('ask', '{"order":"connect","order":"status"}', '{"order":"run"}', 'x', order('status')).slice(1, 4), Array(3).fill(refused('invalid')));
+    for (const [line, code] of [[order('status'), 'invalid'], ['{"hello":0}', 'version'], ['{"hello":2}', 'version']]) {
+      const [a, b] = admin('say', line, order('status'));
+      assert.deepEqual([a, b.closed], [{ ...refused(code), versions: [1, 1] }, true]);
+    }
+    assert.deepEqual(admin('big', '16385'), [refused('too_long')]);
+    const [ms] = admin('half');
+    assert.ok(ms > 1500 && ms < 6000, `half a line: closed after ${ms} ms`);
+  });
+
+  it('is not for network logons, programs of a low level, a session nobody uses; nobody else makes the pipe', async () => {
+    assert.deepEqual(admin('low'), [{ medium: 0 }, { low: 5 }]);
+    const r = spawnSync(probe, ['network'], { encoding: 'utf8', input: `${PERSON}\n${password}\n` });
+    assert.deepEqual([r.status, r.stdout.trim()], [0, '5'], r.stderr);
+    assert.deepEqual(await asPerson('create'), [5]);
+
+    // the system itself, in session 0
+    const out = path.join(BIN, 'system.txt');
+    const cmd = path.join(BIN, 'system.cmd');
+    fs.writeFileSync(cmd, `@"${probe}" ask {\\"order\\":\\"status\\"} {\\"order\\":\\"connect\\"} > "${out}.new"\r\n@move "${out}.new" "${out}"\r\n`);
+    powershell(`Register-ScheduledTask -TaskName gcvpnsystem -User 'S-1-5-18' -Action (New-ScheduledTaskAction -Execute $env:GC_CMD) | Out-Null; Start-ScheduledTask -TaskName gcvpnsystem`, { GC_CMD: cmd });
+    for (let i = 0; i < 150 && !fs.existsSync(out); i++) await sleep(200);
+    powershell('Unregister-ScheduledTask -TaskName gcvpnsystem -Confirm:$false');
+    const [, status, connect] = lines(fs.readFileSync(out, 'utf8'));
+    assert.deepEqual([status.ok, connect], [true, refused('session')]);
+  });
+
+  it('one account does not keep the others out', async () => {
+    await stop();
+    await start();
+    const held = asPerson('hold', '16', '8000');
+    await sleep(4000);
+    const began = Date.now();
+    assert.equal(admin('ask', order('status'))[1].ok, true);
+    assert.ok(Date.now() - began < 5000, `${Date.now() - began} ms`);
+    const [{ opened, open }] = await held;
+    assert.ok(opened > 4 && open <= 4, `${opened} opened, ${open} stay open`);
+
+    const many = await asPerson('ask', ...Array(40).fill(order('status')));
+    assert.equal(many.filter((a) => a.ok).length, 30, 'with the first message');
+    assert.deepEqual([many[30], many[31].closed], [refused('too_many'), true]);
+    assert.equal(admin('ask', order('status'))[1].ok, true);
+  });
+
+  it('runs without the pipe when its name is taken, and takes it as soon as it is free', async () => {
+    await stop();
+    assert.deepEqual(await asPerson('create'), [5], 'an ordinary account cannot take it, also without the service');
+    const other = spawn(probe, ['occupy', '12000'], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const gone = new Promise((r) => { other.on('close', r); });
+    await new Promise((r) => { other.stdout.once('data', r); });
+    await start();
+    await sleep(2000);
+    assert.equal(state(), 'RUNNING');
+    const r = spawnSync(probe, ['ask', order('status')], { encoding: 'utf8', timeout: 30000 });
+    assert.ok(r.status !== 0 && /nicht der Dienst/.test(r.stderr), 'the app does not talk to somebody else');
+    await gone;
+    await sleep(6000);
+    assert.equal(admin('ask', order('status'))[1].ok, true);
+    const said = powershell(`(Get-EventLog -LogName Application -Source ${SERVICE} -Newest 5 | ForEach-Object { $_.ReplacementStrings }) -join '|'`);
+    assert.match(said, /ist eingerichtet\|.*\(pipe 5\)/);
+  });
+
+  it('ends at once, also with connections', async () => {
+    const held = asPerson('hold', '4', '3000');
+    await sleep(2000);
+    const began = Date.now();
+    await stop();
+    assert.ok(Date.now() - began < 3000, `${Date.now() - began} ms`);
+    await held;
+  });
+});

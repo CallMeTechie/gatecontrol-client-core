@@ -1,0 +1,54 @@
+[package]
+name = "gc-vpn-service"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "GateControl: Dienst für das VPN"
+license = "MIT"
+publish = false
+
+[lib]
+name = "gc_vpn"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gc-vpn-service"
+path = "src/main.rs"
+
+# Die Gegenseite in den Tests (test/vpn-service.win.test.js). Nie in einer Veröffentlichung.
+[[bin]]
+name = "gc-vpn-probe"
+path = "src/bin/gc-vpn-probe.rs"
+required-features = ["test-probe"]
+
+[features]
+test-probe = []
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_EventLog",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Services",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[build-dependencies]
+winresource = "0.1"
