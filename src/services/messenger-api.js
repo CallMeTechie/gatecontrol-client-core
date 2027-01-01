@@ -146,7 +146,8 @@ class MessengerApi {
   /** The configured server (origin + token) — changes reset the caches. */
   scope() {
     const a = this.apiClient || {};
-    return a.serverUrl && a.apiKey ? `${String(a.serverUrl).replace(/\/+$/, '')}\n${a.apiKey}` : '';
+    // an address that only became https is the same server (ApiClient._toHttps)
+    return a.serverUrl && a.apiKey ? `${String(a.scopeUrl || a.serverUrl).replace(/\/+$/, '')}\n${a.apiKey}` : '';
   }
 
   async _call(method, path, { body, params, timeout = JSON_TIMEOUT_MS, headers = null } = {}) {

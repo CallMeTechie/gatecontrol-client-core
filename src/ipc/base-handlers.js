@@ -392,7 +392,7 @@ function registerBaseHandlers(electronIpc, ctx) {
    *   back()     it did not: the server before counts again, with its configuration. After a first setup there is none
    */
   function useServer(serverUrl, apiKey) {
-    const before = { url: store.get('server.url'), key: store.get('server.apiKey') };
+    const before = { url: store.get('server.url'), key: store.get('server.apiKey'), scopeUrl: apiClient.scopeUrl || null };
     const set = (url, key) => {
       store.set('server.url', url);
       store.set('server.apiKey', key);
@@ -402,10 +402,14 @@ function registerBaseHandlers(electronIpc, ctx) {
     set(serverUrl, apiKey);
     return {
       async confirm() {
+        if (before.scopeUrl) store.set('server.scopeUrl', '');
         if (!before.url || (toServerOrigin(before.url) || before.url) === serverUrl || !wgConfigFile) return;
         try { await removeConfig(wgConfigFile); } catch (err) { log.error(`The configuration of the server before is still there: ${err.message}`); }
       },
-      back() { if (before.url && before.key) set(before.url, before.key); },
+      back() {
+        if (before.url && before.key) set(before.url, before.key);
+        if (before.scopeUrl) apiClient.scopeUrl = before.scopeUrl;
+      },
     };
   }
 

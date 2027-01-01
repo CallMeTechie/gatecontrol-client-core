@@ -6,9 +6,13 @@ const { describe, it, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
+const tls = require('node:tls');
 const Module = require('node:module');
 const fs = require('node:fs');
 const path = require('node:path');
+const axios = require('axios');
 const ApiClient = require('../src/services/api-client');
 const MessengerApi = require('../src/services/messenger-api');
 const resolve = Module._resolveFilename;
@@ -16,7 +20,9 @@ Module._resolveFilename = function found(request, ...rest) {
   return request === 'electron' ? require.resolve('./fixtures/electron-stub') : resolve.call(this, request, ...rest);
 };
 const Updater = require('../src/system/updater');
-const { isRedirected } = require('../src/utils/same-origin');
+const { isRedirected, sameServer } = require('../src/utils/same-origin');
+const { makeSelfSigned } = require('./fixtures/self-signed');
+const { API } = require('./fixtures/messenger-server');
 
 const log = { info() {}, warn() {}, debug() {}, error() {} };
 const open = [];
@@ -53,6 +59,68 @@ describe('same origin', () => {
     assert.ok(own.seen.some((x) => /update\/check/.test(x)));
     assert.deepEqual(other.seen, []);
     assert.deepEqual((await api.client.get('/stays')).data, { ok: true });
+  });
+
+  it('the same host from http to https is the one step that is fine', () => {
+    for (const [from, to, fine] of [
+      ['http://gate.test', 'https://gate.test/x', true], ['http://gate.test:80', 'https://gate.test:443/x', true], ['http://GATE.test/', 'https://gate.test/', true],
+      ['https://gate.test', 'http://gate.test/', false], ['http://gate.test', 'https://gate.test:8443/', false], ['http://gate.test:8080', 'https://gate.test/', false],
+      ['http://gate.test', 'https://www.gate.test/', false], ['http://gate.test', 'https://gate.test.evil/', false], ['http://gate.test', 'http://gate.test:81/', false],
+      ['https://gate.test', 'https://gate.test/y', true], ['https://gate.test', 'x', false], ['x', 'x', false],
+    ]) assert.equal(sameServer(from, to), fine, `${from} → ${to}`);
+  });
+
+  describe('an old http entry whose server takes only https', () => {
+    const own = {};
+    const kept = {};
+    afterEach(() => { Object.assign(axios.defaults, kept); });
+    /** gate.test at its standard ports, on free ports here. */
+    async function gate({ cert = true, answer = ok } = {}) {
+      Object.assign(kept, { httpAgent: axios.defaults.httpAgent, httpsAgent: axios.defaults.httpsAgent, proxy: axios.defaults.proxy });
+      const pair = makeSelfSigned();
+      own.plain = [];
+      own.safe = [];
+      const s80 = http.createServer((req, res) => { own.plain.push(`${req.method} ${req.url}`); req.resume(); res.writeHead(301, { location: `https://gate.test${req.url}` }); res.end(); });
+      const s443 = https.createServer(pair, (req, res) => {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => { own.safe.push([`${req.method} ${req.url}`, req.headers['x-api-token'], body]); answer(req, res); });
+      });
+      for (const s of [s80, s443]) { await new Promise((r) => { s.listen(0, '127.0.0.1', r); }); open.push(s); }
+      const a80 = new http.Agent();
+      a80.createConnection = () => net.connect(s80.address().port, '127.0.0.1');
+      const a443 = new https.Agent();
+      a443.createConnection = () => tls.connect({ port: s443.address().port, host: '127.0.0.1', servername: 'gate.test', ...(cert ? { ca: pair.cert, checkServerIdentity: () => undefined } : {}) });
+      Object.assign(axios.defaults, { httpAgent: a80, httpsAgent: a443, proxy: false });
+      const api = new ApiClient('http://gate.test', 'gc_token', log);
+      const told = [];
+      api.onHttps = (x) => told.push(x);
+      return { api, told, plugins: new MessengerApi({ apiClient: api, log }) };
+    }
+
+    it('asks there first, then goes on over https with everything, also what sends something; for the services it is the same server', async () => {
+      const { api, told, plugins } = await gate({ answer: (req, res) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ ok: true, peerId: 5, config: 'x', hash: 'h' })); } });
+      const scope = plugins.scope();
+      const [r] = await Promise.all([api.register(), plugins.me()]);
+      assert.equal(r.peerId, 5);
+      assert.equal(await api.fetchConfig(), 'x');
+      assert.deepEqual([own.plain, own.safe[0].slice(0, 2)], [['POST /api/v1/client/register', `GET ${API}me`], ['GET /api/v1/client/ping', 'gc_token']]);
+      const sent = own.safe.find((x) => /^POST/.test(x[0]));
+      assert.equal(JSON.parse(sent[2]).platform.length > 0, true, 'with its body');
+      assert.deepEqual([api.serverUrl, plugins.scope(), told], ['https://gate.test', scope, [{ url: 'https://gate.test', before: 'http://gate.test' }]]);
+      assert.equal(new MessengerApi({ apiClient: new ApiClient('https://gate.test', 'gc_token', log, null, { scopeUrl: told[0].before }) }).scope(), scope);
+      api.configure('https://gate.test', 'gc_other');
+      assert.equal(api.scopeUrl, null);
+    });
+
+    it('not without a valid certificate, nor when something else answers there', async () => {
+      for (const o of [{ cert: false }, { answer: (_q, res) => { res.statusCode = 401; res.end(); } }, { answer: (_q, res) => { res.end('hello'); } }]) {
+        const { api, told } = await gate(o);
+        await assert.rejects(api.ping(), (e) => e.code === 'redirected');
+        await assert.rejects(api.register(), (e) => e.code === 'redirected');
+        assert.deepEqual([api.serverUrl, told, own.safe.filter((x) => !/ping$/.test(x[0]))], ['http://gate.test', [], []]);
+      }
+    });
   });
 
   it('every request with the access of this PC says so, or follows no redirects', () => {

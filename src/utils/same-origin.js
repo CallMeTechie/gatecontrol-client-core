@@ -2,27 +2,43 @@
 
 /**
  * Requests to the GateControl server stay at its address (scheme, host, port): a redirect to another one ends the request with
- * code 'redirected'. Redirects within the address are followed as ever.
+ * code 'redirected'. Redirects within the address are followed as ever. One other step is fine, the same host name from http to
+ * https at their standard ports (an old entry whose server takes only https by now): the way back is not.
  *
  *   axios.create({ baseURL, ...sameOrigin(baseURL) })
+ *   sameOrigin(url, { https: false })   … ends with code 'https' for that step, the caller goes on there (ApiClient)
  *   catch (err) { if (isRedirected(err)) … }
  */
-function sameOrigin(url) {
-  let own = null;
-  try { own = new URL(url).origin; } catch { /* every redirect is refused */ }
+const parse = (url) => { try { return new URL(url); } catch { return null; } };
+
+/** `to` is the same host name, but https instead of http, both at their standard port. */
+function isHttpsOf(from, to) {
+  const a = parse(from);
+  const b = parse(to);
+  return !!a && !!b && a.protocol === 'http:' && b.protocol === 'https:' && a.hostname === b.hostname && !a.port && !b.port;
+}
+
+function sameServer(from, to) {
+  const a = parse(from);
+  const b = parse(to);
+  return !!a && !!b && (a.origin === b.origin || isHttpsOf(from, to));
+}
+
+function sameOrigin(url, { https = true } = {}) {
   return {
     beforeRedirect(to) {
-      let next = null;
-      try { next = new URL(to.href).origin; } catch { /* not an address */ }
-      if (!own || next !== own) throw Object.assign(new Error('the server redirects to another address'), { code: 'redirected' });
+      if (!https && isHttpsOf(url, to.href)) throw Object.assign(new Error('the server takes only https'), { code: 'https' });
+      if (!sameServer(url, to.href)) throw Object.assign(new Error('the server redirects to another address'), { code: 'redirected' });
     },
   };
 }
 
 /** follow-redirects and axios wrap the error: looked for among its causes. */
-function isRedirected(err) {
-  for (let e = err, i = 0; e && i < 5; e = e.cause, i++) if (e.code === 'redirected') return true;
+function hasCode(err, code) {
+  for (let e = err, i = 0; e && i < 5; e = e.cause, i++) if (e.code === code) return true;
   return false;
 }
+const isRedirected = (err) => hasCode(err, 'redirected');
+const isHttpsOnly = (err) => hasCode(err, 'https');
 
-module.exports = { sameOrigin, isRedirected };
+module.exports = { sameOrigin, sameServer, isHttpsOf, isRedirected, isHttpsOnly };
