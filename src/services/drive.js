@@ -181,7 +181,7 @@ const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 const { buildSearchablePdf, pagesText } = require('../utils/searchable-pdf');
-const { accountJob, sharedCheck } = require('../utils/account-job');
+const { accountJob, sharedCheck, serverKey, ownerOf, whose } = require('../utils/account-job');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -268,6 +268,9 @@ class DriveService extends EventEmitter {
     this.apiClient = apiClient || null;
     this.allowedHosts = typeof allowedHosts === 'function' ? allowedHosts : () => this._defaultHosts();
     this.readPdfText = typeof readPdfText === 'function' ? readPdfText : (file, o) => pdfText(file, { ...o, log: this.log });
+    this._person = null;           // whose Drive it is (account-job.js ownerOf), from the last GET me
+    this._places = new Map();      // folder → its place (DriveApi.placeOf), of files on their way
+    this._held = null;             // { jobs, asked }: files that waited when another server or token was set up
     this._meCache = null;          // { links, guard, incidents, features, at } of the last GET me
     this._guardKey = '';
     this.api = api || new DriveApi({ apiClient, log: this.log, getLang });
@@ -437,12 +440,26 @@ class DriveService extends EventEmitter {
     this.ops.reset();
     this._opsResumed = false;
     this._transfers = this._transfers.filter((r) => r.dir !== 'op');
-    for (const job of this._queue.splice(0)) this._set(job.id, { state: 'skipped' });
-    for (const [id, job] of this._jobs) {
-      if (job.waiting) this._set(id, { state: 'skipped' });
+    // files on their way wait until it is known who is there now (_settleHeld); nothing into a vault, that is locked
+    const held = this._held ? this._held.jobs : [];
+    this._queue.length = 0;
+    for (const [id, job] of [...this._jobs]) {
+      if (held.includes(job)) continue;
+      if (job.vault || job.batch || job.cancelled || !this._person) {
+        this._jobs.delete(id);
+        if (job.waiting || !job.abort) this._set(id, { state: 'skipped' });
+      } else {
+        Object.assign(job, { run: null, waiting: false, owner: this._person, place: this._places.get(job.folderId) || null });
+        held.push(job);
+        this._set(id, { state: 'queued', sent: 0, code: null });
+      }
       if (job.abort) job.abort.abort();
     }
-    this._jobs.clear();
+    this._held = held.length ? { jobs: held, asked: false } : null;
+    this._person = null;
+    this._places.clear();
+    const server = serverKey(this._scopeNow());
+    if (server && this._held && held.some((job) => job.owner.server !== server)) this._dropHeld((job) => job.owner.server !== server);
     for (const w of this._walks.values()) w.cancelled = true;
     // their originals stay (nothing went into a vault)
     this._moves.clear();
@@ -476,12 +493,15 @@ class DriveService extends EventEmitter {
     try {
       const p = await this.api.plugin();
       this._retry = 0;
-      if (!p) this._setState({ state: 'unavailable', reason: 'not_installed', version: null, checkedAt: this.now() });
-      else {
+      if (!p) {
+        this._dropHeld(() => true); // no Drive there
+        this._setState({ state: 'unavailable', reason: 'not_installed', version: null, checkedAt: this.now() });
+      } else {
         this._setState({ state: 'available', reason: null, version: typeof p.version === 'string' ? p.version.slice(0, 40) : null, checkedAt: this.now() });
         // Drive 1.12: jobs of the person still running on the server (the app was closed meanwhile) show again
         if (this._started && !this._opsResumed) {
           this._opsResumed = true;
+          this._settleHeld().catch((err) => { this._opsResumed = false; this.log.debug(`Drive: who is there now is not known yet: ${drive.errorCode(err)}`); });
           this.ops.resume().catch((err) => { this._opsResumed = false; this.log.debug(`Drive jobs not resumed: ${drive.errorCode(err)}`); });
         }
       }
@@ -502,6 +522,7 @@ class DriveService extends EventEmitter {
         this._retry = Math.min(this._retry + 1, 10);
       }
     }
+    if (this._held && !this._held.asked) next = Math.min(next, this.timing.retryMaxMs);
     if (this._started) {
       this._timer = setTimeout(() => this.check().catch(() => {}), next);
       if (this._timer.unref) this._timer.unref();
@@ -560,6 +581,7 @@ class DriveService extends EventEmitter {
 
   /** Keeps links / guard of a GET me; a change of the guard goes out as 'guard'. */
   _remember(m) {
+    this._person = ownerOf(this.api, m.me) || this._person;
     this._meCache = { features: m.features || [], links: m.links || null, guard: m.guard || null, incidents: m.incidents || [], at: this.now() };
     const g = this._guardView();
     const key = JSON.stringify([g.locked, g.incident && g.incident.id, g.incidents.map((i) => i.id)]);
@@ -2520,9 +2542,15 @@ class DriveService extends EventEmitter {
     try {
       while (this._queue.length) {
         const job = this._queue.shift();
+        let run = null;
+        // whose it is, should another access be set up meanwhile
+        if (!this._person) this._meFresh(true).catch(() => {});
+        if (!job.vault) this._notePlace(job.folderId);
         try {
           if (job.cancelled) throw new DriveError('upload cancelled', { code: 'cancelled' });
           job.abort = new AbortController();
+          run = {};
+          job.run = run;
           try {
             // with the access it was asked for; another server or token meanwhile: nothing more goes out
             await accountJob(this.api, () => this._runUpload(job), { anew: true });
@@ -2532,6 +2560,7 @@ class DriveService extends EventEmitter {
           // stopped while it asked about a taken name: it asks no more
           if (job.cancelled && job.waiting) throw new DriveError('upload cancelled', { code: 'cancelled' });
         } catch (err) {
+          if (run && job.run !== run) continue; // put aside by resetForNewServer(): it goes on, or is told, later
           if (job.cancelled) {
             job.waiting = false;
             this._jobs.delete(job.id);
@@ -2551,6 +2580,69 @@ class DriveService extends EventEmitter {
     } finally {
       this._pumping = false;
     }
+  }
+
+  /** Files on their way up. */
+  unsent() { return this._jobs.size; }
+
+  /** Where files on their way go, to find it again should another access be set up meanwhile. */
+  _notePlace(folderId) {
+    if (this._places.has(folderId) || typeof this.api.placeOf !== 'function') return;
+    if (this._places.size > 200) this._places.clear();
+    this._places.set(folderId, null);
+    const places = this._places;
+    accountJob(this.api, () => this.api.placeOf(folderId), { anew: true }).then((p) => { if (places.has(folderId)) places.set(folderId, p); }, () => { places.delete(folderId); });
+  }
+
+  /**
+   * The files that waited at a change go on for the same person, into the same folder; those of somebody else are told as not
+   * sent ('dropped'). When it is not certain that it is the same person, they wait for an answer: 'ask' ({ count, was, now }:
+   * the names) → answerHeld(). `sure`: they said so.
+   */
+  async _settleHeld({ sure = false } = {}) {
+    if (!this._held) return;
+    await this._meFresh(true);
+    const held = this._held;
+    if (!held) return;
+    const of = (job) => { const w = whose(job.owner, this._person); return w === 'unsure' && sure ? 'same' : w; };
+    this._dropHeld((job) => ['server', 'person'].includes(of(job)));
+    const stands = new Map();
+    for (const job of held.jobs.filter((x) => of(x) === 'same')) {
+      if (stands.has(job.folderId)) continue;
+      stands.set(job.folderId, !!job.place && await accountJob(this.api, () => this.api.isPlace(job.folderId, job.place), { anew: true }));
+      if (this._held !== held) return; // once more another access
+    }
+    this._dropHeld((job) => of(job) === 'same' && !stands.get(job.folderId));
+    for (const job of held.jobs.filter((x) => of(x) === 'same')) {
+      if (!this._jobs.has(job.id)) continue; // cancelled meanwhile
+      job.scope = this._scopeNow();
+      this._queue.push(job);
+    }
+    held.jobs = held.jobs.filter((job) => this._jobs.has(job.id) && of(job) !== 'same');
+    if (!held.jobs.length) this._held = null;
+    else if (!held.asked) {
+      held.asked = true;
+      this.emit('ask', { count: held.jobs.length, was: held.jobs[0].owner ? held.jobs[0].owner.name : '', now: this._person ? this._person.name : '' });
+    }
+    this._pump();
+  }
+
+  /** The answer to 'ask': they are mine (`yes`) and go on, or they are not sent. */
+  async answerHeld(yes) {
+    if (!this._held || !this._held.asked) return;
+    if (yes === true) await this._settleHeld({ sure: true });
+    else { this._dropHeld(() => true); this._held = null; }
+  }
+
+  _dropHeld(which) {
+    if (!this._held) return;
+    const gone = this._held.jobs.filter((job) => this._jobs.has(job.id) && which(job));
+    this._held.jobs = this._held.jobs.filter((job) => !gone.includes(job));
+    for (const job of gone) {
+      this._jobs.delete(job.id);
+      this._set(job.id, { state: 'skipped' });
+    }
+    if (gone.length) this.emit('dropped', { count: gone.length });
   }
 
   /** "Abbrechen" came while a step ran: the job goes no further (the pump marks it 'cancelled'). */

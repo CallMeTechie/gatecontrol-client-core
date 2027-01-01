@@ -21,7 +21,7 @@ const MailService = require('../src/services/mail');
 const CamerasService = require('../src/services/cameras');
 const FamilieService = require('../src/services/familie');
 const SchoolService = require('../src/services/school');
-const { accountJob, sharedCheck } = require('../src/utils/account-job');
+const { accountJob, sharedCheck, ownerOf, storedOwner, whose } = require('../src/utils/account-job');
 const { messengerServer, API, FEATURES_14 } = require('./fixtures/messenger-server');
 const { driveServer } = require('./fixtures/drive-server');
 const { createMemoryStore } = require('./fixtures/memory-store');
@@ -369,6 +369,20 @@ describe('answers after a change of the account', () => {
     assert.equal(await sharedCheck(svc, () => scope, async () => { n++; throw Object.assign(new Error('x'), { code: 'server_changed' }); }), 'status');
     assert.ok(n <= 5 && Date.now() - began >= 200, `${n} rounds in ${Date.now() - began} ms`);
     await assert.rejects(sharedCheck(svc, () => scope, async () => { throw new Error('other'); }), /other/);
+
+    // … and it is asked again later, while the service runs
+    const plan = [];
+    const real = global.setTimeout;
+    global.setTimeout = (f, ms) => { if (ms < 60000) return real(f, 0); plan.push(f); return { unref() {} }; };
+    try { await sharedCheck(svc, () => scope, async () => { throw Object.assign(new Error('x'), { code: 'server_changed' }); }); } finally { global.setTimeout = real; }
+    let asked = 0;
+    svc.check = async () => { asked++; };
+    assert.equal(plan.length, 1);
+    plan[0]();
+    assert.equal(asked, 0, 'stopped');
+    svc._started = true;
+    plan[0]();
+    assert.equal(asked, 1);
     assert.equal(svc._checking, null);
   });
 
@@ -414,5 +428,55 @@ describe('answers after a change of the account', () => {
       await after;
       assert.ok(!left(svc));
     }
+  });
+});
+
+describe('whose something is', () => {
+  const A = 'a'.repeat(32);
+  const B = 'b'.repeat(32);
+  it('the number alone says nothing: the name as well, or the installation', () => {
+    const was = { server: 'f'.repeat(16), installation: null, user: 2, name: 'Marc' };
+    for (const [now, expected, before] of [
+      [{}, 'same'], [{ name: 'Anna' }, 'unsure'], [{ user: 3 }, 'person'], [{ server: 'e'.repeat(16) }, 'server'],
+      [{ installation: A }, 'same'], [{ installation: A, name: 'Anna' }, 'unsure'],
+      [{ installation: A, name: 'Anna' }, 'same', { installation: A }], [{ installation: B }, 'server', { installation: A }],
+      [{ installation: A, user: 3 }, 'person', { installation: A }], [{ name: '' }, 'unsure', { name: '' }],
+    ]) assert.equal(whose({ ...was, ...before }, { ...was, ...now }), expected, JSON.stringify([before, now]));
+    assert.deepEqual([whose(null, was), whose(was, null)], ['unsure', 'unsure']);
+    assert.deepEqual(storedOwner(JSON.parse(JSON.stringify(was))), was);
+    assert.deepEqual([storedOwner(null), storedOwner({ ...was, user: 0 }), storedOwner({ ...was, server: 'x' })], [null, null, null]);
+  });
+
+  it('the installation comes from the server of now, and is gone with another one', async () => {
+    const http = require('node:http');
+    let answer = { ok: true, installation: A };
+    let gateOpen = null;
+    const srv = http.createServer((req, res) => {
+      const send = () => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(answer)); };
+      if (gateOpen) gateOpen.then(send); else send();
+    });
+    await new Promise((r) => { srv.listen(0, '127.0.0.1', r); });
+    try {
+      const url = `http://127.0.0.1:${srv.address().port}`;
+      const c = new ApiClient(url, 'one', log);
+      await c.ping();
+      assert.equal(c.installation, A);
+      assert.deepEqual(ownerOf(new MessengerApi({ apiClient: c, log }), { id: 2, name: 'Marc' }).installation, A);
+      for (const bad of [undefined, 7, 'x', 'A'.repeat(32), 'a'.repeat(65)]) { answer = { ok: true, installation: bad }; await c.getPermissions(); assert.equal(c.installation, A); }
+      // an answer that comes after another server was set up is not its
+      answer = { ok: true, installation: B };
+      let open;
+      gateOpen = new Promise((r) => { open = r; });
+      const late = c.ping();
+      await new Promise((r) => { setTimeout(r, 30); });
+      c.configure(url, 'two');
+      open();
+      await late;
+      assert.equal(c.installation, null);
+      const p = c.probe(url, 'three');
+      await p.ping();
+      c.adopt(p);
+      assert.equal(c.installation, B);
+    } finally { srv.close(); }
   });
 });

@@ -119,7 +119,7 @@ const { guessMime } = require('../utils/gatedrop');
 const { openFolder } = require('../utils/foreign-file');
 const SC = require('../utils/scan');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
-const { accountJob } = require('../utils/account-job');
+const { accountJob, serverKey, ownerOf, whose } = require('../utils/account-job');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -239,6 +239,7 @@ class DriveSync extends EventEmitter {
     this._emitTimer = null;
     this._lastEmit = 0;
     this._device = { id: null };
+    this._person = null;           // { scope, owner } of the access of now (_who)
     this._meAt = 0;
     this._deferrals = new Map();    // `${folder}|${key}` → runs a file waited (still being written)
     this.up = createLimiter(() => this._cfg.settings.upKBs);
@@ -264,7 +265,97 @@ class DriveSync extends EventEmitter {
 
   _scopeKey() {
     const s = typeof this.api.scope === 'function' ? this.api.scope() : '';
-    return crypto.createHash('sha256').update(s).digest('hex').slice(0, 16);
+    return hash16(s);
+  }
+
+  // ── Whose folder ─────────────────────────────────────────
+
+  _serverKey() {
+    return serverKey(typeof this.api.scope === 'function' ? this.api.scope() : '');
+  }
+
+  /** Who the access of now belongs to, asked from the server: { scope, owner }. */
+  async _who() {
+    const scope = this._scopeKey();
+    if (this._person && this._person.scope === scope) return this._person;
+    const { me } = await this.api.me();
+    const owner = ownerOf(this.api, me);
+    if (!owner) throw new DriveError('no person', { code: 'no_user' });
+    this._person = { scope, owner };
+    return this._person;
+  }
+
+  /**
+   * Does the folder belong to the access of now? → { ok }, { ask } (who is that? _who()), { adopt } (the same person with a new
+   * access) or { reason }: 'other_server', 'other_person', 'unsure' (its person or its Drive folder may be another one:
+   * continueFolder()).
+   */
+  _belongs(f) {
+    const scope = this._scopeKey();
+    if (!f.scope || f.scope === scope) return { ok: true };
+    const server = this._serverKey();
+    if (!server) return { ask: true };
+    if (f.owner && f.owner.server !== server) return { reason: 'other_server' };
+    if (!f.owner || f.doubt === scope) return { reason: 'unsure' };
+    if (!this._person || this._person.scope !== scope) return { ask: true };
+    const w = whose(f.owner, this._person.owner);
+    return w === 'same' ? { adopt: true } : { reason: w === 'server' ? 'other_server' : w === 'person' ? 'other_person' : 'unsure' };
+  }
+
+  /** Is its folder in Drive the one it was: number, name and area? (For the access of now.) */
+  async _targetStands(f) {
+    const { nodeId, areaId, label } = f.target;
+    // nothing was sent yet: its folder is made on the first run
+    if (!nodeId) return f.mode === 'backup';
+    const names = String(label || '').split(' › ');
+    if (f.mode === 'backup') return this.api.isPlace(nodeId, { name: f.remoteName || '-', areaId, area: names[0] });
+    // an area may have the separator in its name: then it does not fit, and the folder waits for an answer
+    return this.api.isPlace(nodeId, { name: names.length > 1 ? names[names.length - 1] : '', areaId, area: names[0] });
+  }
+
+  /**
+   * The folder goes on with the access of now. What was known of both sides is not taken over: a server set up anew may give
+   * the same numbers, and what it does not have would look deleted. So both sides are compared afresh, as at the first run:
+   * the same files are not uploaded again, and nothing is deleted on either side.
+   */
+  async _adopt(f) {
+    const { scope, owner } = this._person;
+    await this._state(f).catch(() => null);
+    this._states.set(f.id, freshState(scope));
+    await this._writeState(f.id);
+    Object.assign(f, { scope, owner, doubt: null, told: null, adopted: true });
+    Object.assign(this._runtime(f.id), { confirm: null, suspect: null, allowDeletes: false, allowSuspect: false, dirty: true });
+    this._save();
+    this.log.info('Drive sync: a folder goes on with the new access of its person');
+  }
+
+  /** It stands still: said once for this access ('stopped' { reason, name, person }). */
+  _tellStopped(f, reason) {
+    const scope = this._scopeKey();
+    if (f.told === scope || f.paused || this._cfg.settings.paused) return;
+    f.told = scope;
+    this._save();
+    this.emit('stopped', { id: f.id, reason, name: path.win32.basename(f.path) || f.path, person: reason === 'other_person' && this._person ? this._person.owner.name : null });
+  }
+
+  /**
+   * "Weiter sichern" for a folder nobody knows the person of ('unsure') → { ok } | { ok: false, code: 'target_other' }: its
+   * folder in Drive must be there for the access of now, under its name.
+   */
+  async continueFolder(id) {
+    const f = this._folder(id);
+    if (!f) throw new DriveError('no such folder', { code: 'not_found' });
+    if (this._belongs(f).reason !== 'unsure') throw new DriveError('nothing to confirm', { code: 'invalid' });
+    return accountJob(this.api, async () => {
+      const { owner } = await this._who();
+      // asked before it was known who is there now
+      if (f.owner && !['same', 'unsure'].includes(whose(f.owner, owner))) { this._emit(true); throw new DriveError('of somebody else', { code: 'invalid' }); }
+      if (!(await this._targetStands(f))) return { ok: false, code: 'target_other', error: 'its folder in Drive is another one' };
+      await this._adopt(f);
+      this._emit(true);
+      this.sync(f.id, { full: true });
+      return { ok: true };
+    }, { anew: true });
   }
 
   _runtime(id) {
@@ -379,10 +470,10 @@ class DriveSync extends EventEmitter {
 
   _view(f) {
     const rt = this._runtime(f.id);
-    const scopeOk = !f.scope || f.scope === this._scopeKey();
+    const belongs = this._belongs(f);
     let state = rt.state;
     let reason = rt.reason;
-    if (!scopeOk) { state = 'error'; reason = 'other_server'; } else if (this._isLocked()) { state = 'locked'; reason = 'guard_locked'; } else if (f.paused || this._cfg.settings.paused) { if (state !== 'syncing') { state = 'paused'; reason = this._cfg.settings.paused ? 'all' : 'folder'; } } else if (rt.suspect) { state = 'confirm'; reason = 'suspect'; } else if (rt.confirm) { state = 'confirm'; reason = 'mass_delete'; }
+    if (belongs.reason) { state = 'error'; reason = belongs.reason; } else if (!belongs.ok) { state = 'waiting'; reason = 'offline'; } else if (this._isLocked()) { state = 'locked'; reason = 'guard_locked'; } else if (f.paused || this._cfg.settings.paused) { if (state !== 'syncing') { state = 'paused'; reason = this._cfg.settings.paused ? 'all' : 'folder'; } } else if (rt.suspect) { state = 'confirm'; reason = 'suspect'; } else if (rt.confirm) { state = 'confirm'; reason = 'mass_delete'; }
     return {
       id: f.id,
       path: f.path,
@@ -420,6 +511,9 @@ class DriveSync extends EventEmitter {
       conflicts: rt.conflicts,
       watching: rt.watching,
       lastSyncAt: f.lastSyncAt,
+      // 'other_person': who is signed in now (from the server); 'unsure': continueFolder() is offered
+      person: reason === 'other_person' && this._person ? this._person.owner.name : null,
+      canContinue: reason === 'unsure',
     };
   }
 
@@ -848,7 +942,9 @@ class DriveSync extends EventEmitter {
   /** Why the folder cannot run now ({ state, reason }) or null. */
   _blocked(f) {
     const s = this._cfg.settings;
-    if (f.scope && f.scope !== this._scopeKey()) return { state: 'error', reason: 'other_server' };
+    const belongs = this._belongs(f);
+    if (belongs.reason) return { state: 'error', reason: belongs.reason };
+    if (!belongs.ok) return { state: 'waiting', reason: 'offline' };
     if (this._isLocked()) return { state: 'locked', reason: 'guard_locked' };
     if (s.paused) return { state: 'paused', reason: 'all' };
     if (f.paused) return { state: 'paused', reason: 'folder' };
@@ -929,6 +1025,20 @@ class DriveSync extends EventEmitter {
 
   async _pass(f, q) {
     const rt = this._runtime(f.id);
+    if (!this._belongs(f).ok) {
+      try {
+        if (this._belongs(f).ask) await this._who();
+        if (this._belongs(f).adopt) {
+          if (await this._targetStands(f)) await this._adopt(f);
+          else { f.doubt = this._scopeKey(); this._save(); }
+        }
+      } catch (err) {
+        this.log.info(`Drive sync: whose folder it is could not be asked (${codeOf(err)})`);
+        if (isNetwork(err)) this._retryLater();
+      }
+      const { reason } = this._belongs(f);
+      if (reason) this._tellStopped(f, reason);
+    }
     const blocked = this._blocked(f);
     if (blocked) {
       rt.state = blocked.state;
@@ -973,6 +1083,7 @@ class DriveSync extends EventEmitter {
       await this._expirePending(ctx);
       f.lastSyncAt = this.now();
       st.lastSyncAt = f.lastSyncAt;
+      if (!rt.failed && !ctx.deferred && !ctx.noRoom) f.adopted = false;
       this._save();
       if (ctx.noRoom) {
         // what did not fit comes later; the folder is looked at again then, also without a change in Drive
@@ -1046,6 +1157,17 @@ class DriveSync extends EventEmitter {
     this._device.id = m.me.deviceId || null;
     this._meAt = this.now();
     ctx.me = m;
+    const owner = ownerOf(this.api, m.me);
+    if (owner) {
+      this._person = { scope: this._scopeKey(), owner };
+      let noted = false;
+      for (const f of this._cfg.folders) {
+        if (f.scope !== this._person.scope || JSON.stringify(f.owner) === JSON.stringify(owner)) continue;
+        f.owner = owner;
+        noted = true;
+      }
+      if (noted) this._save();
+    }
     // Drive 1.6 'guard': Drive stopped this device – nothing goes up
     if (m.guard && m.guard.locked) {
       this._guard = { locked: true, incident: m.guard.incident || null };
@@ -2212,6 +2334,17 @@ class DriveSync extends EventEmitter {
     const name = S.baseName(a.path);
     const up = await this._uploadMedia(ctx, abs, s.size, name);
     const extra = await this._commitExtra(ctx, a.key, abs, name, s.size);
+    if (f.mode === 'backup' && f.adopted && !(a.mtime <= mtime)) {
+      // After a new access, and newer in Drive than here: that one stays, this PC's goes beside it under a name of its own
+      // (as a conflict of "Abgleichen"). Nothing moves on this PC, its next change is backed up into the file as ever.
+      const copy = S.conflictName(name, this._cfg.settings.deviceName || S.deviceName(this._host()), this.now());
+      const res = await this.api.commit({ mediaId: up.mediaId, empty: !!up.empty, parentId, name: copy, mtime, onConflict: 'rename', ...extra.send });
+      this._tree(ctx, res.node);
+      this._record(ctx, a.key, { path: a.path, dir: false, size: s.size, mtime, sha256: sha, nodeId: a.nodeId, rev: a.rev, ent: extra.ent });
+      ctx.rt.conflicts++;
+      this.log.info('Drive sync: a file is newer in Drive – the PC\'s copy is kept next to it');
+      return;
+    }
     if (f.mode === 'backup') {
       // "Nur sichern": the PC's file is the new version (Drive keeps the old one as a version)
       const res = await this.api.commit({ mediaId: up.mediaId, empty: !!up.empty, parentId, name, mtime, onConflict: 'version', ...extra.send });
@@ -2393,6 +2526,8 @@ class DriveSync extends EventEmitter {
     this._debounce.set(id, t);
   }
 }
+
+const hash16 = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 16);
 
 function freshState(scope) {
   return { v: 1, scope: scope || null, rootId: null, cursor: null, tree: null, base: {}, pending: {}, quarantine: {}, owed: {}, unseen: [], parted: {}, outside: [], undo: false, asked: false, place: null, lastSyncAt: null, reassert: false };

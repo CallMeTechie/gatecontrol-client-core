@@ -225,6 +225,8 @@
   },
   "enroll": {
     "confirmTitle": "Mit Server verbinden?",
+    "unsentOne": "1 Nachricht, Änderung oder Datei ist noch nicht gesendet. Mit einem anderen Zugang kann sie verloren gehen.",
+    "unsent": "{{ n }} Nachrichten, Änderungen oder Dateien sind noch nicht gesendet. Mit einem anderen Zugang können sie verloren gehen.",
     "confirmBody": "Dieser Client wird mit {{ host }} verbunden und erhält dort VPN und alle freigegebenen Funktionen. Bestätige nur, wenn du diesem Server vertraust.",
     "connect": "Verbinden",
     "cancel": "Abbrechen"

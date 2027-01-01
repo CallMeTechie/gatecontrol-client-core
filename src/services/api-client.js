@@ -13,6 +13,7 @@ const os = require('os');
 const zlib = require('zlib');
 const { getMachineFingerprint } = require('../utils/machine-id');
 const { isSafeExternalUrl } = require('../utils/external-url');
+const { INSTALLATION_RE } = require('../utils/account-job');
 const { sameOrigin, isRedirected, isHttpsOnly, redirectTarget } = require('../utils/same-origin');
 
 // The one-time portal login link must arrive quickly; otherwise the client
@@ -46,6 +47,8 @@ class ApiClient {
     this.onHttps = null;
     this._asksHttps = new WeakMap();
     this._secured = null; // { from, to }: clients of the same server
+    // which installation the server is, when it says so (ping, permissions: `installation`): the same address may be one set up anew
+    this.installation = null;
     this.redirectedTo = null;
     this._redirectSeen = null;
     this.onRedirect = null;
@@ -88,12 +91,14 @@ class ApiClient {
   adopt(probe) {
     this.configure(probe.serverUrl, probe.apiKey, probe.peerId);
     this.configHash = probe.configHash;
+    this.installation = probe.installation;
   }
 
   configure(url, apiKey, peerId = null) {
     this.serverUrl = url;
     this.apiKey = apiKey;
     this.scopeUrl = null;
+    this.installation = null;
     this._setRedirect(null);
     if (peerId) this.peerId = peerId;
     this._createClient();
@@ -227,8 +232,14 @@ class ApiClient {
    */
   async ping() {
     if (!this.client) throw new Error('Server nicht konfiguriert');
-    const { data } = await this.client.get('/api/v1/client/ping');
+    const { client } = this;
+    const { data } = await client.get('/api/v1/client/ping');
+    this._noteInstallation(client, data);
     return data;
+  }
+
+  _noteInstallation(client, data) {
+    if (this._sameServer(client) && data && INSTALLATION_RE.test(String(data.installation))) this.installation = data.installation;
   }
 
   /**
@@ -485,7 +496,9 @@ class ApiClient {
     if (!this.client) return null;
 
     try {
-      const res = await this.client.get('/api/v1/client/permissions');
+      const { client } = this;
+      const res = await client.get('/api/v1/client/permissions');
+      this._noteInstallation(client, res.data);
       this.portalUrl = res.data?.portalUrl || null;
       this.autoOpenPortal = res.data?.autoOpenPortal === true;
       this._notePolicyVersion(res.data);

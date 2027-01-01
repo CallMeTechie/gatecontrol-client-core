@@ -76,10 +76,12 @@ const { OpenedCopies, vaultPlace, tempDirs } = require('../utils/opened-copies')
 const { clearOldCopies } = require('./notes-old-copies');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
-const { accountJob, accountChanged, sharedCheck } = require('../utils/account-job');
+const { accountJob, accountChanged, sharedCheck, ownerOf, storedOwner, whose } = require('../utils/account-job');
 
 const { MessengerError: NotesError } = MessengerApi;
 const NV = NotesVault.crypto;
+const LEFT_KEY = 'notesLeftQueues'; // what waited when another server or token was set up, until its person is known
+const LEFT_MAX = 20;
 const OLD_COPIES_KEY = 'notesOldCopiesDone';
 const ALL_DIRS = 2;
 
@@ -259,11 +261,9 @@ class NotesService extends EventEmitter {
     this.vault.clear();
     this.dsCancel();
     this._closeNsx();
-    this._me = null;
     this._nbVault.clear();
     this._shop = Shop.newState();
-    this._shopQueue = null;
-    this._evQueue = null;
+    this._leaveQueues();
     this._evCals = undefined;
     this._retry = 0;
     this._scope = this._scopeNow();
@@ -305,6 +305,7 @@ class NotesService extends EventEmitter {
         const version = typeof p.version === 'string' ? p.version.slice(0, 40) : null;
         try {
           this._me = await this.api.me();
+          this._takeQueues();
           this._retry = 0;
           this._setState({ state: 'available', reason: null, version, checkedAt: this.now() });
           this._clearOldCopies().catch(() => {});
@@ -351,11 +352,9 @@ class NotesService extends EventEmitter {
     const s = this._scopeNow();
     if (s === this._scope) return;
     this._scope = s;
-    this._me = null;
     this._nbVault.clear();
     this._shop = Shop.newState();
-    this._shopQueue = null;
-    this._evQueue = null;
+    this._leaveQueues();
     this._evCals = undefined;
     this.vault.clear();
     this.vaultLock.lock('server');
@@ -598,6 +597,112 @@ class NotesService extends EventEmitter {
     return this._run(async () => { this._feature('places'); return { ok: true, consent: await this.api.placeConsent(id, accept) }; });
   }
 
+  /** Whose this service is now (account-job.js ownerOf), or null while the person is not known. */
+  _owner() { return this._me ? ownerOf(this.api, this._me.user) : null; }
+
+  /** Whose a queue is: the person of now; not known (no connection): who it was stored for with the same access. */
+  _ownerFor(key) {
+    const now = this._owner();
+    if (now) return now;
+    try { const v = this.store.get(key); return v && v.scope === this._scopeNow() ? storedOwner(v.owner) : null; } catch { return null; }
+  }
+
+  /** What was put aside: [{ owner, shop, events }], each of one person; what nobody knows the person of stays by itself. */
+  _left() {
+    let v = null;
+    try { v = this.store ? this.store.get(LEFT_KEY) : null; } catch { v = null; }
+    return (Array.isArray(v) ? v : []).filter((g) => g && typeof g === 'object').map((g) => ({
+      owner: storedOwner(g.owner), shop: Shop.storedQueue({ scope: '', ops: g.shop }, ''), events: Ev.storedQueue({ scope: '', ops: g.events }, ''),
+    })).filter((g) => g.shop.length || g.events.length);
+  }
+
+  _saveLeft(left) {
+    try { this.store.set(LEFT_KEY, left); } catch (err) { this.log.warn(`Notizen: what waited was not put aside: ${err.message}`); }
+  }
+
+  /** Another server or token: shopping and events not sent yet are put aside, with their person. */
+  _leaveQueues() {
+    this._me = null;
+    this._shopQueue = null;
+    this._evQueue = null;
+    if (!this.store) return;
+    const scope = this._scopeNow();
+    const left = this._left();
+    const fresh = []; // of this change: shopping and events of one access belong together
+    for (const [key, name, clean] of [[SHOP_QUEUE_KEY, 'shop', Shop.storedQueue], [EVENT_QUEUE_KEY, 'events', Ev.storedQueue]]) {
+      let v = null;
+      try { v = this.store.get(key) || null; } catch { v = null; }
+      if (!v || v.scope === scope) continue;
+      const ops = clean(v, v.scope);
+      if (ops.length) {
+        const owner = storedOwner(v.owner);
+        let g = fresh.find((x) => x.scope === v.scope && JSON.stringify(x.owner) === JSON.stringify(owner));
+        if (!g) { g = { scope: v.scope, owner, shop: [], events: [] }; fresh.push(g); }
+        g[name] = ops;
+      }
+      try { this.store.set(key, { scope, owner: null, ops: [] }); } catch { /* it is looked at again */ }
+    }
+    for (const { owner, shop, events } of fresh) left.push({ owner, shop, events });
+    if (fresh.length) this._saveLeft(left);
+    while (left.length > LEFT_MAX) { this._dropLeft(left.shift()); this._saveLeft(left); }
+  }
+
+  /**
+   * The person is known: what waited goes on when it is theirs, and is told as not sent ('dropped') when it is somebody
+   * else's. When that is not certain it waits for an answer: 'ask' ({ count, was, now }: the names) → answerLeft(). `answer`:
+   * theirs (true) or not (false).
+   */
+  _takeQueues(answer = null) {
+    this._leaveQueuesOfStart();
+    const left = this._left();
+    if (!left.length) return;
+    const now = this._owner();
+    const mine = [];
+    const gone = [];
+    const stay = [];
+    for (const g of left) {
+      const w = whose(g.owner, now);
+      if (w === 'same' || (w === 'unsure' && answer === true)) mine.push(g);
+      else if (w !== 'unsure' || answer === false) gone.push(g);
+      else stay.push(g);
+    }
+    if (mine.length || gone.length) this._saveLeft(stay);
+    if (mine.length) {
+      this._queue().unshift(...mine.flatMap((g) => g.shop));
+      this._eventQueue().unshift(...mine.flatMap((g) => g.events));
+      this._saveQueue();
+      this._saveEventQueue();
+      this.log.info('Notizen: what waited goes on with the new access of its person');
+      if (this._queue().length) this._shopFlush().then(() => this.emit('changed', N.changedOf({ what: ['tasks'] })), () => {});
+      if (answer === true && this._eventQueue().length) this._run(() => this._eventFlush()).catch(() => {});
+    }
+    if (gone.length) this._dropLeft({ shop: gone.flatMap((g) => g.shop), events: gone.flatMap((g) => g.events) });
+    const scope = this._scopeNow();
+    if (stay.length && this._askedFor !== scope) {
+      this._askedFor = scope;
+      this.emit('ask', { count: stay.reduce((n, g) => n + g.shop.length + g.events.length, 0), was: (stay.find((g) => g.owner) || { owner: { name: '' } }).owner.name, now: now ? now.name : '' });
+    }
+  }
+
+  /** The answer to 'ask': it is mine (`yes`) and goes on, or it is not sent. */
+  answerLeft(yes) { if (this._owner() && this._askedFor === this._scopeNow()) this._takeQueues(yes === true); }
+
+  /** Set up anew while the app was closed: the stored queues are of another access. */
+  _leaveQueuesOfStart() {
+    const scope = this._scopeNow();
+    for (const key of [SHOP_QUEUE_KEY, EVENT_QUEUE_KEY]) {
+      let v = null;
+      try { v = this.store ? this.store.get(key) : null; } catch { v = null; }
+      if (v && v.scope !== scope && Array.isArray(v.ops) && v.ops.length) { const me = this._me; this._leaveQueues(); this._me = me; return; }
+    }
+  }
+
+  /** 'dropped' ({ count }): changes never sent, their person is not the one of now. */
+  _dropLeft(left) {
+    const count = left.shop.length + left.events.length;
+    if (count) this.emit('dropped', { count });
+  }
+
   /** The operations not confirmed yet (read once from the store: those of this server and person). */
   _queue() {
     if (!this._shopQueue) {
@@ -608,9 +713,12 @@ class NotesService extends EventEmitter {
     return this._shopQueue;
   }
 
+  /** Changes that wait for the server. */
+  unsent() { return this._queue().length + this._eventQueue().length + this._left().reduce((n, g) => n + g.shop.length + g.events.length, 0); }
+
   _saveQueue() {
     if (!this.store) return;
-    try { this.store.set(SHOP_QUEUE_KEY, { scope: this._scopeNow(), ops: this._queue().slice(0, Shop.QUEUE_MAX) }); } catch (err) { this.log.warn(`Notizen: shopping queue not stored: ${err.message}`); }
+    try { this.store.set(SHOP_QUEUE_KEY, { scope: this._scopeNow(), owner: this._ownerFor(SHOP_QUEUE_KEY), ops: this._queue().slice(0, Shop.QUEUE_MAX) }); } catch (err) { this.log.warn(`Notizen: shopping queue not stored: ${err.message}`); }
   }
 
   _shopCtx() {
@@ -794,7 +902,7 @@ class NotesService extends EventEmitter {
 
   _saveEventQueue() {
     if (!this.store) return;
-    try { this.store.set(EVENT_QUEUE_KEY, { scope: this._scopeNow(), ops: this._eventQueue().slice(0, Ev.QUEUE_MAX) }); } catch (err) { this.log.warn(`Notizen: event queue not stored: ${err.message}`); }
+    try { this.store.set(EVENT_QUEUE_KEY, { scope: this._scopeNow(), owner: this._ownerFor(EVENT_QUEUE_KEY), ops: this._eventQueue().slice(0, Ev.QUEUE_MAX) }); } catch (err) { this.log.warn(`Notizen: event queue not stored: ${err.message}`); }
   }
 
   _enqueueEvent(body) {

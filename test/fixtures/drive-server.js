@@ -577,7 +577,7 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
       res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': md.data.length });
       return res.end(md.data);
     }
-    if (req.headers['x-api-token'] !== 'gc_token') return json(res, 401, { error: 'unauthorized' });
+    if (!(state.tokens || ['gc_token']).includes(req.headers['x-api-token'])) return json(res, 401, { error: 'unauthorized' });
 
     if (p === '/api/v1/client/plugins') {
       return json(res, 200, { ok: true, plugins: state.plugin ? [{ id: PLUGIN, name: 'Drive', version, tab: null }] : [] });
@@ -673,7 +673,7 @@ async function driveServer({ plugin = true, version = '1.4.0', seat = 'family', 
     const areasNowMe = () => (features && features.includes('docAi') ? areas.map((a) => ({ ...a, docAi: !state.docAiOff.has(a.id), ...(features.includes('deadlineCalendar') ? { deadlinesToCalendar: state.toCalendar.has(a.id) } : {}) })) : areas);
     if (req.method === 'GET' && route === 'me') {
       return json(res, 200, {
-        ok: true, me: { id: 2, name: 'Marc', seat: seat || null, deviceId: '42' }, licence: { valid: licence, tier: 'combo' },
+        ok: true, me: { id: state.meId || 2, name: state.meName || 'Marc', seat: seat || null, deviceId: '42' }, licence: { valid: licence, tier: 'combo' },
         areas: seat ? areasNowMe() : [], latest: state.seq, settings: { trashDays: 30, versionsDays: 30, ...(features && features.includes('scanDocs') ? { scanKeepOriginal: srv.scanKeepOriginal } : {}) }, limits: { maxBytes: 107374182400 },
         people: [{ id: 2, name: 'Marc' }, { id: 7, name: 'Lena' }], wipes: 0, devices: 1,
         ...(features ? { features } : {}),

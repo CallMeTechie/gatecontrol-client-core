@@ -994,7 +994,200 @@ describe('DriveSync: control', () => {
     delete env.srv.state.fail['GET changes'];
     // another server / token
     env.api.http.apiClient.apiKey = 'other_token';
+    assert.equal(env.sync.status().folders[0].state, 'waiting', 'who that is must be asked first');
+    env.api.http.apiClient.serverUrl = 'https://other.example.com';
     assert.equal(env.sync.status().folders[0].reason, 'other_server');
+  });
+
+  describe('a new access', () => {
+    async function moved(mode = 'backup') {
+      const env = await syncSetup();
+      const root = tmpDir('pc-person-');
+      write(root, 'a.txt', 'aaa');
+      write(root, 'sub/b.txt', 'bbb');
+      const { folder } = await env.sync.addFolder(mode === 'sync' ? { path: root, mode, targetId: 10 } : { path: root, mode });
+      await env.sync.idle();
+      assert.equal(env.sync.status().folders[0].state, 'idle');
+      const stopped = [];
+      env.sync.on('stopped', (e) => stopped.push(e));
+      env.srv.state.tokens = ['gc_token', 'gc_new'];
+      const before = uploads(env.srv);
+      const view = () => env.sync.status().folders[0];
+      const change = async () => {
+        env.api.http.apiClient.configure(env.srv.url, 'gc_new');
+        await env.sync.resetForNewServer();
+        env.sync.syncAll({ full: true });
+        await env.sync.idle();
+      };
+      const writes = () => env.srv.state.requests.filter((r) => r.method !== 'GET').length;
+      return { ...env, root, folder, stopped, before, view, change, writes };
+    }
+
+    for (const mode of ['backup', 'sync']) {
+      it(`of the same person at the same server: goes on by itself, compared afresh, nothing deleted or uploaded again (${mode})`, async () => {
+        const t = await moved(mode);
+        // gone on one side each while it stood still
+        const gone = [...t.srv.state.nodes.values()].find((n) => n.name === 'a.txt' && !n.deleted);
+        gone.deleted = true;
+        fs.rmSync(path.join(t.root, 'sub', 'b.txt'));
+        write(t.root, 'c.txt', 'ccc');
+        await t.change();
+        assert.deepEqual([t.view().state, t.stopped, t.trashed], ['idle', [], []]);
+        assert.ok(fs.existsSync(path.join(t.root, 'a.txt')));
+        const b = [...t.srv.state.nodes.values()].find((n) => n.name === 'b.txt');
+        assert.ok(b && !b.deleted, 'what is gone here stays in Drive');
+        assert.equal(uploads(t.srv), t.before + 2, 'the one that was gone there and the new one');
+        t.sync.syncAll({ full: true });
+        await t.sync.idle();
+        assert.equal(uploads(t.srv), t.before + 2);
+      });
+    }
+
+    it('changed on both sides while it stood still: what is newer in Drive is not overwritten ("Nur sichern")', async () => {
+      const t = await moved();
+      const node = (name) => [...t.srv.state.nodes.values()].find((n) => n.name === name && !n.deleted);
+      const at = (n, mtime, sha) => Object.assign(n, { mtime, sha256: sha.repeat(64), rev: n.rev + 1 });
+      const now = Date.now();
+      const local = (rel, text, ms) => { write(t.root, rel, text); fs.utimesSync(path.join(t.root, rel), new Date(ms), new Date(ms)); };
+      const iso = typeof node('a.txt').mtime === 'string' ? (ms) => new Date(ms).toISOString() : (ms) => ms;
+      local('a.txt', 'here, older', now - 60000);
+      at(node('a.txt'), iso(now), 'a');
+      local('sub/b.txt', 'here, newer', now);
+      at(node('b.txt'), iso(now - 60000), 'b');
+      await t.change();
+      assert.equal(t.view().state, 'idle');
+      assert.deepEqual([node('a.txt').sha256, node('b.txt').sha256 === 'b'.repeat(64)], ['a'.repeat(64), false]);
+      const copies = () => [...t.srv.state.nodes.values()].filter((n) => /^a \(Konflikt .*\)\.txt$/.test(n.name) && !n.deleted);
+      assert.equal(copies().length, 1, 'the one of this PC lies beside it in Drive');
+      assert.deepEqual([copies()[0].size, copies()[0].parentId, fs.readdirSync(t.root).sort()], ['here, older'.length, node('a.txt').parentId, ['a.txt', 'sub']]);
+      assert.equal(t.view().conflicts, 1);
+      assert.equal(fs.readFileSync(path.join(t.root, 'a.txt'), 'utf8'), 'here, older');
+      assert.equal(t.sync._folder(t.folder.id).adopted, false);
+      // from then on as ever: a change on this PC is backed up
+      local('a.txt', 'here, now newest', now + 5000);
+      t.sync.sync(t.folder.id, { full: true });
+      await t.sync.idle();
+      assert.notEqual(node('a.txt').sha256, 'a'.repeat(64));
+      assert.equal(copies().length, 1, 'once');
+    });
+
+    it('of another person: stands still, says so once with the name from the server, touches nothing', async () => {
+      const t = await moved();
+      Object.assign(t.srv.state, { meId: 3, meName: 'Anna' });
+      const n = t.writes();
+      await t.change();
+      t.sync.syncAll({ full: true });
+      await t.sync.idle();
+      assert.deepEqual([t.view().state, t.view().reason, t.view().person, t.view().canContinue], ['error', 'other_person', 'Anna', false]);
+      assert.deepEqual(t.stopped.map((e) => [e.reason, e.person, e.name]), [['other_person', 'Anna', path.basename(t.root)]]);
+      assert.equal(t.writes(), n);
+      await assert.rejects(t.sync.continueFolder(t.folder.id), (e) => e.code === 'invalid');
+      // and back again
+      t.api.http.apiClient.configure(t.srv.url, 'gc_token');
+      Object.assign(t.srv.state, { meId: 2 });
+      await t.sync.resetForNewServer();
+      t.sync.syncAll({ full: true });
+      await t.sync.idle();
+      assert.equal(t.view().state, 'idle');
+    });
+
+    it('at another server: stands still; not reachable: waits and says nothing yet', async () => {
+      const t = await moved();
+      t.srv.state.fail['GET me'] = { status: 503, code: 'unavailable' };
+      await t.change();
+      assert.deepEqual([t.view().state, t.view().reason, t.stopped], ['waiting', 'offline', []]);
+      delete t.srv.state.fail['GET me'];
+      const other = await driveServer();
+      cleanup.push(() => other.close());
+      t.api.http.apiClient.configure(other.url, 'gc_token');
+      await t.sync.resetForNewServer();
+      t.sync.syncAll({ full: true });
+      await t.sync.idle();
+      assert.deepEqual([t.view().reason, t.stopped.map((e) => e.reason)], ['other_server', ['other_server']]);
+      assert.equal(other.state.requests.filter((r) => r.method !== 'GET').length, 0);
+    });
+
+    it('the same number of a person with another name: asked, nothing goes out; with the installation known it goes on', async () => {
+      for (const known of [false, true]) {
+        const t = await moved();
+        if (known) {
+          t.api.http.apiClient.installation = 'c'.repeat(32);
+          t.sync._meAt = 0;
+          t.sync.syncAll({ full: true });
+          await t.sync.idle();
+          assert.equal(t.sync._folder(t.folder.id).owner.installation, 'c'.repeat(32));
+        }
+        t.srv.state.meName = 'Anna';
+        const n = t.writes();
+        t.srv.state.tokens = ['gc_token', 'gc_new'];
+        t.api.http.apiClient.configure(t.srv.url, 'gc_new');
+        if (known) t.api.http.apiClient.installation = 'c'.repeat(32);
+        await t.sync.resetForNewServer();
+        t.sync.syncAll({ full: true });
+        await t.sync.idle();
+        if (known) { assert.equal(t.view().state, 'idle'); continue; }
+        assert.deepEqual([t.view().reason, t.view().canContinue, t.stopped.map((e) => e.reason), t.writes()], ['unsure', true, ['unsure'], n]);
+        assert.deepEqual(await t.sync.continueFolder(t.folder.id), { ok: true });
+        await t.sync.idle();
+        assert.equal(t.view().state, 'idle');
+      }
+    });
+
+    for (const mode of ['backup', 'sync']) {
+      it(`the same person, but the number is another folder now: stands still, nothing goes there (${mode})`, async () => {
+        for (const other of [{ name: 'Gemeinsame Fotos' }, { areaId: 'family:1' }, { isDir: false }]) {
+          const t = await moved(mode);
+          const target = t.srv.state.nodes.get(t.sync._folder(t.folder.id).target.nodeId);
+          const was = { ...target };
+          Object.assign(target, other);
+          const n = t.writes();
+          await t.change();
+          t.sync.syncAll({ full: true });
+          await t.sync.idle();
+          assert.deepEqual([t.view().reason, t.stopped.length, t.writes()], ['unsure', 1, n], JSON.stringify(other));
+          assert.equal((await t.sync.continueFolder(t.folder.id)).code, 'target_other');
+          Object.assign(target, was);
+          assert.deepEqual(await t.sync.continueFolder(t.folder.id), { ok: true });
+          await t.sync.idle();
+          assert.equal(t.view().state, 'idle');
+        }
+      });
+    }
+
+    it('a whole area: "Weiter sichern" only into the area it was', async () => {
+      const t = await moved('sync');
+      const f = t.sync._folder(t.folder.id);
+      await t.change();
+      assert.equal(t.view().state, 'idle');
+      for (const [target, fits] of [
+        [{ nodeId: 2, areaId: 'family:1', label: 'Familie Muster' }, true],
+        [{ nodeId: 2, areaId: 'family:1', label: 'Büro' }, false],
+        [{ nodeId: 2, areaId: 'team:1', label: 'Familie Muster' }, false],
+        [{ nodeId: 2, areaId: 'family:1', label: 'Familie Muster › Fotos' }, false],
+        [{ nodeId: 10, areaId: 'mine:2', label: 'Meine Dateien' }, false],
+        [{ nodeId: 2, areaId: null, label: 'Familie Muster' }, false],
+      ]) assert.equal(await t.sync._targetStands({ ...f, mode: 'sync', target }), fits, JSON.stringify(target));
+    });
+
+    it('a folder of an earlier version, nobody knows whose: "Weiter sichern", only with its own folder in Drive', async () => {
+      const t = await moved();
+      const stored = () => t.sync._folder(t.folder.id);
+      stored().owner = null;
+      await t.change();
+      assert.deepEqual([t.view().reason, t.view().canContinue, t.stopped.map((e) => e.reason)], ['unsure', true, ['unsure']]);
+      const target = t.srv.state.nodes.get(stored().target.nodeId);
+      const { name } = target;
+      target.name = 'Anderes';
+      assert.equal((await t.sync.continueFolder(t.folder.id)).code, 'target_other');
+      target.name = name;
+      target.deleted = true;
+      assert.equal((await t.sync.continueFolder(t.folder.id)).code, 'target_other');
+      assert.equal(t.view().reason, 'unsure');
+      target.deleted = false;
+      assert.deepEqual(await t.sync.continueFolder(t.folder.id), { ok: true });
+      await t.sync.idle();
+      assert.deepEqual([t.view().state, uploads(t.srv), stored().owner.user], ['idle', t.before, 2]);
+    });
   });
 
   it('watches the folder and runs after a change', async () => {
