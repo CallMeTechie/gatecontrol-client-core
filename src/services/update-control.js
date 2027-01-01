@@ -52,7 +52,7 @@ class UpdateControl {
         let s;
         try {
           if (watched === null || (run && watched !== run)) watched = (await this._area.watch({ on: true })).run ?? null;
-          if (this._run !== loop) { this._watch(false); return; }
+          if (this._run !== loop) { this._unwatch(); return; }
           s = await this._area.next({ run, seq });
         } catch (err) {
           this._log?.warn(`Update: ${err && err.message}`);
@@ -61,17 +61,20 @@ class UpdateControl {
         }
         if (this._run !== loop) return;
         this._take(s);
-        // no answer, or nothing new in it: never again without a pause
-        if (!s.ok || (s.run === run && s.seq === seq)) await new Promise((r) => { setTimeout(r, this._retryMs).unref?.(); });
+        // no answer, nothing new in it, or src/system started again (it may do so again and again): never without a pause
+        if (!s.ok || (run && s.run !== run) || (s.run === run && s.seq === seq)) await new Promise((r) => { setTimeout(r, this._retryMs).unref?.(); });
       }
     })();
   }
 
-  _watch(on) { Promise.resolve().then(() => this._area.watch({ on })).catch((err) => this._log?.warn(`Update: ${err && err.message}`)); }
+  /** No longer by itself – unless somebody has started again meanwhile: that one still needs it. */
+  _unwatch() {
+    Promise.resolve().then(() => (this._run ? null : this._area.watch({ on: false }))).catch((err) => this._log?.warn(`Update: ${err && err.message}`));
+  }
 
   stop() {
     this._run = null;
-    this._watch(false);
+    this._unwatch();
   }
 
   configure() {}

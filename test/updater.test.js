@@ -725,6 +725,34 @@ describe('update through src/system', () => {
     u.stop();
   });
 
+  it('src/system that starts again and again: a pause each time', async () => {
+    let n = 0;
+    const a = fakeArea([null]);
+    a.next = async (o) => { a.asked.push(['next', o]); n += 1; return { ok: true, run: `r${n}`, seq: 1, announced: 0, info: null, policy: {} }; };
+    const u = new UpdateControl(a, { retryMs: 40 });
+    u.start(() => {});
+    await new Promise((r) => { setTimeout(r, 200); });
+    u.stop();
+    assert.ok(n >= 2 && n <= 7, `${n} times`);
+  });
+
+  it('stopped and started again at once: it goes on looking by itself; stopped for good: not any more', async () => {
+    const { area } = make();
+    const on = [];
+    const u = new UpdateControl({ ...area, watch: (o) => { on.push(o.on); return area.watch(o); } }, { retryMs: 5 });
+    const settle = () => new Promise((r) => { setTimeout(r, 30); });
+    u.start(() => {});
+    await settle();
+    u.stop();
+    u.start(() => {});
+    await settle();
+    assert.equal(on.at(-1), true, String(on));
+    u.start(() => {}); // without a stop
+    u.stop();
+    await settle();
+    assert.equal(on.at(-1), false, String(on));
+  });
+
   it('no answer, or an error: a pause, then on', async () => {
     const a = fakeArea([new Error('pipe'), { ok: false, code: 'failed' }, new Error('pipe'), { run: 'a', seq: 2, offered: '1.1.0' }]);
     const u = new UpdateControl(a, { retryMs: 5 });
