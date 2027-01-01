@@ -23,6 +23,8 @@ pub const PATIENCE: Duration = Duration::from_secs(20);
 /// Was Windows dafür tut. Nur der Faden des Tunnels ruft es auf, `resolve` auch ein eigener.
 pub trait Net: Send + Sync + 'static {
     fn resolve(&self, name: &str) -> Vec<IpAddr>;
+    /// Der Dienst beginnt: wegräumen, was von einem früheren Ende übrig ist
+    fn begin(&self) {}
     /// Adapter, Adresse, Namensserver, Routen. Geht etwas davon nicht, ist danach nichts davon da.
     fn up(&self, c: &Conf, to: SocketAddr) -> Result<(), &'static str>;
     /// Der Server unter einer anderen Adresse, sonst bleibt alles
@@ -179,6 +181,7 @@ impl<N: Net> Tunnel<N> {
 
     /// Hält den Tunnel, bis `end`. Danach ist er weg.
     pub fn run(&self) {
+        self.net.begin();
         let mut now = Now::new(None, 0, Instant::now());
         loop {
             let (conf, n, ended, found) = {

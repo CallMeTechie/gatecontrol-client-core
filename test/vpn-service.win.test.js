@@ -372,6 +372,21 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       await sleep(1500);
       assert.equal((await one('disconnect')).ok, true);
       assert.deepEqual([await vpn(), adapter(), beside()], [{ state: 'off' }, '', '']);
+      // somebody else's route to the server, set on purpose: used, and never taken away
+      powershell(`New-NetRoute -DestinationPrefix 192.0.2.77/32 -NextHop ${router} -InterfaceIndex (Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).InterfaceIndex -PolicyStore ActiveStore | Out-Null`);
+      try {
+        assert.equal(beside(), router);
+        const connecting = one('connect');
+        await wait('connecting');
+        await sleep(3000);
+        assert.equal(beside(), router);
+        assert.equal((await one('disconnect')).ok, true);
+        assert.deepEqual(await connecting, refused('ended'));
+        assert.deepEqual([adapter(), beside()], ['', router]);
+        await stop();
+        await start();
+        assert.equal(beside(), router);
+      } finally { powershell('Remove-NetRoute -DestinationPrefix 192.0.2.77/32 -Confirm:$false'); }
     } finally {
       peer.kill();
       if (state() === 'RUNNING') await stop();

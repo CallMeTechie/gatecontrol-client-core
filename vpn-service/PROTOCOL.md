@@ -103,7 +103,8 @@ nach einem Neustart; das Ende des Dienstes oder ein Update zählen nicht als Tre
   Dieser PC selbst, `0.0.0.0`, Rundruf und Multicast sind nie ein Server.
 - **Windows** (`src/win/tunnel.rs`): wireguard.dll neben der exe, Adapter `gatecontrol0`; Adressen, Namensserver, MTU und Routen ohne andere
   Programme. Führt eine Route den Weg zum Server in den Tunnel, bekommt er eine eigene daran vorbei, und sie folgt dem Netz des PCs. Mit dem
-  Trennen ist alles weg; was ein Absturz zurücklässt, räumt das nächste Verbinden auf.
+  Trennen ist alles weg. Welche Route ihm gehört, steht in `tunnel.json`: Nur diese löscht der Dienst, nach einem Absturz beim nächsten Start.
+  Hat jemand anderes eine Route genau zum Server gesetzt, benutzt er sie und lässt sie stehen.
 
 ## Abrufen
 

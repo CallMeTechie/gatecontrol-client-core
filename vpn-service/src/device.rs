@@ -1,9 +1,10 @@
 //! Was der Dienst über dieses Gerät weiß: sein Zugang, was vorgeschrieben ist, und wann er wieder nachsieht.
 
 use crate::access::{Access, Ask, Changed, Why};
-use crate::conf::{self, Conf};
+use crate::conf::Conf;
 use crate::hub::Engine;
 use crate::protocol::Order;
+use crate::route::Ledger;
 use crate::rules::Rules;
 use crate::store::{Memory, Store};
 use crate::tunnel::{Net, State, Tunnel, PATIENCE};
@@ -60,6 +61,7 @@ pub struct Device<A, N> {
     known: Mutex<Known>,
     woken: Condvar,
     notes: Arc<Notes>,
+    ledger: Arc<Ledger>,
     tunnel: Tunnel<N>,
 }
 
@@ -83,7 +85,7 @@ fn next(r: Result<Changed, Why>, asked: bool, refused: u32) -> Duration {
 }
 
 impl<A: Ask, N: Net> Device<A, N> {
-    pub fn new(open: Open<A>, net: N) -> Self {
+    pub fn new(open: Open<A>, net: N, ledger: Arc<Ledger>) -> Self {
         let notes = Arc::new(Notes::default());
         let n = notes.clone();
         let d = Device {
@@ -101,6 +103,7 @@ impl<A: Ask, N: Net> Device<A, N> {
             }),
             woken: Condvar::new(),
             notes,
+            ledger,
             tunnel: Tunnel::new(net, Box::new(move |a| n.change(|m| m.answered = Some(a.clone())))),
         };
         let _ = d.opened(&mut lock(&d.access), false);
@@ -114,6 +117,8 @@ impl<A: Ask, N: Net> Device<A, N> {
                 Ok(now) => {
                     let memory = now.store().memory();
                     self.tunnel.recall(memory.answered.clone());
+                    let n = self.notes.clone();
+                    self.ledger.keeps(memory.route, Box::new(move |r| n.change(|m| m.route = r)));
                     *lock(&self.notes.0) = (Some(now.store().clone()), memory);
                     self.note(&now);
                     lock(&self.known).problem = None;
@@ -128,7 +133,7 @@ impl<A: Ask, N: Net> Device<A, N> {
     /// Nach jeder Änderung: was `status` und die Regeln sagen, ohne auf einen laufenden Abruf zu warten
     fn note(&self, a: &Access<A>) {
         let p = a.kept().policy.unwrap_or_default();
-        let conf = a.kept().config.as_ref().filter(|_| a.is_set_up()).and_then(|t| conf::parse(&t.0).ok()).map(Arc::new);
+        let conf = a.conf().map(Arc::new);
         let mut k = lock(&self.known);
         k.set_up = a.is_set_up();
         k.conf = conf;
@@ -233,7 +238,8 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
         if t.state == State::Connected {
             (v["sent"], v["received"]) = (t.sent.into(), t.received.into());
         }
-        if let Some(p) = k.problem.or(k.moved.then_some("moved")) {
+        let unreadable = (k.set_up && k.conf.is_none()).then_some(Why::Answer.code());
+        if let Some(p) = k.problem.or(unreadable).or(k.moved.then_some("moved")) {
             v["problem"] = p.into();
         }
         v
@@ -242,7 +248,11 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
         self.of_access(order).map_err(Why::code)
     }
     fn run(&self, order: &Order, ended: &dyn Fn() -> bool) -> Result<(), &'static str> {
-        if !lock(&self.known).set_up {
+        let (set_up, readable) = {
+            let k = lock(&self.known);
+            (k.set_up, k.conf.is_some())
+        };
+        if !set_up {
             return Err("not_set_up");
         }
         let on = match order {
@@ -252,6 +262,9 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
         };
         self.notes.change(|m| m.on = on);
         let n = self.settle();
+        if on && !readable {
+            return Err(Why::Answer.code()); // der Wunsch bleibt: Das nächste Nachsehen holt sie neu
+        }
         self.tunnel.wait(n, if on { PATIENCE } else { DOWN }, ended)
     }
 }
@@ -337,7 +350,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("gc-vpn-device-{}-{n}", std::process::id()));
         std::fs::create_dir(&d).unwrap();
         let f = Fake { server: Arc::new(Mutex::new(Server { status: 200, auto: "user", n: 2, asked: 0 })), gate: Arc::default() };
-        (Arc::new(Device::new(opens(&f, &d), Line::default())), f, Dir(d))
+        (Arc::new(Device::new(opens(&f, &d), Line::default(), Arc::default())), f, Dir(d))
     }
     /// Wie im Dienst: aus der Datei; eine beschädigte kommt nur beiseite, wenn neu eingerichtet wird
     fn opens(f: &Fake, d: &std::path::Path) -> Open<Fake> {
@@ -394,7 +407,7 @@ mod tests {
     fn without_a_place_to_keep_it_nothing_is_set_up() {
         let (_, f, dir) = device();
         std::fs::remove_dir(&dir.0).unwrap();
-        let d = Arc::new(Device::new(opens(&f, &dir.0), Line::default()));
+        let d = Arc::new(Device::new(opens(&f, &dir.0), Line::default(), Arc::default()));
         let asked = || lock(&f.server).asked;
         assert_eq!(d.status(), json!({ "state": "not_set_up", "problem": "folder" }));
         assert_eq!((d.access(&set_up()), d.access(&Order::Look), asked()), (Err("store"), Err("store"), 0));
@@ -407,7 +420,7 @@ mod tests {
     fn a_broken_store_waits_for_an_administrator() {
         let (_, f, dir) = device();
         std::fs::write(dir.0.join("state.json"), "{").unwrap();
-        let d = Arc::new(Device::new(opens(&f, &dir.0), Line::default()));
+        let d = Arc::new(Device::new(opens(&f, &dir.0), Line::default(), Arc::default()));
         let w = d.clone();
         let t = std::thread::spawn(move || w.watch());
         for o in [Order::Look, Order::Renew { key: key() }] {
@@ -426,11 +439,11 @@ mod tests {
         Store::new(&dir.0).save(&Kept { moved: true, ..Kept::default() }).unwrap();
         // auch nach einem Neustart, bis neu eingerichtet ist
         for _ in 0..2 {
-            let d = Device::new(opens(&f, &dir.0), Line::default());
+            let d = Device::new(opens(&f, &dir.0), Line::default(), Arc::default());
             assert_eq!(d.access(&Order::Look), Err("not_set_up"));
             assert_eq!(d.status(), json!({ "state": "not_set_up", "problem": "moved" }));
         }
-        let d = Device::new(opens(&f, &dir.0), Line::default());
+        let d = Device::new(opens(&f, &dir.0), Line::default(), Arc::default());
         assert_eq!((d.access(&set_up()), d.status()), (Ok(()), json!({ "state": "off" })));
     }
 
@@ -540,7 +553,7 @@ mod tests {
         let again = |d: Arc<Device<Fake, Line>>, h: std::thread::JoinHandle<()>| {
             d.end();
             h.join().unwrap();
-            let d = Arc::new(Device::new(opens(&f, &dir.0), Line::default()));
+            let d = Arc::new(Device::new(opens(&f, &dir.0), Line::default(), Arc::default()));
             let h = held(&d);
             (d, h)
         };
@@ -563,6 +576,27 @@ mod tests {
         lock(&f.server).auto = "user";
         d.access(&Order::Look).unwrap();
         until(&d, "off");
+        d.end();
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_configuration_it_cannot_read_is_no_success_and_is_fetched_again() {
+        let (d, f, dir) = device();
+        d.access(&set_up()).unwrap();
+        // gespeichert von einer anderen Fassung, die mehr kannte
+        let s = Store::new(&dir.0);
+        let mut k = s.load().unwrap();
+        k.config = Some(Secret(format!("{}New = 1\n", k.config.unwrap().0)));
+        s.save(&k).unwrap();
+        let d = Arc::new(Device::new(opens(&f, &dir.0), Line::default(), Arc::default()));
+        let h = held(&d);
+        assert_eq!(d.status(), json!({ "state": "off", "problem": "answer" }));
+        assert_eq!(d.run(&Order::Connect, &|| false), Err("answer"));
+        // der Server sagt sonst „unverändert“: gefragt wird nach der ganzen
+        assert_eq!(d.access(&Order::Look), Ok(()));
+        until(&d, "connected");
+        assert!(d.status().get("problem").is_none());
         d.end();
         h.join().unwrap();
     }
