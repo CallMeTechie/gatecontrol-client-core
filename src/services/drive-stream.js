@@ -101,6 +101,7 @@ class DriveStreamService {
       const api = this._api();
       // whose address it is, should another access be set up (_entry)
       if (!this.drive._person && typeof this.drive._meFresh === 'function') await this.drive._meFresh(true).catch(() => {});
+      const [scope, owner] = [this._scope(), this.drive._person || null];
       const node = await api.node(nodeId);
       if (node.isDir || node.encrypted) throw new DriveError('not a picture or video', { code: 'invalid' });
       if (SC.isBlocked(node.scan)) throw new DriveError('blocked by the virus scan', { status: 423, code: SC.refusalOf(node.scan), body: { scan: node.scan } });
@@ -109,9 +110,10 @@ class DriveStreamService {
       const kind = mediaKind(c.mime) || mediaKind(node.mime);
       if (!kind) throw new DriveError('not a picture or video', { code: 'invalid' });
       const mime = mediaKind(c.mime) ? c.mime.split(';')[0].trim().toLowerCase() : node.mime.split(';')[0].trim().toLowerCase();
+      if (this._scope() !== scope) throw new DriveError('another server or token is set up', { code: 'server_changed' });
       this._prune();
       const token = crypto.randomBytes(18).toString('base64url');
-      this._tokens.set(token, { mediaId: c.mediaId, mime, exp: this.now() + this.timing.ttlMs, scope: this._scope(), owner: this.drive._person || null });
+      this._tokens.set(token, { mediaId: c.mediaId, mime, exp: this.now() + this.timing.ttlMs, scope, owner });
       while (this._tokens.size > MAX_TOKENS) this._tokens.delete(this._tokens.keys().next().value);
       return { ok: true, url: `${SCHEME}://${MEDIA_HOST}/${token}`, mime, size: Number.isSafeInteger(c.size) ? c.size : node.size, kind };
     });
@@ -178,6 +180,11 @@ class DriveStreamService {
       return plain(502);
     }
     clearTimeout(startTimer);
+    if (ctrl.signal.aborted || res.data.destroyed) { // just now
+      this._running.delete(run);
+      res.data.destroy();
+      return plain(502);
+    }
     run.end = () => res.data.destroy(new Error('another server or token is set up'));
     res.data.once('close', () => this._running.delete(run));
     const status = res.status;

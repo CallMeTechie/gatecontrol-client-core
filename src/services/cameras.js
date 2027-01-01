@@ -414,6 +414,11 @@ class CamerasService extends EventEmitter {
       return plain(502);
     }
     clearTimeout(startTimer);
+    if (ctrl.signal.aborted || res.data.destroyed) { // just now
+      this._running.delete(run);
+      res.data.destroy();
+      return plain(502);
+    }
     run.end = () => res.data.destroy(new Error('another server or token is set up'));
     res.data.once('close', () => this._running.delete(run));
     const status = res.status;

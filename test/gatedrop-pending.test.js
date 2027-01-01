@@ -324,37 +324,40 @@ describe('GateDrop pending – entries', () => {
     assert.deepEqual(srv.state.opened, [send.id]);
   });
 
+  /** Another access with this person; the next file answer of the server comes without its end when `half`. */
+  const access = (srv, svc, token, half) => {
+    const api = svc.api.http.apiClient;
+    srv.state.tokens = ['gc_token', 'gc_b'];
+    if (token) api.configure(srv.url, token);
+    if (!half) return;
+    const { client } = api;
+    const request = client.request.bind(client);
+    client.request = async (o) => {
+      const res = await request(o);
+      if (o.responseType === 'stream') { const d = new PassThrough(); d.write('e'); res.data.destroy(); res.data = d; }
+      return res;
+    };
+  };
+  const ended = () => FakeNotification.shown.map((n) => n.opts.toastXml).filter((x) => /nicht fertig geladen|had not finished/.test(x));
+
   it('another access while files are loading: what is half there goes; loaded again for the same person, said once for another', async () => {
     for (const [who, then] of [[{ id: 2, name: 'Marc' }, 'again'], [{ id: 3, name: 'Kim' }, 'said'], [null, 'said']]) {
       FakeNotification.shown = [];
       const srv = await gatedropServer();
       cleanup.push(() => srv.close());
-      const { svc, downloads } = await setup(srv);
-      const api = svc.api.http.apiClient;
-      let person = { id: 2, name: 'Marc' };
-      const wrap = (half) => {
-        const { client } = api;
-        const request = client.request.bind(client);
-        client.request = async (o) => {
-          if (/client\/me\/profile$/.test(o.url)) { if (!person) throw Object.assign(new Error('x'), { response: { status: 404, data: {} } }); return { status: 200, data: { ok: true, user: person } }; }
-          const res = await request(o);
-          if (half && o.responseType === 'stream') { const d = new PassThrough(); d.write('e'); res.data.destroy(); res.data = d; }
-          return res;
-        };
-      };
-      api.installationAsked = true;
-      wrap(true);
+      srv.state.person = { id: 2, name: 'Marc' };
+      const { svc, store, downloads } = await setup(srv);
+      await until(() => svc._person);
+      access(srv, svc, null, true);
       const s = threeFiles(srv);
       const run = svc._receiveOnce({ kind: 'send', sendId: s.id, from: OWN_PIXEL });
       await until(() => svc.api._running.size === 1);
       await wait(20); // the first bytes are there
-      person = who;
-      srv.state.tokens = ['gc_token', 'gc_b'];
-      api.configure(srv.url, 'gc_b');
-      api.installationAsked = true;
-      wrap(false);
+      assert.equal(store.get('gatedropParts').items.length, 1);
+      srv.state.person = who;
+      access(srv, svc, 'gc_b');
       const reset = svc.resetForNewServer();
-      assert.deepEqual([(await run).error, files(downloads)], ['server_changed', []]);
+      assert.deepEqual([(await run).error, files(downloads), store.get('gatedropParts').items], ['server_changed', [], []]);
       await reset;
       if (then === 'again') {
         await svc.pollPending();
@@ -362,8 +365,80 @@ describe('GateDrop pending – entries', () => {
       } else {
         await until(() => FakeNotification.shown.length === 1);
       }
-      const texts = FakeNotification.shown.map((n) => n.opts.toastXml).filter((x) => /nicht fertig geladen|had not finished/.test(x));
-      assert.deepEqual([then, texts.length], [then, then === 'said' ? 1 : 0]);
+      assert.deepEqual([then, ended().length], [then, then === 'said' ? 1 : 0]);
     }
+  });
+
+  it('another access while a device sends directly: nothing of it stays, nobody is told who sent what', async () => {
+    for (const at of ['first', 'second', 'between', 'complete']) {
+      FakeNotification.shown = [];
+      const srv = await gatedropServer();
+      cleanup.push(() => srv.close());
+      srv.state.person = { id: 2, name: 'Marc' };
+      const { svc, store, downloads } = await setup(srv);
+      await until(() => svc._person);
+      const received = [];
+      svc.on('received', (r) => received.push(r));
+      let reset = null;
+      const change = async () => { srv.state.person = { id: 3, name: 'Kim' }; access(srv, svc, 'gc_b'); reset = svc.resetForNewServer(); await wait(10); };
+      svc.direct = {
+        pullFrom: async ({ items, sink }) => {
+          const saved = [];
+          try {
+            for (const it of items) {
+              const last = it.index === 1;
+              const t = await sink({ index: it.index, name: it.name, bytes: it.bytes });
+              const gone = new Promise((resolve, reject) => { t.stream.on('error', reject); t.stream.on('close', resolve); });
+              gone.catch(() => {});
+              t.stream.write('x');
+              if ((at === 'first' && !last) || (at === 'second' && last)) await change();
+              t.stream.end('y');
+              try { await gone; saved.push({ index: it.index, name: it.name, path: await t.commit(), bytes: 2 }); } catch (err) { await t.abort(); throw err; }
+              if (at === 'between' && !last) await change();
+            }
+          } catch (err) { throw Object.assign(err, { saved }); }
+          if (at === 'complete') await change();
+          return { items: saved };
+        },
+      };
+      const r = await svc.receiveDirect({ kind: 'direct', mode: 'pull', transferId: 'a'.repeat(24), sendId: null, from: OWN_PIXEL, items: [{ index: 0, name: 'a.jpg', bytes: 2 }, { index: 1, name: 'b.jpg', bytes: 2 }], itemCount: 2, candidates: ['127.0.0.1:9'] });
+      await reset;
+      await until(() => FakeNotification.shown.length);
+      assert.deepEqual([at, r, files(downloads), received.length, svc._savedList().length, svc._direct.size], [at, { ok: false, error: 'server_changed' }, [], 0, 0, 0]);
+      assert.deepEqual([store.get('gatedropParts').items, FakeNotification.shown.length, ended().length], [[], 1, 1]);
+      assert.ok(!/Pixel|Marc/.test(ended()[0]));
+    }
+  });
+
+  it('the app ended while a file was on its way: the next start removes exactly what it had begun', async () => {
+    const srv = await gatedropServer();
+    cleanup.push(() => srv.close());
+    const first = await setup(srv);
+    const { store, downloads } = first;
+    const a = await first.svc._sink({ name: 'Foto.jpg' });
+    a.stream.write('halb');
+    const b = await first.svc._sink({ name: 'Film.mp4' });
+    await until(() => files(downloads).length === 4);
+    await fs.promises.writeFile(path.join(downloads, 'Film.mp4'), 'written by somebody since');
+    // files of others that only look like it, and entries nobody here has made
+    const other = path.join(downloads, 'x.jpg.0123abcd.gdpart');
+    await fs.promises.writeFile(other, '');
+    await fs.promises.writeFile(path.join(downloads, 'leer.txt'), '');
+    const noted = store.get('gatedropParts').items;
+    store.set('gatedropParts', { v: 1, items: [...noted, { tmp: path.join(downloads, 'leer.txt'), to: path.join(downloads, 'leer.txt') }, { tmp: path.join(downloads, 'gone.0123abcd.gdpart'), to: path.join(downloads, 'leer.txt') }, { tmp: 'x.0123abcd.gdpart' }, null] });
+    const next = await setup(srv, { store, downloads });
+    await next.svc.idle();
+    assert.deepEqual(files(downloads), ['Film.mp4', 'leer.txt', 'x.jpg.0123abcd.gdpart']);
+    assert.deepEqual(store.get('gatedropParts').items, []);
+    a.stream.destroy();
+    b.stream.destroy();
+    // only what an earlier run has left: stopped and started again, what is being received stays
+    const c = await next.svc._sink({ name: 'Neu.jpg' });
+    next.svc.stop();
+    next.svc.start();
+    await next.svc.idle();
+    assert.equal(files(downloads).length, 5);
+    await c.abort();
+    assert.deepEqual([files(downloads).length, store.get('gatedropParts').items], [3, []]);
   });
 });
