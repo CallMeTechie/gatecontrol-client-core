@@ -53,10 +53,10 @@ function loadApi(k = null) {
       const s = [null];
       try { return toText(sd[0], 1, 7, s, [0]) ? koffi.decode(s[0], 'char16_t', -1) : null; } finally { if (s[0]) free(s[0]); free(sd[0]); }
     },
-    /** Open for reading; others may read as well, nothing else */
+    /** Open for reading; others may read as well, nothing else → release() | the error of Windows */
     hold(file) {
       const h = openFile(file, 0x80000000, 1, null, 3, 0, null);
-      if (Number(h) === -1 || Number(h) === 0) return null;
+      if (Number(h) === -1 || Number(h) === 0) return lastError() || 1;
       return () => { close(h); };
     },
   };
@@ -146,11 +146,13 @@ function openedDir(name, temp, { runAs = () => require('./session-user').runAs()
   try { return personDir(name, more) || temp; } catch (err) { log?.warn(`Folder for opened files: ${err.message}`); return temp; }
 }
 
-/** → release(). Throws when the file cannot be held (somebody has it open for writing). */
+const IN_USE = [32, 33]; // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+
+/** → release(). Throws when the file cannot be held; code EBUSY: somebody has it open for writing, or lets nobody else in. */
 function hold(file, { platform = process.platform, api = null } = {}) {
   if (platform !== 'win32') return () => {};
   const release = (api || loadApi()).hold(file);
-  if (!release) throw new Error('file is in use');
+  if (typeof release !== 'function') throw Object.assign(new Error(IN_USE.includes(release) ? 'file is in use' : `error ${release}`), { code: IN_USE.includes(release) ? 'EBUSY' : 'EHOLD' });
   return release;
 }
 
