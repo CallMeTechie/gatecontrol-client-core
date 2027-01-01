@@ -263,16 +263,27 @@ describe('deleting for good only what was chosen in the trash (Mail 1.20.4 `purg
     assert.deepEqual([again.ok, again.purged, srv.state.messages.get(204).folderId], [true, [], 13]);
     const r = await svc.act('delete', [204, 206], { purge: [204] });
     assert.deepEqual([r.purged, r.count, r.undo.tokens.length, srv.state.messages.has(204), srv.state.messages.get(206).folderId], [[204], 2, 1, false, 13]);
-    assert.deepEqual(bodies(srv), [[[204, 205], false], [[204, 205], false], [[206], false], [[204], true]]);
+    assert.deepEqual(bodies(srv), [[[204, 205], false], [[204, 205], false], [[204], true], [[206], false]]);
+  });
+
+  it('a conversation with mails in both folders: what goes into the trash now is not deleted for good with the rest of it', async () => {
+    const { srv, svc } = await setup204();
+    const at = (id) => (srv.state.messages.get(id) || { folderId: 'gone' }).folderId;
+    for (const id of [204, 205, 206]) srv.state.messages.get(id).threadId = 9000;
+    srv.state.messages.get(204).folderId = 13;
+    srv.state.messages.get(205).folderId = 13;
+    const r = await svc.act('delete', [204, 206], { purge: [204], threads: true });
+    assert.deepEqual([at(204), at(205), at(206)], ['gone', 'gone', 13]);
+    assert.deepEqual([r.purged.sort(), r.undo.items.map((x) => x.id)], [[204, 205], [206]]);
   });
 
   it('the second call refused: what went stays done, the rest in `partial`; only the trash: the error', async () => {
     const { svc } = await setup204();
-    const http = stubHttp((method, p, body) => { if (method === 'GET') return { features: ['mail', 'purge'] }; if (body.purge) throw new MessengerError('busy', { status: 409, code: 'busy' }); return { ok: true, items: [], count: body.ids.length, ids: body.ids, undo: null }; });
+    const http = stubHttp((method, p, body) => { if (method === 'GET') return { features: ['mail', 'purge'] }; if (body.purge === false) throw new MessengerError('busy', { status: 409, code: 'busy' }); return { ok: true, items: [], count: body.ids.length, ids: body.ids, undo: null }; });
     svc.api.http = http;
     const r = await svc.act('delete', [204, 205], { purge: [205] });
-    assert.deepEqual([r.ids, r.partial], [[204], { code: 'busy', ids: [205] }]);
-    await assert.rejects(svc.act('delete', [205], { purge: [205] }), { code: 'busy' });
+    assert.deepEqual([r.ids, r.partial], [[205], { code: 'busy', ids: [204] }]);
+    await assert.rejects(svc.act('delete', [204]), { code: 'busy' });
   });
 
   it('a plugin without the feature gets no `purge`', async () => {

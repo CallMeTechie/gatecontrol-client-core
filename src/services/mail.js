@@ -736,28 +736,29 @@ class MailService extends EventEmitter {
     });
   }
 
-  /** Delete with Mail 1.20.4: first what goes into the trash, then what was chosen there; the second one refused → `partial`. */
+  /**
+   * Delete with Mail 1.20.4: first what was chosen in the trash, then what goes there. This order matters with `threads`: a
+   * conversation chosen in the trash takes what lies there of it — not the mails of it this call is about to put there. The
+   * first call refused: nothing is done, the error; the second one: `partial`.
+   */
   async _delete(ids, purge, th) {
-    const gone = new Set(mail.idList(purge, mail.BULK_MAX) || []);
     const all = mail.idList(ids, mail.BULK_MAX);
+    const gone = new Set(mail.idList(purge, mail.BULK_MAX) || []);
     if (!all || [...gone].some((id) => !all.includes(id))) throw new MailError('invalid ids', { code: 'invalid' });
     const rest = all.filter((id) => !gone.has(id));
-    const first = rest.length ? await this.api.act('delete', rest, { ...th, purge: false }) : null;
-    if (!gone.size) return first;
-    const last = [...gone];
-    if (first && first.partial) { first.partial.ids.push(...last); return first; }
-    try {
-      const second = await this.api.act('delete', last, { ...th, purge: true });
-      if (!first) return second;
-      // as the parts of one call (the first one's tokens stay as they are)
-      return { ...second, items: first.items && second.items ? [...first.items, ...second.items] : first.items || second.items,
-        count: typeof first.count === 'number' && typeof second.count === 'number' ? first.count + second.count : null,
-        ids: first.ids && second.ids ? [...new Set([...first.ids, ...second.ids])] : null, undo: first.undo };
-    } catch (err) {
-      if (!first) throw err;
-      first.partial = { code: err.code || 'error', ids: last };
+    if (!gone.size) return this.api.act('delete', rest, { ...th, purge: false });
+    const first = await this.api.act('delete', [...gone], { ...th, purge: true });
+    if (!rest.length) return first;
+    // not all of the trash went: the rest waits for the next try too
+    if (first.partial) { first.partial.ids.push(...rest); return first; }
+    let second;
+    try { second = await this.api.act('delete', rest, { ...th, purge: false }); } catch (err) {
+      first.partial = { code: err.code || 'error', ids: rest };
       return first;
     }
+    return { ...second, items: first.items && second.items ? [...first.items, ...second.items] : first.items || second.items,
+      count: typeof first.count === 'number' && typeof second.count === 'number' ? first.count + second.count : null,
+      ids: first.ids && second.ids ? [...new Set([...first.ids, ...second.ids])] : null, purged: [...new Set([...first.purged, ...second.purged])] };
   }
 
   /**
