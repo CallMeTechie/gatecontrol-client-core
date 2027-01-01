@@ -2249,6 +2249,7 @@ class DriveService extends EventEmitter {
       await this.vault.tryOpen(vaultId);
       this.vault.keys(vaultId);
     }
+    if (!vaultId) this._notePlace(folderId);
     const list = Array.isArray(paths) ? paths.slice(0, MAX_PATHS) : [];
     const out = { queued: [], rejected: [], folders: 0, skipped: 0 };
     const seen = new Set();
@@ -2380,6 +2381,7 @@ class DriveService extends EventEmitter {
     try {
       const made = vaultId ? await this._run(() => this._vaultMkdirOrExisting(vaultId, parentId, top)) : await this._mkdirOrExisting(parentId, top, { free: true });
       dirs++;
+      if (!vaultId) { await this._notePlace(parentId); this._placeIn(parentId, made); }
       const walk = async (dirAbs, nodeId, rel) => {
         if (ctl.cancelled) return;
         const real = await fs.promises.realpath(dirAbs).catch(() => null);
@@ -2400,6 +2402,7 @@ class DriveService extends EventEmitter {
             if (S.excluded(r, { dir: true }, settings) || dirs >= FOLDER_MAX_DIRS) { left(dirAbs); continue; }
             const child = vaultId ? await this._run(() => this._vaultMkdirOrExisting(vaultId, nodeId, name)) : await this._mkdirOrExisting(nodeId, name);
             dirs++;
+            if (!vaultId) this._placeIn(nodeId, child);
             await walk(p, child.id, r);
           } else if (e.isFile()) {
             let st;
@@ -2587,11 +2590,17 @@ class DriveService extends EventEmitter {
 
   /** Where files on their way go, to find it again should another access be set up meanwhile. */
   _notePlace(folderId) {
-    if (this._places.has(folderId) || typeof this.api.placeOf !== 'function') return;
-    if (this._places.size > 200) this._places.clear();
+    if (this._places.has(folderId) || typeof this.api.placeOf !== 'function') return null;
+    if (this._places.size > 20000) this._places.clear();
     this._places.set(folderId, null);
     const places = this._places;
-    accountJob(this.api, () => this.api.placeOf(folderId), { anew: true }).then((p) => { if (places.has(folderId)) places.set(folderId, p); }, () => { places.delete(folderId); });
+    return accountJob(this.api, () => this.api.placeOf(folderId), { anew: true }).then((p) => { if (places.has(folderId)) places.set(folderId, p); }, () => { places.delete(folderId); });
+  }
+
+  /** … of a folder just made in `parentId`, known without asking. */
+  _placeIn(parentId, n) {
+    const p = this._places.get(parentId);
+    if (p && n && n.name && n.areaId === p.areaId) this._places.set(n.id, { name: n.name, areaId: n.areaId, area: p.area });
   }
 
   /**

@@ -442,6 +442,7 @@ describe('DriveService', () => {
   for (const [who, change, goes, answer] of [
     ['the same person with a new access', () => {}, true],
     ['another person', (srv) => { srv.state.meId = 3; }, false],
+    ['another installation, the same number and name', (srv, api) => { api.installation = 'd'.repeat(32); }, false],
     ['the same number with another name, and it is them', (srv) => { srv.state.meName = 'Anna'; }, true, true],
     ['the same number with another name, and it is not', (srv) => { srv.state.meName = 'Anna'; }, false, false],
     ['the same person, the number is another folder now', (srv) => { srv.state.nodes.get(10).name = 'Gemeinsame Fotos'; }, false],
@@ -480,11 +481,41 @@ describe('DriveService', () => {
       await until(() => !svc._pumping && !svc._held && !svc._queue.length && !states().includes('running'));
       assert.deepEqual(states(), goes ? ['done', 'done', 'cancelled'] : ['skipped', 'skipped', 'cancelled']);
       assert.deepEqual(dropped, goes ? [] : [{ count: 2 }]);
+      if (answer === undefined) assert.deepEqual(asks, []);
       const names = [...srv.state.nodes.values()].filter((n) => /^(eins|zwei|drei)/.test(n.name)).map((n) => n.name).sort();
       assert.deepEqual(names, goes ? ['eins.txt', 'zwei.txt'] : []);
       assert.ok(files.every((f) => fs.existsSync(f)));
     });
   }
+
+  it('files waiting for a second folder go on as well: where they go is known from the beginning', async () => {
+    const { srv, svc, apiClient } = await setup();
+    srv.state.tokens = ['gc_token', 'gc_new'];
+    const dropped = [];
+    svc.on('dropped', (e) => dropped.push(e));
+    const dir = tmpDir('drive-two-');
+    const [a, b] = ['eins.txt', 'zwei.txt'].map((n) => { const f = path.join(dir, n); fs.writeFileSync(f, n); return f; });
+    let go;
+    const gate = new Promise((r) => { go = r; });
+    const upload = svc.api.upload.bind(svc.api);
+    let ups = 0;
+    svc.api.upload = async (...x) => { const r = await upload(...x); if (++ups === 1) await gate; return r; };
+    await svc.upload(10, [a]);
+    await svc.upload(1, [b]);
+    const sub = path.join(dir, 'Ordner', 'tief');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, 'drei.txt'), 'drei.txt');
+    await svc.upload(1, [path.join(dir, 'Ordner')]);
+    await until(() => ups === 1 && svc._places.get(10) && svc._places.get(1));
+    apiClient.configure(srv.url, 'gc_new');
+    const reset = svc.resetForNewServer();
+    go();
+    await reset;
+    await until(() => !svc._pumping && !svc._held && !svc._jobs.size);
+    assert.deepEqual([svc.transfers().every((t) => t.state === 'done'), dropped], [true, []]);
+    const at = (n) => [...srv.state.nodes.values()].find((x) => x.name === n);
+    assert.deepEqual(['eins.txt', 'zwei.txt', 'drei.txt'].map((n) => at(n).parentId), [10, 1, at('tief').id]);
+  });
 
   it('files on their way at a change to another server: told at once', async () => {
     const { svc, apiClient } = await setup();
