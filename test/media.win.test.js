@@ -75,7 +75,7 @@ describe('Medien on Windows: the spike — LAN binding while the tunnel carries 
     target = address;
     network = `${target.split('.').slice(0, 3).join('.')}.0/24`;
     lan = LanRoute.loadIphlp().bestRoute(target).source;
-    const WireGuardNative = require('../src/services/wireguard-native');
+    const WireGuardNative = require('../src/system/wireguard-native');
     wg = new WireGuardNative({ info() {}, warn() {}, error() {}, debug() {} }, { resourcesPath: path.join(__dirname, '..', 'resources') });
     adapter = wg._createAdapter(Buffer.from(`${NAME}\0`, 'utf16le'), Buffer.from('GateControl\0', 'utf16le'), null);
     assert.ok(adapter, 'wireguard-nt adapter (elevated runner)');

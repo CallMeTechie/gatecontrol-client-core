@@ -16,7 +16,6 @@ const TO_MOVE = [
   'services/rdp-session-firewall.js',
   'services/updater.js',
   'services/windows-rdp-info.js',
-  'services/wireguard-native.js',
 ];
 // Start programs, but change nothing for the whole PC.
 const STAYS = {
@@ -33,7 +32,7 @@ const NAMES_ONLY = {
 };
 
 // Exported as before until both apps use createSystem.
-const UNTIL_THE_APPS = ['index.js: ./system/gatedrop-firewall', 'services/dns-policy.js: ../system/dns-policy', 'services/killswitch.js: ../system/killswitch'];
+const UNTIL_THE_APPS = ['index.js: ./system/gatedrop-firewall', 'services/dns-policy.js: ../system/dns-policy', 'services/killswitch.js: ../system/killswitch', 'services/wireguard-native.js: ../system/wireguard-native'];
 
 const STARTS = /require\(\s*['"](?:node:)?child_process['"]\s*\)/;
 const CHANGES = /\b(?:advfirewall|netsh|schtasks)\b|Net(?:Firewall|Route|IPAddress)|DnsClient|CreateIpForward|SetIpForward|WireGuard(?:Create|Set|Open)|Fwpm/;

@@ -34,10 +34,20 @@
  *     enabled: the firewall blocks because of it, also after an order that failed.
  *     The app uses it through services/killswitch-control.js.
  *
+ *   system.tunnel       the WireGuard tunnel: adapter, address, DNS, routes; wireguard-native.js
+ *     connect()                     → { ok }   the configuration and the networks for the tunnel: from the source
+ *     disconnect()                  → { ok }
+ *     state()                       → { ok, up }
+ *     stats()                       → { ok, stats: { connected, endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } | null }
+ *                                     no keys
+ *     codes: off (no configuration) · source · bad_config · dll (not there) · adapter; with `detail`, a text
+ *     The app uses it through services/tunnel-control.js.
+ *
  * `source` is where an area gets what an order must not carry (addresses, names, configurations). One that throws: code
  * 'source', its own text stays out.
  *   names() → { internalDns, wgConfig } | null   (as utils/dns-rules.js rulesFor takes it; null: not connected)
  *   config() → the text of the WireGuard configuration | null
+ *   split()  → networks and names for the tunnel, one in each line | null (what the configuration says)
  */
 
 const { rulesFor } = require('../utils/dns-rules');
@@ -108,16 +118,16 @@ function names(log, source, parts) {
   });
 }
 
-function killSwitch(log, edition, source, parts) {
-  // made when it is first needed: most of who asks for an area does not ask for this one
+const quiet = { info() {}, warn() {}, error() {}, debug() {} };
+
+/** Made when it is first needed: most of who asks for an area does not ask for these. */
+function later(make) {
   let made = null;
-  const service = () => {
-    if (!made) {
-      const KillSwitch = require('./killswitch');
-      made = new KillSwitch(log || { info() {}, warn() {}, error() {}, debug() {} }, { edition, ...parts });
-    }
-    return made;
-  };
+  return () => { made = made || make(); return made; };
+}
+
+function killSwitch(log, edition, source, parts) {
+  const service = later(() => new (require('./killswitch'))(log || quiet, { edition, ...parts }));
   const codes = ['off', 'source', 'bad_config', 'endpoint', 'firewall'];
   const answer = (run) => async (order) => {
     const ks = service();
@@ -140,21 +150,53 @@ function killSwitch(log, edition, source, parts) {
   });
 }
 
+function tunnel(log, resourcesPath, source) {
+  const service = later(() => new (require('./wireguard-native'))(log || quiet, { resourcesPath }));
+  const codes = ['off', 'source', 'bad_config', 'dll', 'adapter'];
+  const answer = (run) => async () => {
+    try {
+      return { ok: true, ...(await run(service())) };
+    } catch (err) {
+      return { ok: false, code: err.reason || 'adapter', detail: err.message };
+    }
+  };
+  return area({
+    log,
+    name: 'tunnel',
+    orders: {
+      connect: { codes, run: answer(async (wg) => { await wg.connect(() => ask(source, 'config', log), await ask(source, 'split', log)); }) },
+      disconnect: { codes, run: answer(async (wg) => { await wg.disconnect(); }) },
+      state: { codes, run: answer(async (wg) => ({ up: await wg.isConnected() })) },
+      stats: {
+        codes,
+        run: answer(async (wg) => {
+          const s = await wg.getStats();
+          if (!s) return { stats: null };
+          const { endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } = s;
+          return { stats: { connected: !!s.connected, endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } };
+        }),
+      },
+    },
+  });
+}
+
 /**
  * @param {object} o
  * @param {object} [o.log]
  * @param {'pro'|'community'} o.edition - whose rules (services/editions.js); without it this throws
  * @param {string} [o.exePath] - the exe the rules are for (the app's own)
+ * @param {string} [o.resourcesPath] - the folder with bin/wireguard.dll
  * @param {object} [o.source] - see above
  * @param {object} [o.parts] - tests: what an area gets instead of Windows, e.g. { lanRoute: { api, run } }
  */
-function createSystem({ log = null, edition, exePath = process.execPath, source = {}, parts = {} } = {}) {
+function createSystem({ log = null, edition, exePath = process.execPath, resourcesPath, source = {}, parts = {} } = {}) {
   editions.getEdition(edition);
   return Object.freeze({
     lanRoute: lanRoute(log, parts.lanRoute),
     gatedrop: gatedrop(log, edition, exePath, parts.gatedrop),
     names: names(log, source, parts.names),
     killSwitch: killSwitch(log, edition, source, parts.killSwitch),
+    tunnel: tunnel(log, resourcesPath, source),
   });
 }
 
