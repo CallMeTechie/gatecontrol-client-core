@@ -399,31 +399,174 @@ describe('MailService', () => {
     assert.ok(thread.items[0].doc.startsWith('<!doctype html>'));
   });
 
-  it('a large cache goes with pauses, what is new waits for it; at the end of the app it goes at once', async () => {
-    const dir = path.join(tmpDir('mail-cache-'), 'mail-cache');
+  it('a large cache goes with pauses, its place is free at once; what the end of the app or a crash leaves goes too', async () => {
+    const top = tmpDir('mail-cache-');
+    const dir = path.join(top, 'mail-cache');
     const cache = new MailCache({ dir: () => dir, protect: fakeProtect() });
     cache.setScope('a');
-    const fill = () => { const d = path.join(dir, 'x'); fs.mkdirSync(d, { recursive: true }); for (let i = 0; i < 1000; i++) fs.writeFileSync(path.join(d, `m-${i}.bin`), 'x'); };
-    const left = () => fs.readdirSync(path.join(dir, 'x')).length;
+    const fill = (d = path.join(dir, 'x')) => { fs.mkdirSync(d, { recursive: true }); for (let i = 0; i < 1000; i++) fs.writeFileSync(path.join(d, `m-${i}.bin`), 'x'); };
+    const aside = () => fs.readdirSync(top).filter((n) => n !== 'mail-cache');
     fill();
     const cleared = cache.clear();
-    assert.equal(left(), 800, 'the others later');
-    let others = 0;
-    const tick = () => { if (fs.existsSync(path.join(dir, 'x'))) { others++; setImmediate(tick); } };
-    setImmediate(tick);
+    assert.equal(fs.existsSync(dir), false);
+    assert.equal(fs.readdirSync(path.join(top, aside()[0], 'x')).length, 800, 'the others later');
     await cache.putFolders([{ id: 1 }]);
     await cache.flush();
     await cleared;
-    assert.ok(others >= 3, 'the app goes on meanwhile');
-    assert.equal(fs.existsSync(path.join(dir, 'x')), false);
-    assert.equal(fs.readdirSync(dir).length, 1, 'what was written since stays');
+    assert.deepEqual([aside(), fs.readdirSync(dir).length], [[], 1], 'what was written since stays');
 
     fill();
     const again = cache.clear();
     cache.finishClear();
-    assert.equal(fs.existsSync(dir), false);
+    assert.deepEqual(fs.readdirSync(top), [], 'the app ends');
     await again;
-    cache.finishClear();
+
+    fill(path.join(top, 'mail-cache.weg-0123abcd', 'x'));
+    fill(path.join(top, 'mail-cache.weg-mine'));
+    await cache.sweep();
+    assert.deepEqual(fs.readdirSync(top), ['mail-cache.weg-mine'], 'left by a crash');
+
+    // a program holds a file there: nothing is read or written until everything is gone
+    fill();
+    const rename = fs.renameSync;
+    fs.renameSync = () => { throw Object.assign(new Error('busy'), { code: 'EPERM' }); };
+    const inPlace = cache.clear();
+    fs.renameSync = rename;
+    assert.equal(fs.readdirSync(path.join(dir, 'x')).length, 800);
+    await cache.putFolders([{ id: 2 }]);
+    await cache.flush();
+    await inPlace;
+    assert.equal(fs.existsSync(path.join(dir, 'x')), false);
+    assert.equal(fs.readdirSync(dir).length, 1);
+  });
+
+  it('an answer for the account before is not kept for the new one, in the memory or on the disk', async () => {
+    const dir = path.join(tmpDir('mail-cache-'), 'mail-cache');
+    const { svc, apiClient } = await setup({}, { cacheDir: dir, protect: fakeProtect() });
+    await svc.check();
+    const real = svc.api;
+    const late = (name) => {
+      const orig = real[name].bind(real);
+      let go;
+      const gate = new Promise((r) => { go = r; });
+      real[name] = async (...a) => { const r = await orig(...a); await gate; return r; };
+      return () => { real[name] = orig; go(); };
+    };
+    const gone = (p) => assert.rejects(p, (e) => e.code === 'server_changed');
+    const other = async () => { apiClient.apiKey = `${apiClient.apiKey}x`; svc.cache.setScope('new'); svc._scope = svc._scopeNow(); svc._turn += 1; await svc.cache.clear(); };
+
+    // the list, a mail, the calendars, the account itself: the answer comes after the change
+    for (const [name, call] of [['messages', () => svc.list({ box: 1, tab: 'relevant', limit: 20 })], ['message', () => svc.message(101, { markRead: false })], ['calendars', () => svc.calendars()]]) {
+      const go = late(name);
+      const asked = gone(call());
+      await new Promise((r) => { setTimeout(r, 50); });
+      await other();
+      go();
+      await asked;
+    }
+    svc._me = null;
+    const go = late('me');
+    const me = svc.me();
+    await new Promise((r) => { setTimeout(r, 50); });
+    await other();
+    go();
+    await me;
+    assert.equal(svc._me, null);
+    assert.equal(await svc.cache.getMe(), null);
+    assert.equal(await svc.cache.getCalendars(), null);
+    assert.equal(await svc.cache.getMessage(101), null);
+    assert.deepEqual((await svc.cache._load()).lists, {});
+    await svc.cache.flush();
+    assert.equal(fs.existsSync(dir), false);
+
+    // the other way round: the account changes while the cache is still loading
+    await svc.cache.putFolders([{ id: 1 }]);
+    await svc.cache.flush();
+    const c = new MailCache({ dir: () => dir, protect: fakeProtect() });
+    c.setScope('new');
+    const reading = gone(c.getFolders());
+    const writing = gone(c.putFolders([{ id: 9 }]));
+    c.setScope('third');
+    await Promise.all([reading, writing]);
+    assert.equal(await c.getFolders(), null);
+    c.setScope('new');
+    assert.deepEqual(await c.getFolders(), [{ id: 1 }]);
+  });
+
+  it('a merge taken back, the contacts and the last writes stay with the account before; the check goes on', async () => {
+    const dir = path.join(tmpDir('mail-cache-'), 'mail-cache');
+    const { svc, apiClient } = await setup({}, { cacheDir: dir, protect: fakeProtect() });
+    const wait = () => { let go; const gate = new Promise((r) => { go = r; }); return [gate, go]; };
+    const other = () => { apiClient.apiKey += 'x'; svc._ensureScope(); };
+    await svc.check();
+
+    // "Rückgängig" answered after the change
+    let [gate, go] = wait();
+    svc.api.undoMerge = async () => { await gate; return { card: { id: 7, name: 'x' }, unlinked: [], restored: [] }; };
+    const undo = assert.rejects(svc.undoMerge(901), (e) => e.code === 'server_changed');
+    await new Promise((r) => { setImmediate(r); });
+    other();
+    go();
+    await undo;
+    assert.equal(await svc.cache.getCard(7), null);
+
+    // the contacts of the new one do not wait for those of the one before
+    const cards = svc.api.cards.bind(svc.api);
+    [gate, go] = wait();
+    svc.api.cards = async (...x) => { const r = await cards(...x); await gate; return r; };
+    const before = assert.rejects(svc._syncCards(), (e) => e.code === 'server_changed');
+    await new Promise((r) => { setTimeout(r, 50); });
+    svc.api.cards = cards;
+    svc._filling.add('inbox');
+    other();
+    assert.equal(svc._filling.size, 0);
+    const mine = svc._syncCards();
+    go();
+    await before;
+    assert.ok((await mine).items.length > 0);
+
+    // a change shortly before is still written, into the folder of its account, and nothing of the new one goes with it
+    const keyA = svc._scope;
+    await svc.cache.putMessage({ id: 5, date: 1, html: 'A' });
+    other();
+    const keyB = svc._scope;
+    await svc.cache.putMessage({ id: 5, date: 1, html: 'B' });
+    await svc.cache.flush();
+    await until(() => fs.readdirSync(dir).length >= 2);
+    for (const [scope, html] of [[keyA, 'A'], [keyB, 'B']]) {
+      const c = new MailCache({ dir: () => dir, protect: fakeProtect() });
+      c.setScope(scope);
+      await until(async () => (await c.getMessage(5))?.html === html || (c._index = null, c._loading = null, false));
+    }
+
+    // somebody else notices the change while availability is asked
+    const plugin = svc.api.plugin.bind(svc.api);
+    [gate, go] = wait();
+    svc.api.plugin = async () => { await gate; return null; };
+    const old = svc.check();
+    svc.api.plugin = plugin;
+    svc._setState({ state: 'error' });
+    other();
+    assert.ok(svc._checking);
+    await svc._checking;
+    go();
+    await old;
+    assert.equal(svc.status().state, 'available');
+  });
+
+  it('asked for availability for the account before: the new one is asked on its own', async () => {
+    const { svc } = await setup({});
+    const plugin = svc.api.plugin.bind(svc.api);
+    let go;
+    svc.api.plugin = () => new Promise((r) => { go = () => r(null); }); // not installed there
+    const before = svc.check();
+    svc.api.plugin = plugin;
+    await svc.resetForNewServer();
+    await svc.check();
+    assert.equal(svc.status().state, 'available');
+    go();
+    await before;
+    assert.equal(svc.status().state, 'available');
   });
 
   it('acting on mails: flags, archive, delete, Relevant / Sonstige — the cache follows', async () => {
