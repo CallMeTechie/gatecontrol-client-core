@@ -352,7 +352,7 @@ describe('MailService', () => {
     srv.state.answered = { answer: [{ text: 'x', source: 999, quote: 'abc' }, { text: 'ohne Zitat', source: 101 }], dropped: 1 };
     assert.equal((await svc.answerFromMails({ question: 'Und dann?', ids: [101], to: null })).answer, null);
     // the quote comes through as a whole — its end may turn the sentence around; a longer one than the plugin sends says that it was cut
-    const whole = `… ${'Wort '.repeat(80)}ist das nicht so. …`;
+    const whole = `… ${'Wort '.repeat(79)}ist das nicht so. …`;
     assert.ok(whole.length > 400 && whole.length <= 420, String(whole.length));
     srv.state.answered = { answer: [{ text: 'a', source: 101, quote: whole }, { text: 'b', source: 101, quote: 'x'.repeat(900) }] };
     const q = (await svc.answerFromMails({ question: 'Und ganz?', ids: [101], to: null })).answer.map((x) => x.quote);
