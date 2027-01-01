@@ -13,6 +13,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const BIN = process.env.GC_VPN_BIN;
 const SERVICE = 'GateControlVpn';
 const PERSON = 'gcvpnperson';
+const GUEST = 'gcvpnguest';
 const password = `${crypto.randomBytes(12).toString('hex')}aA1!`;
 const probe = BIN && path.join(BIN, 'gc-vpn-probe.exe');
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
@@ -35,12 +36,13 @@ function admin(...args) {
 }
 
 /** As the ordinary account, in the same session: → what it says. */
-function asPerson(...args) {
+const asPerson = (...args) => as(PERSON, args);
+function as(name, args) {
   const quoted = args.map((a) => `"${a.replace(/"/g, '\\"')}"`).join(' ');
   return new Promise((resolve, reject) => {
     const c = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'
 $i = New-Object Diagnostics.ProcessStartInfo $env:GC_EXE, $env:GC_ARGS
-$i.UserName = '${PERSON}'; $i.Domain = $env:COMPUTERNAME; $i.Password = ConvertTo-SecureString $env:GC_PW -AsPlainText -Force
+$i.UserName = '${name}'; $i.Domain = $env:COMPUTERNAME; $i.Password = ConvertTo-SecureString $env:GC_PW -AsPlainText -Force
 $i.UseShellExecute = $false; $i.RedirectStandardOutput = $true; $i.RedirectStandardError = $true; $i.WorkingDirectory = $env:SystemRoot
 $p = [Diagnostics.Process]::Start($i); $o = $p.StandardOutput.ReadToEnd(); $e = $p.StandardError.ReadToEnd(); $p.WaitForExit()
 [Console]::Out.Write($o); [Console]::Error.Write($e); exit $p.ExitCode`], { env: { ...env, GC_EXE: probe, GC_ARGS: quoted } });
@@ -66,12 +68,13 @@ const refused = (code) => ({ ok: false, code });
 
 describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () => {
   before(async () => {
-    powershell(`New-LocalUser -Name '${PERSON}' -Password (ConvertTo-SecureString $env:GC_PW -AsPlainText -Force) | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member '${PERSON}'`);
+    for (const name of [PERSON, GUEST]) powershell(`New-LocalUser -Name '${name}' -Password (ConvertTo-SecureString $env:GC_PW -AsPlainText -Force) | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member '${name}'`);
+    powershell(`Add-LocalGroupMember -SID 'S-1-5-32-546' -Member '${GUEST}'`);
     const r = sc('create', SERVICE, 'binPath=', `"${path.join(BIN, 'gc-vpn-service.exe')}"`, 'start=', 'demand', 'obj=', 'LocalSystem');
     assert.equal(r.status, 0, r.stdout);
     await start();
   });
-  after(() => { sc('stop', SERVICE); sc('delete', SERVICE); powershell(`Remove-LocalUser -Name '${PERSON}'`); });
+  after(() => { sc('stop', SERVICE); sc('delete', SERVICE); for (const name of [PERSON, GUEST]) powershell(`Remove-LocalUser -Name '${name}'`); });
 
   it('answers the administrator and an ordinary account', async () => {
     for (const who of [admin, asPerson]) {
@@ -91,6 +94,22 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     assert.deepEqual(admin('big', '16385'), [refused('too_long')]);
     const [ms] = admin('half');
     assert.ok(ms > 1500 && ms < 6000, `half a line: closed after ${ms} ms`);
+  });
+
+  it('is not for guests and not for programs in a container', async () => {
+    assert.deepEqual([await asPerson('open'), await as(GUEST, ['open'])], [[0], [5]]);
+    assert.deepEqual([admin('open'), admin('container')], [[0], [5]]);
+  });
+
+  it('the state can be asked for again and again, and switching off is never refused by a count', async () => {
+    const states = await asPerson('ask', ...Array(28).fill(order('status')));
+    for (let i = 0; i < 3; i++) assert.equal((await asPerson('ask', ...Array(28).fill(order('status')))).at(-1).ok, true);
+    assert.ok(states.slice(1).every((s) => s.ok));
+    assert.deepEqual((await asPerson('ask', ...Array(40).fill('x'))).at(-1).closed, true);
+    const off = admin('ask', ...Array(35).fill(order('disconnect')));
+    assert.deepEqual(off.slice(1), Array(35).fill(refused('not_set_up')));
+    const [, last] = await asPerson('ask', order('disconnect'));
+    assert.deepEqual(last, refused('not_set_up'), 'also after too many messages');
   });
 
   it('is not for network logons, programs of a low level, a session nobody uses; nobody else makes the pipe', async () => {
@@ -122,8 +141,8 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     assert.ok(opened > 4 && open <= 4, `${opened} opened, ${open} stay open`);
 
     const many = await asPerson('ask', ...Array(40).fill('x')); // short: Windows takes 1024 characters for another account
-    assert.deepEqual(many.slice(0, 30), [hello, ...Array(29).fill(refused('invalid'))], 'refused ones count too');
-    assert.deepEqual([many[30], many[31].closed], [refused('too_many'), true]);
+    assert.deepEqual(many.slice(0, 31), [hello, ...Array(30).fill(refused('invalid'))], 'refused ones count too');
+    assert.deepEqual([many[31], many[32].closed], [refused('too_many'), true]);
     assert.equal(admin('ask', order('status'))[1].ok, true);
   });
 

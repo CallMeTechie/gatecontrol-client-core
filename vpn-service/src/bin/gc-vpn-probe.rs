@@ -8,6 +8,8 @@
 //!   hold <n> <ms>      n Verbindungen, die nichts schicken → wie viele davon kurz danach noch offen sind
 //!   low                mit niedriger Stufe verbinden → Fehlercode
 //!   network            Name und Kennwort über stdin: als Anmeldung aus dem Netz verbinden → Fehlercode
+//!   open               nur öffnen → Fehlercode
+//!   container          dasselbe als abgeschottetes Programm (AppContainer) → Fehlercode
 //!   create             selbst eine Instanz der Pipe anlegen → Fehlercode
 //!   occupy <ms>        den Namen belegen, solange der Dienst nicht läuft
 
@@ -27,6 +29,8 @@ fn main() {
         "hold" => win::hold(ms(0), ms(1)),
         "low" => win::low(),
         "network" => win::network(),
+        "open" => win::just_open(),
+        "container" => win::container(),
         "create" => win::create(),
         "occupy" => win::occupy(ms(0)),
         _ => std::process::exit(2),
@@ -44,6 +48,7 @@ mod win {
     use std::time::{Duration, Instant};
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::*;
+    use windows::Win32::Security::Isolation::*;
     use windows::Win32::Security::*;
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Pipes::*;
@@ -169,6 +174,54 @@ mod win {
                 .expect("logon");
         }
         println!("{}", as_token(&Owned(t)));
+    }
+
+    pub fn just_open() {
+        let c = code(open());
+        println!("{c}");
+        std::process::exit(if std::env::args().nth(2).is_some() { c } else { 0 });
+    }
+
+    pub fn container() {
+        let name = wide("GateControl.Vpn.Test");
+        let exe = wide(std::env::current_exe().unwrap());
+        let mut line = wide(format!("\"{}\" open code", std::env::current_exe().unwrap().display()));
+        let c = unsafe {
+            let sid = CreateAppContainerProfile(PCWSTR(name.as_ptr()), PCWSTR(name.as_ptr()), PCWSTR(name.as_ptr()), None)
+                .or_else(|_| DeriveAppContainerSidFromAppContainerName(PCWSTR(name.as_ptr())))
+                .expect("profile");
+            let caps = SECURITY_CAPABILITIES { AppContainerSid: sid, ..Default::default() };
+            let mut n = 0usize;
+            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut n);
+            let mut buf = vec![0u64; n.div_ceil(8)];
+            let list = LPPROC_THREAD_ATTRIBUTE_LIST(buf.as_mut_ptr().cast());
+            InitializeProcThreadAttributeList(Some(list), 1, None, &mut n).unwrap();
+            let what = PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize;
+            UpdateProcThreadAttribute(list, 0, what, Some((&raw const caps).cast()), std::mem::size_of_val(&caps), None, None).unwrap();
+            let mut si = STARTUPINFOEXW { lpAttributeList: list, ..Default::default() };
+            si.StartupInfo.cb = std::mem::size_of_val(&si) as u32;
+            let mut pi = PROCESS_INFORMATION::default();
+            CreateProcessW(
+                PCWSTR(exe.as_ptr()),
+                Some(PWSTR(line.as_mut_ptr())),
+                None,
+                None,
+                false,
+                EXTENDED_STARTUPINFO_PRESENT,
+                None,
+                None,
+                &si.StartupInfo,
+                &mut pi,
+            )
+            .expect("start");
+            let (process, _thread) = (Owned(pi.hProcess), Owned(pi.hThread));
+            assert!(WaitForSingleObject(process.0, 30_000) == WAIT_OBJECT_0);
+            let mut c = 0u32;
+            GetExitCodeProcess(process.0, &mut c).unwrap();
+            let _ = DeleteAppContainerProfile(PCWSTR(name.as_ptr()));
+            c
+        };
+        println!("{c}");
     }
 
     fn instance() -> HANDLE {

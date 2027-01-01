@@ -1,6 +1,7 @@
 //! Wer am anderen Ende der Pipe ist: aus dem Token, bei jedem Auftrag neu.
 
 use super::Owned;
+use crate::hub::plain;
 use crate::rules::Caller;
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
@@ -101,7 +102,7 @@ fn program(pipe: HANDLE) -> String {
         let mut n = buf.len() as u32;
         unsafe { QueryFullProcessImageNameW(p.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n) }.ok()?;
         let all = String::from_utf16_lossy(&buf[..n as usize]);
-        Some(all.rsplit('\\').next()?.chars().filter(|c| !c.is_control()).take(80).collect::<String>())
+        Some(plain(all.rsplit('\\').next()?))
     };
     name().unwrap_or_default()
 }

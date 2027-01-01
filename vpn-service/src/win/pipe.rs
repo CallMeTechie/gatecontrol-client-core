@@ -4,6 +4,7 @@
 
 use super::{caller, failed, log, wide, Failed, Owned, PIPE};
 use crate::hub::{refuse, Engine, Hub};
+use crate::limits::{Kind, Pace};
 use crate::protocol::{self, Lines, OLDEST, VERSION};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -120,12 +121,13 @@ impl Line<'_> {
     }
 
     fn serve<E: Engine>(&self, hub: &Hub<E>) {
-        let Some(_place) = hub.limits.enter(&caller::account_to_count(self.pipe)) else { return };
+        let Some(mut place) = hub.limits.enter(&caller::account_to_count(self.pipe)) else { return };
         let mut lines = Lines::default();
         let mut greeted = false;
         while let Some(line) = self.next(&mut lines) {
             let Some(who) = caller::who(self.pipe) else { return self.last(&refuse("account")) };
-            if !hub.limits.message(&who.account, Instant::now()) {
+            // beim Annehmen ließ sich das Konto vielleicht noch nicht feststellen
+            if !place.belongs_to(&who.account) {
                 return self.last(&refuse("too_many"));
             }
             let line = match line {
@@ -133,8 +135,14 @@ impl Line<'_> {
                 Err(code) => return self.last(&refuse(code)),
             };
             let answer = if greeted {
-                hub.answer(&line, &who)
+                match hub.answer(&line, &who, &|| caller::who(self.pipe)) {
+                    Ok(v) => v,
+                    Err(v) => return self.last(&v),
+                }
             } else {
+                if hub.limits.message(&who.account, Kind::Status, Instant::now()) != Pace::Now {
+                    return self.last(&refuse("too_many"));
+                }
                 match protocol::hello(&line) {
                     Ok(v) => json!({ "ok": true, "version": v }),
                     Err(code) => return self.last(&json!({ "ok": false, "code": code, "versions": [OLDEST, VERSION] })),

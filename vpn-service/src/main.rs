@@ -14,13 +14,26 @@ mod service {
     use gc_vpn::hub::{Hub, NotSetUp};
     use gc_vpn::win::{pipe, wide, Owned, SERVICE};
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicPtr, Ordering};
     use std::sync::{Arc, OnceLock};
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, NO_ERROR};
     use windows::Win32::System::Services::*;
     use windows::Win32::System::Threading::SetEvent;
 
-    static STOP: OnceLock<Arc<Owned>> = OnceLock::new();
+    static STOP: OnceLock<(Arc<Hub<NotSetUp>>, Arc<Owned>)> = OnceLock::new();
+    static STATUS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    fn report(state: SERVICE_STATUS_CURRENT_STATE) {
+        let s = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: if state == SERVICE_RUNNING { SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN } else { 0 },
+            dwWaitHint: if state == SERVICE_STOP_PENDING { 20_000 } else { 0 },
+            ..Default::default()
+        };
+        let _ = unsafe { SetServiceStatus(SERVICE_STATUS_HANDLE(STATUS.load(Ordering::SeqCst)), &s) };
+    }
 
     pub fn dispatch() {
         let mut name = wide(SERVICE);
@@ -35,7 +48,9 @@ mod service {
         match control {
             SERVICE_CONTROL_INTERROGATE => NO_ERROR.0,
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
-                if let Some(e) = STOP.get() {
+                if let Some((hub, e)) = STOP.get() {
+                    report(SERVICE_STOP_PENDING);
+                    hub.end();
                     let _ = unsafe { SetEvent(e.0) };
                 }
                 NO_ERROR.0
@@ -47,19 +62,12 @@ mod service {
     unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
         let name = wide(SERVICE);
         let Ok(stop) = Owned::event().map(Arc::new) else { return };
-        let _ = STOP.set(stop.clone());
+        let hub = Arc::new(Hub::new(NotSetUp));
+        let _ = STOP.set((hub.clone(), stop.clone()));
         let Ok(handle) = (unsafe { RegisterServiceCtrlHandlerExW(PCWSTR(name.as_ptr()), Some(handler), None) }) else { return };
-        let report = |state: SERVICE_STATUS_CURRENT_STATE| {
-            let s = SERVICE_STATUS {
-                dwServiceType: SERVICE_WIN32_OWN_PROCESS,
-                dwCurrentState: state,
-                dwControlsAccepted: if state == SERVICE_RUNNING { SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN } else { 0 },
-                ..Default::default()
-            };
-            let _ = unsafe { SetServiceStatus(handle, &s) };
-        };
+        STATUS.store(handle.0, Ordering::SeqCst);
         report(SERVICE_RUNNING);
-        pipe::run(Arc::new(Hub::new(NotSetUp)), stop);
+        pipe::run(hub, stop);
         report(SERVICE_STOPPED);
     }
 }
