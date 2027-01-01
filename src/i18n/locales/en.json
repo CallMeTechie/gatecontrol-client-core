@@ -2160,7 +2160,7 @@
       "inbox": "{{name}} asks for a page",
       "open": "open",
       "deny": "Refuse",
-      "inbox_row": "at {{time}}, {{device}} · blocked by: {{list}}",
+      "inbox_row": "at {{time}}, {{device}}",
       "inbox_hint": "Times and “internet paused” go on, for this page too. You only see this one address, not what else {{name}} opens.",
       "children": "Pages for your children",
       "children_hint": "Enter an address to allow it for a device. GateControl does not show you what was last blocked there.",
@@ -2171,7 +2171,7 @@
       "cancel": "Cancel",
       "row_own": "with everything below it · until {{time}}",
       "always_blocked": "An administrator has blocked this page for good. Only an administrator can allow it.",
-      "wait": "The list of dangerous pages is still loading. Try again in a moment.",
+      "wait": "Whether the page is dangerous cannot be checked right now. Try again in a moment.",
       "allowed_done": "Allowed. The answer is on its way.",
       "denied_done": "Refused.",
       "ended": "The page is blocked again.",
@@ -2185,7 +2185,9 @@
       "reasons": {
         "profile": "The administrator has locked allowing single pages for your profile.",
         "children": "Only your parents can allow a blocked page."
-      }
+      },
+      "blocked_by": "blocked by: {{list}}",
+      "inbox_danger": "This page is reported as dangerous. Such pages often steal passwords or account data. That is why it cannot be allowed."
     }
   },
   "print": {

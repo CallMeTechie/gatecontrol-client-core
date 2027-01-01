@@ -2160,7 +2160,7 @@
       "inbox": "{{name}} fragt nach einer Seite",
       "open": "offen",
       "deny": "Ablehnen",
-      "inbox_row": "um {{time}} Uhr, {{device}} · gesperrt durch: {{list}}",
+      "inbox_row": "um {{time}} Uhr, {{device}}",
       "inbox_hint": "Zeiten und „Internet pausiert“ gelten weiter, auch für diese Seite. Du siehst nur diese eine Adresse, nicht was {{name}} sonst aufruft.",
       "children": "Seiten für deine Kinder",
       "children_hint": "Gib eine Adresse ein, um sie für ein Gerät zu erlauben. Was dort zuletzt gesperrt wurde, zeigt GateControl dir nicht.",
@@ -2171,7 +2171,7 @@
       "cancel": "Abbrechen",
       "row_own": "mit allem darunter · bis {{time}} Uhr",
       "always_blocked": "Diese Seite hat ein Admin für immer gesperrt. Nur ein Admin kann sie erlauben.",
-      "wait": "Die Liste der gefährlichen Seiten lädt noch. Versuch es gleich noch einmal.",
+      "wait": "Ob die Seite gefährlich ist, lässt sich gerade nicht prüfen. Versuch es gleich noch einmal.",
       "allowed_done": "Erlaubt. Die Antwort ist unterwegs.",
       "denied_done": "Abgelehnt.",
       "ended": "Die Seite ist wieder gesperrt.",
@@ -2185,7 +2185,9 @@
       "reasons": {
         "profile": "Für dein Profil hat der Admin das Erlauben einzelner Seiten gesperrt.",
         "children": "Eine gesperrte Seite können nur deine Eltern erlauben."
-      }
+      },
+      "blocked_by": "gesperrt durch: {{list}}",
+      "inbox_danger": "Diese Seite ist als gefährlich gemeldet. Solche Seiten stehlen oft Passwörter oder Kontodaten. Deshalb lässt sie sich nicht erlauben."
     }
   },
   "print": {

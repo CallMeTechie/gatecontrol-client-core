@@ -186,7 +186,7 @@ function normalizeGrant(g) {
 function normalizeAsk(a) {
   const domain = a && typeof a === 'object' ? domainOf(a.domain) : null;
   if (!domain || !posInt(a.id) || !ASK_STATES.includes(a.state)) return null;
-  return { id: a.id, domain, list: listOf(a.list), state: a.state, at: msOf(a.at), expiresAt: msOf(a.expiresAt), device: pageDevice(a.device), userId: posInt(a.userId), name: clean(a.name, 80), by: byOf(a.by), until: msOf(a.until) };
+  return { id: a.id, domain, list: listOf(a.list), state: a.state, at: msOf(a.at), expiresAt: msOf(a.expiresAt), device: pageDevice(a.device), userId: posInt(a.userId), name: clean(a.name, 80), by: byOf(a.by), until: msOf(a.until), danger: a.danger === true, can: a.can === 'allow' && a.danger !== true ? 'allow' : a.can === 'wait' ? 'wait' : 'no' };
 }
 
 /**

@@ -528,7 +528,7 @@ describe('DnsProtectService', () => {
 
 describe('one page for a while (plugin 1.3.0)', () => {
   const GRANT = { id: 7, domain: 'Shop.Example', peerId: 21, device: 'Annas Laptop', since: '2026-11-12T13:00:00.000Z', until: '2026-11-12T14:00:00.000Z', remainingSeconds: 3600, danger: false, by: { userId: 2, name: 'Anna' }, byMe: true };
-  const ASK = { id: 3, domain: 'spiele.example', list: 'ads', state: 'open', at: '2026-11-12T13:40:00.000Z', expiresAt: '2026-11-12T15:40:00.000Z', device: { peerId: 30, name: 'Mias Tablet' }, userId: 5, name: 'Mia', by: null, until: null };
+  const ASK = { id: 3, domain: 'spiele.example', list: 'ads', state: 'open', at: '2026-11-12T13:40:00.000Z', expiresAt: '2026-11-12T15:40:00.000Z', device: { peerId: 30, name: 'Mias Tablet' }, userId: 5, name: 'Mia', by: null, until: null, can: 'allow', danger: false };
   const PAGES = { mode: 'allow', reason: null, recent: true, danger: false, choices: [{ for: 15, minutes: 15 }, { for: 60, minutes: 60 }, { for: 'morning', until: '2026-11-13T06:00:00.000Z' }], running: [GRANT], asks: [], inbox: [ASK], children: [{ userId: 5, name: 'Mia', devices: [{ peerId: 30, name: 'Mias Tablet' }], running: [] }] };
 
   it('status.pages: missing or null is "not offered"; only known fields and clean names', () => {
@@ -537,6 +537,8 @@ describe('one page for a while (plugin 1.3.0)', () => {
     const p = dns.normalizeStatus(status({ pages: { ...PAGES, mode: 'all', reason: 'x', choices: [{ for: 90 }, ...PAGES.choices], running: [GRANT, { ...GRANT, domain: '<b>' }, { ...GRANT, until: 'x' }, null] } })).pages;
     assert.deepEqual([p.mode, p.reason, p.choices.map((c) => c.for), p.running.length, p.running[0].domain], [null, null, [15, 60, 'morning'], 1, 'shop.example']);
     assert.deepEqual([p.inbox[0].name, p.inbox[0].device.name, p.children[0].devices[0].peerId], ['Mia', 'Mias Tablet', 30]);
+    const inbox = (o) => dns.normalizeStatus(status({ pages: { ...PAGES, inbox: [{ ...ASK, ...o }] } })).pages.inbox[0];
+    assert.deepEqual([inbox({}).can, inbox({ danger: true }).can, inbox({ danger: true }).danger, inbox({ can: 'wait' }).can, inbox({ can: undefined }).can, inbox({ can: 'x' }).can], ['allow', 'no', true, 'wait', 'no', 'no'], 'only an explicit allow offers it');
     assert.equal(dns.normalizeStatus(status({ may: { ...MAY, pause: false, reason: 'children' } })).may.reason, 'children');
   });
 
