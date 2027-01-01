@@ -40,6 +40,15 @@ function admin(...args) {
   return lines(r.stdout);
 }
 
+/** The same without holding up this process: for orders the service asks a server in this process about. */
+const adminAsync = (...args) => new Promise((resolve, reject) => {
+  const c = spawn(probe, args, { stdio: ['ignore', 'pipe', 'inherit'] });
+  let out = '';
+  c.stdout.on('data', (d) => { out += d; });
+  c.on('error', reject);
+  c.on('close', (code) => (code === 0 ? resolve(lines(out)) : reject(new Error(`${code}`))));
+});
+
 /** As the ordinary account, in the same session: → what it says. */
 const asPerson = (...args) => as(PERSON, args);
 function as(name, args) {
@@ -190,26 +199,26 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     try {
       await again();
       assert.deepEqual(one(await asPerson('ask', setup(at(good), 'a'))), refused('admin_needed'));
-      assert.deepEqual(one(admin('ask', setup(`http://${HOST}`, 'a'))), refused('invalid'));
-      assert.deepEqual(one(admin('ask', setup(at(bad), 'a'))), refused('certificate'), 'nobody this PC trusts');
-      assert.deepEqual(one(admin('ask', setup(at(good).replace(HOST, '127.0.0.1'), 'a'))), refused('certificate'), 'the name has to match');
+      assert.deepEqual(one(await adminAsync('ask', setup(`http://${HOST}`, 'a'))), refused('invalid'));
+      assert.deepEqual(one(await adminAsync('ask', setup(at(bad), 'a'))), refused('certificate'), 'nobody this PC trusts');
+      assert.deepEqual(one(await adminAsync('ask', setup(at(good).replace(HOST, '127.0.0.1'), 'a'))), refused('certificate'), 'the name has to match');
       assert.deepEqual(srv.asked, [], 'the key has gone nowhere');
       // what is no answer: refused, led elsewhere, without an end
       srv.answer = (req, res) => { res.writeHead(401); res.end(); };
-      assert.deepEqual(one(admin('ask', setup(at(good), 'a'))), refused('refused'));
+      assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('refused'));
       srv.answer = (req, res) => { res.writeHead(302, { location: `${at(good)}/elsewhere` }); res.end(); };
-      assert.deepEqual(one(admin('ask', setup(at(good), 'a'))), refused('unreachable'));
+      assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('unreachable'));
       assert.ok(!srv.asked.some((a) => a.url === '/elsewhere'));
       srv.answer = (req, res) => { res.writeHead(200); const t = setInterval(() => res.write(Buffer.alloc(65536, 32)), 1); res.on('close', () => clearInterval(t)); };
-      assert.deepEqual(one(admin('ask', setup(at(good), 'a'))), refused('unreachable'));
+      assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), refused('unreachable'));
       srv.answer = null;
-      assert.deepEqual(admin('ask', order('status'))[1].vpn, { state: 'not_set_up' });
+      assert.deepEqual((await adminAsync('ask', order('status')))[1].vpn, { state: 'not_set_up' });
 
       // a broken file waits for an administrator, and then goes beside
       await again('{"server":');
       assert.deepEqual(one(await asPerson('ask', order('look'))), refused('store'));
       srv.asked = [];
-      assert.deepEqual(one(admin('ask', setup(at(good), 'a'))), ok);
+      assert.deepEqual(one(await adminAsync('ask', setup(at(good), 'a'))), ok);
       assert.equal(fs.readdirSync(FOLDER).filter((n) => n.startsWith('state.broken-')).length, 1);
       assert.deepEqual(srv.asked.map((a) => [a.method, a.url, a.headers['x-api-token'], a.headers['x-machine-fingerprint']]),
         ['/api/v1/client/config', '/api/v1/client/policy'].map((u) => ['GET', u, key('a'), getMachineFingerprint()]), 'the same mark of the PC as the app');
@@ -217,7 +226,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.deepEqual([now.vpn, now.rules], [{ state: 'ready' }, { always_on: false, kill_switch: true, admin_only: false }]);
       assert.ok(!JSON.stringify(now).includes(HOST), 'not where it asks');
       assert.deepEqual(await asPerson('meddle', FOLDER), [Array(6).fill(5)]);
-      assert.deepEqual(one(admin('ask', order('connect'))), refused('no_tunnel'));
+      assert.deepEqual(one(await adminAsync('ask', order('connect'))), refused('no_tunnel'));
 
       // an ordinary account: a new key of the same device, and a look
       assert.deepEqual(one(await asPerson('ask', order('renew', { key: key('b') }))), ok);
@@ -229,7 +238,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       Object.assign(srv, { n: 7, policy: { killSwitch: 'user', autoConnect: 'always_on' } });
       assert.deepEqual(one(await asPerson('ask', order('look'))), ok);
       assert.match(stored().config, /10\.8\.0\.7/);
-      assert.deepEqual(one(admin('ask', order('disconnect'))), refused('policy'));
+      assert.deepEqual(one(await adminAsync('ask', order('disconnect'))), refused('policy'));
 
       // a start: known at once, then it asks by itself; the server away changes nothing
       srv.asked = [];
@@ -240,7 +249,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       good.close();
       good.closeAllConnections();
       assert.deepEqual(one(await asPerson('ask', order('look'))), refused('unreachable'));
-      const [, gone] = admin('ask', order('status'));
+      const [, gone] = await adminAsync('ask', order('status'));
       assert.deepEqual([gone.vpn, gone.rules.always_on], [{ state: 'ready', problem: 'unreachable' }, true]);
 
       // a server that does not answer does not hold up the state or the end
@@ -248,7 +257,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       await new Promise((r) => { mute.listen(0, '127.0.0.1', r); });
       const waiting = spawn(probe, ['ask', setup(at(mute), 'd')], { stdio: 'ignore' });
       await sleep(1500);
-      assert.equal(admin('ask', order('status'))[1].ok, true);
+      assert.equal((await adminAsync('ask', order('status')))[1].ok, true);
       const began = Date.now();
       await stop();
       assert.ok(Date.now() - began < 8000, `${Date.now() - began} ms`);
