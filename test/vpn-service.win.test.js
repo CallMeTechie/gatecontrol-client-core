@@ -489,9 +489,11 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       await none();
       assert.equal(await app.take('tunnel'), 'app');
 
-      // handed over; breaking off changes nothing
+      // handed over; breaking off changes nothing, nor does it work with something of the app still up
+      await assert.rejects(app.handOver(async () => {}), { reason: 'left' });
       await assert.rejects(app.handOver(async () => { throw new Error('x'); }), /x/);
       assert.deepEqual([app.value(), await one('connect')], ['app', refused('app')]);
+      app.leave('tunnel');
       assert.equal(await app.handOver(async () => {}), 'app');
       assert.equal((await one('connect')).ok, true);
       assert.equal((await wait((v) => v.blocked)).leads, undefined);

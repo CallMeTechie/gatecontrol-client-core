@@ -180,10 +180,12 @@ pub enum News<'a> {
     Answered(&'a Answered),
     /// Das Verbinden ist wieder einmal gelungen: Eine ausgesetzte Sperre gilt wieder
     Resumed,
-    /// Die App führt jetzt. Ob wieder verbunden wird, sagt sie, wenn sie das VPN dem Dienst noch einmal gibt
+    /// Die App führt jetzt. Gibt sie das VPN dem Dienst noch einmal, gilt sofort wieder, was vorgeschrieben ist; ob sonst verbunden
+    /// wird, sagt sie dann
     Yielded,
 }
-pub type OnNews = Box<dyn Fn(News) + Send + Sync>;
+/// Das Zweite ist `want`: was von jetzt an gewünscht ist
+pub type OnNews = Box<dyn Fn(News, &dyn Fn(Option<Arc<Conf>>, Option<bool>)) + Send + Sync>;
 
 pub struct Tunnel<N> {
     net: Arc<N>,
@@ -451,12 +453,20 @@ impl<N: Net> Tunnel<N> {
         shut.again = !self.open(shut) || !self.net.hand_back();
         if !shut.again {
             shut.led = Some(false);
-            (self.on_news)(News::Yielded);
-            let mut w = lock(&self.wish.0);
-            (w.yields, w.conf, w.block) = (false, None, Some(false));
-            w.n += 1;
+            {
+                let mut w = lock(&self.wish.0);
+                (w.yields, w.conf, w.block) = (false, None, Some(false));
+                w.n += 1;
+            }
+            self.tell_on(News::Yielded);
         }
         false
+    }
+
+    fn tell_on(&self, news: News) {
+        (self.on_news)(news, &|c, block| {
+            self.want(c, block);
+        });
     }
 
     /// Die Sperre aufheben, ohne dass etwas anderes steht
@@ -511,14 +521,14 @@ impl<N: Net> Tunnel<N> {
         now.handshake = (handshake, at);
         now.waits = None;
         if std::mem::take(&mut lock(&self.wish.0).suspended) {
-            (self.on_news)(News::Resumed);
+            self.tell_on(News::Resumed);
         }
         now.next.clear();
         if let Host::Name(name) = &c.endpoint.0 {
             let good = (name.clone(), to.ip());
             let mut a = lock(&self.answered);
             if a.as_ref() != Some(&good) {
-                (self.on_news)(News::Answered(&good));
+                self.tell_on(News::Answered(&good));
                 *a = Some(good);
             }
         }
@@ -712,7 +722,7 @@ mod tests {
             let t = Tunnel::new(
                 net,
                 Arc::default(),
-                Box::new(move |n| match n {
+                Box::new(move |n, _| match n {
                     News::Answered(a) => lock(&k).push(a.clone()),
                     News::Resumed => lock(&k).push(("resumed".into(), ip("0.0.0.0"))),
                     News::Yielded => lock(&k).push(("yielded".into(), ip("0.0.0.0"))),
