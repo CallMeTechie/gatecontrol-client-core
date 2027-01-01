@@ -174,7 +174,7 @@ const G = require('../utils/drive-guard');
 const { pdfText, isPdf } = require('../utils/pdf-text');
 const { shot: readShot, isMediaName } = require('../utils/taken-at');
 const { safeFileName } = require('../utils/messenger');
-const { unsafeToOpen, openForeign, stripHidden, markInternet, markedStream, writeMarked } = require('../utils/foreign-file');
+const { unsafeToOpen, openForeign, stripHidden, markInternet, markedStream, closed, writeMarked } = require('../utils/foreign-file');
 const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
@@ -1352,7 +1352,7 @@ class DriveService extends EventEmitter {
         try {
           const r = await this.api.downloadZip(z.url, out, { onProgress: (got, total) => this._set(row.id, { sent: got, ...(total ? { total } : {}) }, { progress: true }) });
           bytes = r.bytes;
-        } catch (err) { out.destroy(); throw err; }
+        } finally { await closed(out); }
         await fs.promises.rm(res.filePath, { force: true });
         await fs.promises.rename(part, res.filePath);
       } catch (err) {

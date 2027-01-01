@@ -108,7 +108,7 @@ const drive = require('../utils/drive');
 const OV = require('../utils/drive-overview');
 const HC = require('../utils/home-cache');
 const { fetchLan } = require('./home-cache');
-const { markedStream, fileStream } = require('../utils/foreign-file');
+const { markedStream, fileStream, closed } = require('../utils/foreign-file');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -688,9 +688,8 @@ class DriveApi {
     try {
       const r = await this.download(c.mediaId, out, opts);
       return { ...r, via: 'server' };
-    } catch (err) {
-      out.destroy();
-      throw err;
+    } finally {
+      await closed(out); // the caller renames or removes the file
     }
   }
 

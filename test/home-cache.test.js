@@ -253,6 +253,30 @@ describe('home cache: Drive content', () => {
     assert.equal(mediaHits(srv).length, 0);
   });
 
+  it('the file is closed when downloadTo is done, also after a refusal', async () => {
+    const { srv, api } = await driveSetup();
+    const c = await api.content(12);
+    const open = fs.promises.open;
+    let still = 0; // files open; closing one takes a moment, as with a virus scanner
+    fs.promises.open = async (...a) => {
+      const h = await open(...a);
+      const close = h.close.bind(h);
+      still++;
+      h.close = async () => { await new Promise((r) => setTimeout(r, 40)); await close(); still--; };
+      return h;
+    };
+    try {
+      const file = path.join(tmpDir('hc-'), 'b.pdf');
+      for (const mark of [false, true]) {
+        await api.downloadTo(c, file, { mark });
+        assert.equal(still, 0, `mark ${mark}`);
+      }
+      srv.state.media.clear();
+      await assert.rejects(api.downloadTo(c, file));
+      assert.equal(still, 0, 'refused');
+    } finally { fs.promises.open = open; }
+  });
+
   it('a full disk while it is written: disk_full, not „no connection“', { skip: !fs.existsSync('/dev/full') && 'no /dev/full here' }, async () => {
     const { api } = await driveSetup();
     await assert.rejects(api.downloadTo(await api.content(12), '/dev/full'), (e) => e.code === 'disk_full');

@@ -13,6 +13,7 @@
  *   markedStream(file)         the same as a writable stream
  *   fileStream(file)           a writable stream without the mark. All of them open the file first: what does not open rejects
  *                              here, instead of an 'error' on a stream nobody listens to yet
+ *   closed(stream)             ends such a stream and waits until its file is closed: Windows renames and removes no open file
  *   writeMarked(file, data)    the same in one go
  *   markInternet(file)         a file that is already there
  *
@@ -157,9 +158,15 @@ async function fileStream(file, flags = 'w') {
   return (await fs.promises.open(file, flags)).createWriteStream();
 }
 
+/** @param {import('stream').Writable} stream - written completely, or given up */
+function closed(stream) {
+  if (stream.closed) return Promise.resolve();
+  return new Promise((r) => { stream.once('close', r).on('error', () => {}).destroy(); });
+}
+
 async function writeMarked(file, data) {
   const h = await openMarked(file);
   try { await h.writeFile(data); } finally { await h.close(); }
 }
 
-module.exports = { stripHidden, visibleName, shorten, unsafeToOpen, openForeign, openFolder, endingOf, UNSAFE_EXT, markInternet, openMarked, markedStream, fileStream, writeMarked, ZONE, host };
+module.exports = { stripHidden, visibleName, shorten, unsafeToOpen, openForeign, openFolder, endingOf, UNSAFE_EXT, markInternet, openMarked, markedStream, fileStream, closed, writeMarked, ZONE, host };

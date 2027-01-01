@@ -29,7 +29,7 @@ const https = require('https');
 const { Transform } = require('stream');
 const { pipeline } = require('stream/promises');
 const HC = require('../utils/home-cache');
-const { markedStream, fileStream } = require('../utils/foreign-file');
+const { markedStream, fileStream, closed } = require('../utils/foreign-file');
 
 const CONNECT_TIMEOUT_MS = 4000;
 const IDLE_TIMEOUT_MS = 30000;
@@ -159,13 +159,14 @@ async function fetchLan(lan, file, { size = null, maxBytes = Number.MAX_SAFE_INT
     });
     const slow = typeof throttle === 'function' ? throttle() : null;
     await (slow ? pipeline(res, slow, tap, out) : pipeline(res, tap, out));
+    await closed(out);
     if (Number.isSafeInteger(size) && got !== size) throw new HomeCacheError('wrong size', 'size_mismatch');
     const sha256 = hash.digest('hex');
     if (sha256 !== lan.sha256) throw new HomeCacheError('content does not match', 'sha256_mismatch');
     return { bytes: got, sha256 };
   } catch (err) {
     if (res && !res.destroyed) res.destroy();
-    if (out && !out.closed) await new Promise((r) => { out.once('close', r).on('error', () => {}).destroy(); });
+    if (out) await closed(out);
     await fs.promises.rm(file, { force: true }).catch(() => {});
     throw toError(err);
   } finally {

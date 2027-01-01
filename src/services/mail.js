@@ -108,7 +108,7 @@ const mail = require('../utils/mail');
 const SC = require('../utils/scan');
 const { startCodeListener } = require('./mail-loopback');
 const { safeFileName } = require('../utils/messenger');
-const { unsafeToOpen, openForeign, markInternet, markedStream } = require('../utils/foreign-file');
+const { unsafeToOpen, openForeign, markInternet, markedStream, closed } = require('../utils/foreign-file');
 const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
@@ -745,10 +745,11 @@ class MailService extends EventEmitter {
     const out = await markedStream(part);
     try {
       await this.api.download(media.mediaId, out);
+      await closed(out);
       await fs.promises.rm(file, { force: true });
       await fs.promises.rename(part, file);
     } catch (err) {
-      out.destroy();
+      await closed(out);
       await fs.promises.rm(part, { force: true }).catch(() => {});
       throw err;
     }

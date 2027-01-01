@@ -70,7 +70,7 @@ const Shop = require('../utils/notes-shopping');
 const Ev = require('../utils/notes-events');
 const { guessMime } = require('../utils/gatedrop');
 const { safeFileName } = require('../utils/messenger');
-const { unsafeToOpen, visibleName, openForeign, markInternet, markedStream, fileStream } = require('../utils/foreign-file');
+const { unsafeToOpen, visibleName, openForeign, markInternet, markedStream, fileStream, closed } = require('../utils/foreign-file');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 
@@ -1266,7 +1266,7 @@ class NotesService extends EventEmitter {
     const part = `${dest}.${crypto.randomBytes(4).toString('hex')}.part`;
     const enc = `${part}.gcv`;
     const load = async (out) => {
-      try { await this.api.streamMedia(a.url, out); } finally { out.destroy(); }
+      try { await this.api.streamMedia(a.url, out); } finally { await closed(out); }
     };
     try {
       if (vid) {
