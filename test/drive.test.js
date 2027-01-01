@@ -477,7 +477,7 @@ describe('DriveService', () => {
       await reset;
       if (answer !== undefined) {
         await until(() => asks.length);
-        assert.deepEqual([asks, svc.unsent(), dropped, ups], [[{ count: 2, was: 'Marc', now: srv.state.meName || 'Marc', why: srv.state.meName ? 'name' : 'installation' }], 2, [], 1]);
+        assert.deepEqual([asks, svc.unsent(), dropped, ups], [[{ count: 2, was: 'Marc', now: srv.state.meName || 'Marc', why: srv.state.meName ? 'name' : srv.state.meId ? 'number' : 'installation' }], 2, [], 1]);
         await svc.answerHeld(answer);
       }
       const states = () => q.queued.map((id) => svc.transfers().find((t) => t.id === id).state);
@@ -518,6 +518,23 @@ describe('DriveService', () => {
     assert.deepEqual([svc.transfers().every((t) => t.state === 'done'), dropped], [true, []]);
     const at = (n) => [...srv.state.nodes.values()].find((x) => x.name === n);
     assert.deepEqual(['eins.txt', 'zwei.txt', 'drei.txt'].map((n) => at(n).parentId), [10, 1, at('tief').id]);
+  });
+
+  it('the answer about a place for the access of before changes nothing for the one of now', async () => {
+    const { svc } = await setup();
+    const answers = [];
+    svc.api.placeOf = () => new Promise((yes, no) => { answers.push({ yes, no }); });
+    const before = svc._notePlace(10);
+    svc._places.clear();
+    svc._placing.clear();
+    const now = svc._notePlace(10);
+    await until(() => answers.length === 2);
+    answers[1].yes({ name: 'Neu', areaId: 'mine:2', area: null });
+    await now;
+    answers[0].no(new Error('late'));
+    await before;
+    assert.equal(svc._places.get(10).name, 'Neu');
+    assert.equal(svc._placing.size, 0);
   });
 
   it('files on their way at a change to another server: told at once', async () => {

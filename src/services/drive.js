@@ -459,6 +459,7 @@ class DriveService extends EventEmitter {
     this._held = held.length ? { jobs: held, asked: false } : null;
     this._person = null;
     this._places.clear();
+    this._placing.clear();
     const server = serverKey(this._scopeNow());
     if (server && this._held && held.some((job) => job.owner.server !== server)) this._dropHeld((job) => job.owner.server !== server);
     for (const w of this._walks.values()) w.cancelled = true;
@@ -2595,8 +2596,11 @@ class DriveService extends EventEmitter {
     if (this._places.has(folderId)) return this._placing.get(folderId); // also one that is being asked for
     if (this._places.size > 20000) this._places.clear();
     this._places.set(folderId, null);
-    const places = this._places;
-    const asked = accountJob(this.api, () => this.api.placeOf(folderId), { anew: true }).then((p) => { if (places.has(folderId)) places.set(folderId, p); }, () => { places.delete(folderId); }).finally(() => { if (this._placing.get(folderId) === asked) this._placing.delete(folderId); });
+    // an answer for the access of before neither sets nor removes what the one of now has noted
+    const mine = () => this._placing.get(folderId) === asked;
+    const asked = accountJob(this.api, () => this.api.placeOf(folderId), { anew: true })
+      .then((p) => { if (mine()) this._places.set(folderId, p); }, () => { if (mine()) this._places.delete(folderId); })
+      .finally(() => { if (mine()) this._placing.delete(folderId); });
     this._placing.set(folderId, asked);
     return asked;
   }

@@ -443,7 +443,7 @@ describe('whose something is', () => {
       [{ installation: B, name: 'Anna' }, 'unsure', { installation: A }], [{ installation: B, user: 3, name: 'Anna' }, 'server', { installation: A }], [{ installation: A, user: 3, name: 'Anna' }, 'person', { installation: A }],
       [{ installation: A, user: 3 }, 'unsure', { installation: A }], [{ installation: B, user: 3 }, 'unsure', { installation: A }], [{ name: '' }, 'unsure', { name: '' }],
     ]) assert.equal(whose({ ...was, ...before }, { ...was, ...now }), expected, JSON.stringify([before, now]));
-    assert.deepEqual([[null, was], [was, { ...was, name: 'Anna' }], [was, { ...was, installation: B }], [was, { ...was, name: '' }]].map((x) => whyUnsure(...x)), ['unknown', 'name', 'installation', 'unknown']);
+    assert.deepEqual([[null, was], [was, { ...was, name: 'Anna' }], [was, { ...was, installation: B }], [was, { ...was, user: 3 }], [was, { ...was, name: '' }]].map((x) => whyUnsure(...x)), ['unknown', 'name', 'installation', 'number', 'unknown']);
     assert.deepEqual([whose(null, was), whose(was, null)], ['unsure', 'unsure']);
     assert.deepEqual(storedOwner(JSON.parse(JSON.stringify(was))), was);
     assert.deepEqual([storedOwner(null), storedOwner({ ...was, user: 0 }), storedOwner({ ...was, server: 'x' })], [null, null, null]);

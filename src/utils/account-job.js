@@ -125,10 +125,11 @@ function whose(was, now) {
   return named ? 'same' : 'unsure';
 }
 
-/** Why it is 'unsure': 'installation' (the server was set up anew or restored), 'name' (another one) or 'unknown'. */
+/** Why it is 'unsure': 'installation' (the server was set up anew or restored), 'name' (another one), 'number' (the same name, another number) or 'unknown'. */
 function whyUnsure(was, now) {
   if (!was || !now || !was.name || !now.name) return 'unknown';
-  return was.name === now.name ? 'installation' : 'name';
+  if (was.name !== now.name) return 'name';
+  return was.user === now.user ? 'installation' : 'number';
 }
 
 module.exports = { accountJob, accountChanged, sharedCheck, serverKey, ownerOf, storedOwner, whose, whyUnsure, INSTALLATION_RE, jobOf };

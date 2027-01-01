@@ -1296,7 +1296,7 @@ describe('DriveSync: control', () => {
       await t.sync.resetForNewServer();
       t.sync.syncAll({ full: true });
       await t.sync.idle();
-      assert.deepEqual([t.view().reason, t.view().why, t.view().canContinue, t.writes()], ['unsure', 'installation', true, n]);
+      assert.deepEqual([t.view().reason, t.view().why, t.view().canContinue, t.writes()], ['unsure', 'number', true, n]);
       const target = t.srv.state.nodes.get(t.sync._folder(t.folder.id).target.nodeId);
       const { name } = target;
       target.name = 'Anderes';
