@@ -10,10 +10,11 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { personDir } = require('../src/utils/admin-dir');
+const { powershellEnv, systemExe } = require('../src/utils/windows-paths');
 const { removeTree } = require('../src/utils/remove-tree');
 
 const skip = process.platform !== 'win32' ? 'Windows only' : process.env.GC_PERSON_REAL !== '1' ? 'set GC_PERSON_REAL=1 (makes two accounts)' : false;
-const ps = (script, env = {}) => execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; ${script}`], { encoding: 'utf8', env: { ...process.env, ...env } }).trim();
+const ps = (script, env = {}) => execFileSync(systemExe('powershell'), ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; ${script}`], { encoding: 'utf8', env: powershellEnv(env) }).trim();
 
 it('the person reads and opens a copy, and cannot change, add or exchange anything; somebody else gets nothing', { skip }, () => {
   const id = crypto.randomBytes(3).toString('hex');
