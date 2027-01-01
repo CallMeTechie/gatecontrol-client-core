@@ -63,6 +63,10 @@ const { MessengerError: MailError } = MessengerApi;
 
 const JSON_TIMEOUT_MS = 25000;
 const BULK_TIMEOUT_MS = 60000;      // a part of 500 mails: the plugin moves them on the mail server first
+const JOB_MIN_MS = 500;             // a job's state: asked again after this …
+const JOB_MAX_MS = 2000;            // … up to this
+const JOB_LOST_MS = 90000;          // no answer to it for this long: given up
+const JOB_STILL_MS = 10 * 60000;    // … nor when nothing of it has changed for this long
 const ACCOUNT_TIMEOUT_MS = 90000;   // adding an account: the server logs in to IMAP and SMTP first
 const AI_PAUSE_MS = 1000;
 const AI_MISSED_MAX = 3;
@@ -109,11 +113,12 @@ class MailApi {
    * @param {() => string} [opts.getLang] - 'de' | 'en' for the plugin's texts
    * @param {(ms: number) => Promise<void>} [opts.sleep]
    */
-  constructor({ apiClient, log, http = null, getLang = null, sleep = null } = {}) {
+  constructor({ apiClient, log, http = null, getLang = null, sleep = null, now = Date.now } = {}) {
     this.log = log || noopLog();
     this.http = http || new MessengerApi({ apiClient, log: this.log });
     this.getLang = typeof getLang === 'function' ? getLang : () => null;
     this._sleep = typeof sleep === 'function' ? sleep : (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+    this.now = now;
     this.media = new GateDropApi({
       http: this.http, log: this.log, sleep,
       mediaPath: mail.MEDIA_PATH, maxFileBytes: mail.MAX_UPLOAD_BYTES, label: 'Mail',
@@ -297,8 +302,19 @@ class MailApi {
    * through does not undo those: the answer then carries `partial { code, ids }` (the ids not done); the first
    * part refused throws.
    */
-  async _bulk(p, ids, extra = {}, { threads = false } = {}) {
+  async _bulk(p, ids, extra = {}, { threads = false, jobs = false, onProgress = null } = {}) {
     const list = this._bulkIds(ids);
+    if (jobs) {
+      const body = { ids: list, ...extra, job: true };
+      if (threads === true) body.threads = true;
+      const a = await this._job(await this.api('POST', `messages/${p}`, { body, timeout: BULK_TIMEOUT_MS }), onProgress);
+      const r = mail.mergeBulk([mail.normalizeBulk(a)]);
+      const partial = mail.normalizePartial(a.partial);
+      if (partial) r.partial = partial;
+      // the state got lost on the way: what is not known to be done counts as not done
+      if (a.lost) { const done = new Set(r.ids || []); const rest = list.filter((id) => !done.has(id)); if (rest.length) r.partial = { code: a.lost, ids: [...new Set([...(partial ? partial.ids : []), ...rest])] }; }
+      return r;
+    }
     const parts = [];
     const todo = mail.chunks(list);
     for (let i = 0; i < todo.length; i += 1) {
@@ -316,26 +332,66 @@ class MailApi {
     return mail.mergeBulk(parts);
   }
 
-  async flags(ids, { unread, flagged, threads } = {}) {
+  /**
+   * The answer `a` of a change as a job (Mail 1.23 `jobs`) until the job has ended: asked again every second or so, `onProgress`
+   * with { total, done, failed, ids (done so far) }. Only an answer about this very job counts, anything else (a Wi-Fi's sign-in
+   * page) is like none; short interruptions do not matter. Given up, with the last answer and `lost` (the code): no answer for
+   * JOB_LOST_MS, the plugin does not know the job any more (it was restarted), a refusal that will not pass (signed out), or the
+   * job has not moved for JOB_STILL_MS. Another server meanwhile: the error, nothing of the old one is told.
+   */
+  async _job(a, onProgress) {
+    let last = a && typeof a === 'object' ? a : {};
+    const first = mail.normalizeJob(last.job);
+    let since = null;
+    let moved = this.now();
+    for (let wait = JOB_MIN_MS; ; wait = Math.min(JOB_MAX_MS, wait * 1.5)) {
+      const job = mail.normalizeJob(last.job);
+      if (job && onProgress) onProgress({ total: job.total, done: job.done, failed: job.failed, ids: (mail.normalizeBulk(last).ids || []) });
+      if (!job || !job.running) return last;
+      const lost = (code) => ({ ...last, job: undefined, lost: code });
+      if (this.now() - moved > JOB_STILL_MS) return lost('timeout');
+      await this._sleep(wait);
+      let code = 'bad_response';
+      try {
+        const next = await this.api('GET', `messages/jobs/${job.id}`, { timeout: JSON_TIMEOUT_MS });
+        const n = mail.normalizeJob(next && next.job);
+        if (n && n.id === first.id) {
+          if (n.done !== job.done || n.failed !== job.failed) moved = this.now();
+          last = next;
+          since = null;
+          continue;
+        }
+      } catch (err) {
+        if (err.code === 'server_changed') throw err;
+        if (err.code === 'not_found') return lost('interrupted');
+        if (!err.transient) return lost(err.code || 'error');
+        code = err.code || 'network';
+      }
+      since = since === null ? this.now() : since;
+      if (this.now() - since > JOB_LOST_MS) return lost(code);
+    }
+  }
+
+  async flags(ids, { unread, flagged, threads, jobs, onProgress } = {}) {
     const body = {};
     if (typeof unread === 'boolean') body.unread = unread;
     if (typeof flagged === 'boolean') body.flagged = flagged;
     if (body.unread === undefined && body.flagged === undefined) throw new MailError('nothing to change', { code: 'invalid' });
-    return this._bulk('flags', ids, body, { threads });
+    return this._bulk('flags', ids, body, { threads, jobs, onProgress });
   }
 
-  async move(ids, folderId, { threads } = {}) { return this._bulk('move', ids, { folderId: this._id(folderId) }, { threads }); }
+  async move(ids, folderId, o = {}) { return this._bulk('move', ids, { folderId: this._id(folderId) }, o); }
 
   /** POST messages/copy (Mail 1.13 `copy`): into a folder of the same account. */
-  async copy(ids, folderId, { threads } = {}) { return this._bulk('copy', ids, { folderId: this._id(folderId) }, { threads }); }
+  async copy(ids, folderId, o = {}) { return this._bulk('copy', ids, { folderId: this._id(folderId) }, o); }
 
   /**
    * POST messages/archive | delete | junk { ids }. `purge` (delete, Mail 1.20.4 `purge`): true — these were chosen in the
    * trash, they go for good (nothing outside it is touched); false — into the trash, never for good.
    */
-  async act(action, ids, { threads, purge } = {}) {
+  async act(action, ids, { threads, purge, jobs, onProgress } = {}) {
     if (!['archive', 'delete', 'junk'].includes(action)) throw new MailError('invalid action', { code: 'invalid' });
-    return this._bulk(action, ids, action === 'delete' && typeof purge === 'boolean' ? { purge } : {}, { threads });
+    return this._bulk(action, ids, action === 'delete' && typeof purge === 'boolean' ? { purge } : {}, { threads, jobs, onProgress });
   }
 
   async setTab(ids, tab, { threads } = {}) {
@@ -344,10 +400,13 @@ class MailApi {
   }
 
   /** POST messages/undo { token } (Mail 1.13 `undo`) → { kind, restored, failed, items }. */
-  async undo(token) {
+  async undo(token, { jobs = false, onProgress = null } = {}) {
     const list = mail.undoTokens(token);
     if (!list || list.length !== 1) throw new MailError('invalid token', { code: 'invalid' });
-    return mail.normalizeUndone(await this.api('POST', 'messages/undo', { body: { token: list[0] }, timeout: BULK_TIMEOUT_MS }));
+    if (!jobs) return mail.normalizeUndone(await this.api('POST', 'messages/undo', { body: { token: list[0] }, timeout: BULK_TIMEOUT_MS }));
+    const a = await this._job(await this.api('POST', 'messages/undo', { body: { token: list[0], job: true }, timeout: BULK_TIMEOUT_MS }), onProgress);
+    if (a.lost) throw new MailError('undo interrupted', { code: a.lost });
+    return mail.normalizeUndone(a);
   }
 
   /** GET messages/ids (Mail 1.13 `bulkAll`) → { ids, total, max, truncated }: every mail of a list for "Alle auswählen". */

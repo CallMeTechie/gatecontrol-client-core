@@ -12,18 +12,21 @@
  *   dnsprotect:pause     ({ minutes } | { forever: true } | { extend }) → { ok, snapshot }
  *                        (codes: invalid, not_allowed, forever_not_allowed, too_long, off, not_filtering, no_device, unavailable, …)
  *   dnsprotect:resume    () → { ok, resumed, snapshot }
+ *   dnsprotect:pages-recent  () → { ok, entries }          what was last blocked on this device (kept nowhere)
+ *   dnsprotect:pages-check   ({ domain, peerId? }) → { ok, page }
+ *   dnsprotect:pages-change  ({ op: allow | end | ask | answer, … }) → { ok, stronger, snapshot }
  *   dnsprotect:watch     ({ on }) → { ok }   (the card is on screen: status is asked more often)
  *
  * Event to the main window: dnsprotect:change (snapshot()).
  */
 
-const { REASONS } = require('../utils/dns-protect');
+const { REASONS, PAGE_REASONS } = require('../utils/dns-protect');
 
 const DNS_PROTECT_EVENTS = {
   change: 'dnsprotect:change',
 };
 
-const REFUSALS = [...REASONS, 'admin_target', 'not_yours'];
+const REFUSALS = [...new Set([...REASONS, ...PAGE_REASONS, 'admin_target', 'not_yours', 'ask', 'allow'])];
 
 function fail(err) {
   const reason = err && err.body && REFUSALS.includes(err.body.reason) ? err.body.reason : null;
@@ -53,6 +56,9 @@ function registerDnsProtectHandlers(handle, { dnsProtect: s, getMainWindow, log 
   handle('dnsprotect:refresh', wrap(async () => s.refresh()));
   handle('dnsprotect:pause', wrap(async (a) => s.pause({ minutes: a.minutes, forever: a.forever, extend: a.extend })));
   handle('dnsprotect:resume', wrap(async () => s.resume()));
+  handle('dnsprotect:pages-recent', wrap(async () => s.recentPages()));
+  handle('dnsprotect:pages-check', wrap(async (a) => s.checkPage({ domain: a.domain, peerId: a.peerId })));
+  handle('dnsprotect:pages-change', wrap(async (a) => s.changePage(a.op, { id: a.id, domain: a.domain, peerId: a.peerId, for: a.for, danger: a.danger, allow: a.allow })));
   handle('dnsprotect:watch', wrap(async (a) => { s.watch(a.on === true); return { ok: true }; }));
 
   const send = (channel, payload) => {
