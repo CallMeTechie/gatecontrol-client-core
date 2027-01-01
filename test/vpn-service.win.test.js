@@ -481,8 +481,10 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       // for Windows they belong to the service: without it, or when it does not start by itself, they are not put back at the next
       // start of the PC (FWPM_PROVIDER0.serviceName). That start itself cannot be made here: nobody may stop BFE, not even an administrator.
       spawnSync('netsh', ['wfp', 'show', 'state', `file=${path.join(BIN, 'state.xml')}`]);
-      const providers = fs.readFileSync(path.join(BIN, 'state.xml'), 'latin1').replace(/\0/g, '').split('<item>').filter((x) => /<serviceName>/.test(x));
-      assert.ok(providers.some((x) => /GateControl VPN/.test(x) && /<serviceName>GateControlVpn<\/serviceName>/.test(x)), `${providers.length} providers, none is ours`);
+      const all = fs.readFileSync(path.join(BIN, 'state.xml'), 'latin1').replace(/\0/g, '');
+      const at = all.indexOf('<name>GateControl VPN</name>', all.indexOf('<providers'));
+      const ours = at < 0 ? '(no provider of ours)' : all.slice(at, at + 800);
+      assert.match(ours, /^<name>GateControl VPN<\/name>(?:(?!<name>)[^])*?<serviceName>GateControlVpn<\/serviceName>/);
     } finally {
       console.log(JSON.stringify(admin('rescue')));
       peer.kill();
