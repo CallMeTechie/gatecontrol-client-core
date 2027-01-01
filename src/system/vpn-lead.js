@@ -31,7 +31,8 @@ class VpnLead {
     Object.assign(this, { log, io, waitMs });
     this._folder = folder || (() => {
       if (process.platform !== 'win32') return null;
-      const dir = path.join(programData(), FOLDER);
+      let dir;
+      try { dir = path.join(programData(), FOLDER); } catch { return null; } // where the service would be is not known: as without one
       return fs.existsSync(dir) && onlyAdmins(dir) ? dir : null;
     });
     this._open = open || ((file) => fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_CREAT | ALONE));
