@@ -273,7 +273,7 @@ class DriveSync extends EventEmitter {
       const fresh = !!f && !f.lastSyncAt;
       this._rt.set(id, {
         state: fresh ? 'syncing' : 'idle', reason: fresh ? 'queued' : null, dirty: true, total: 0, done: 0, current: null, failed: 0, failure: null, blocked: 0, blockedName: null,
-        confirm: null, allowDeletes: false, restore: false, files: null, bytes: null, skipped: 0, named: [], pendingDeletes: 0, pendingUntil: null,
+        confirm: null, allowDeletes: false, restore: false, files: null, bytes: null, skipped: 0, named: [], apart: [], pendingDeletes: 0, pendingUntil: null,
         conflicts: 0, watching: false, suspect: null, allowSuspect: false, undo: false, held: 0, timeTravel: 0,
       });
     }
@@ -407,6 +407,8 @@ class DriveSync extends EventEmitter {
       // what is left out; of these the ones whose name does not go on the other side (the first few)
       skipped: rt.skipped,
       skippedNames: { count: rt.named.length, names: rt.named.slice(0, 5) },
+      // both sides had them until one of them gave them a name the other does not take: { pc, drive } (the names now)
+      apart: { count: rt.apart.length, items: rt.apart.slice(0, 5).map((x) => ({ ...x })) },
       pendingDeletes: rt.pendingDeletes,
       // the first time one of them goes into Drive's trash (ms) or null
       pendingUntil: rt.pendingUntil,
@@ -1233,6 +1235,7 @@ class DriveSync extends EventEmitter {
     const unsure = [];      // here, but not looked at: they (and what is below) stay as they are on both sides
     const failed = [];      // … those of them that could not be read (no links)
     const named = new Map(); // left out for the name: key → path
+    const here = new Map();  // … key → { dir, abs, size, mtime, id }
     let skipped = 0;
     let bytes = 0;
     let files = 0;
@@ -1250,14 +1253,22 @@ class DriveSync extends EventEmitter {
         if (e.isSymbolicLink()) { unsure.push(S.keyOf(r)); continue; }
         if (e.isDirectory()) {
           const why = S.excluded(r, { dir: true }, settings);
-          if (why) { skipped++; if (why === 'name') named.set(S.keyOf(r), r); continue; }
+          if (why) {
+            skipped++;
+            if (why === 'name') {
+              named.set(S.keyOf(r), r);
+              const d = await this._stat(path.join(abs, e.name));
+              here.set(S.keyOf(r), { dir: true, name: e.name, abs: path.join(abs, e.name), id: d ? d.ino : 0 });
+            }
+            continue;
+          }
           out.set(S.keyOf(r), { path: r, dir: true, size: 0, mtime: 0 });
           await walk(path.join(abs, e.name), r);
         } else if (e.isFile()) {
           let s;
           try { s = await fs.promises.stat(path.join(abs, e.name)); } catch { unsure.push(S.keyOf(r)); failed.push(S.keyOf(r)); rt.dirty = true; continue; }
           const why = S.excluded(r, { dir: false, size: s.size }, settings) || (s.size === 0 && !ctx.emptyOk ? 'empty' : null);
-          if (why) { left.add(S.keyOf(r)); if (why !== 'temp') skipped++; if (why === 'name') named.set(S.keyOf(r), r); continue; }
+          if (why) { left.add(S.keyOf(r)); if (why !== 'temp') skipped++; if (why === 'name') { named.set(S.keyOf(r), r); here.set(S.keyOf(r), { dir: false, name: e.name, size: s.size, mtime: Math.floor(s.mtimeMs), id: s.ino }); } continue; }
           files++;
           bytes += s.size;
           out.set(S.keyOf(r), { path: r, dir: false, size: s.size, mtime: Math.floor(s.mtimeMs) });
@@ -1265,6 +1276,7 @@ class DriveSync extends EventEmitter {
       }
     };
     await walk(root, '');
+    await this._findApart(ctx, out, here);
     await this._stillThere(ctx);
     rt.skipped = skipped;
     rt.files = files;
@@ -1334,7 +1346,9 @@ class DriveSync extends EventEmitter {
     this._holdUnseen(ctx, local, all, unread);
     const back = new Set();
     for (const [k, o] of Object.entries(st.owed)) if (o.undo) { back.add(k); back.add(S.keyOf(o.pc)); }
-    const out = (k) => unread.left.has(k) || back.has(k) || unread.unsure.some((u) => S.under(k, u));
+    const parted = Object.keys(st.parted).filter((k) => all.has(k) && !local.has(k));
+    const apart = parted.map((k) => ({ pc: st.parted[k].name, drive: S.baseName(st.base[k].path) }));
+    const out = (k) => unread.left.has(k) || back.has(k) || parted.some((u) => S.under(k, u)) || unread.unsure.some((u) => S.under(k, u));
     const big = new Set(); // in Drive, but left out now
     const named = new Map(unread.named);
     let more = 0;
@@ -1351,7 +1365,11 @@ class DriveSync extends EventEmitter {
         if (r.dir) outDirs.add(k);
         if (sync && st.base[k]) big.add(k);
         // it has such a name only since it was renamed in Drive: the PC keeps it under the old one
-        if (sync && was.has(r.nodeId) && !all.has(was.get(r.nodeId))) big.add(was.get(r.nodeId));
+        if (sync && was.has(r.nodeId) && !all.has(was.get(r.nodeId))) {
+          const old = was.get(r.nodeId);
+          big.add(old);
+          if (!above && local.has(old)) apart.push({ pc: S.baseName(local.get(old).path), drive: S.baseName(r.path) });
+        }
         if (sync && why === 'name' && !named.has(k)) { named.set(k, r.path); more++; }
         continue;
       }
@@ -1359,6 +1377,7 @@ class DriveSync extends EventEmitter {
     }
     ctx.rt.skipped = unread.skipped + more;
     ctx.rt.named = [...named.values()].map((p) => S.baseName(p));
+    ctx.rt.apart = apart;
     const base = {};
     const keep = [...back];
     for (const [k, e] of Object.entries(st.base)) {
@@ -1379,6 +1398,52 @@ class DriveSync extends EventEmitter {
     }
     ctx.rt.held = Object.keys(st.quarantine || {}).length;
     return { base, local: view, remote, keep, owed: Object.keys(st.owed).filter((k) => !st.owed[k].undo) };
+  }
+
+  /**
+   * What the person gave a name on this PC that does not go to Drive: Drive keeps it under the old one. Noted in the state
+   * (`parted`: old key → what it is now) when it is found unchanged, and true as long as it is there, also when it is
+   * changed then. Only what was not there in the run before (`outside`) can be it: a copy of long ago is not.
+   */
+  async _findApart(ctx, local, here) {
+    const { st } = ctx;
+    const next = {};
+    const taken = new Set();
+    const hold = (k, hk) => { next[k] = { key: hk, id: here.get(hk).id, name: here.get(hk).name }; taken.add(hk); };
+    const gone = (k) => !!st.base[k] && !local.has(k);
+    for (const [k, p] of Object.entries(st.parted)) {
+      if (!gone(k)) continue;
+      const hk = here.has(p.key) ? p.key : p.id ? [...here.keys()].find((x) => here.get(x).id === p.id && here.get(x).dir === st.base[k].dir) : null;
+      if (hk) hold(k, hk);
+    }
+    const seen = new Set(st.outside);
+    const fresh = [...here].filter(([hk]) => !seen.has(hk) && !taken.has(hk));
+    if (fresh.length) {
+      const missing = Object.keys(st.base).filter((k) => gone(k) && !next[k]).sort((a, b) => a.length - b.length);
+      const dirs = new Map(); // what is in such a folder, read once
+      for (const k of missing) {
+        if (Object.keys(next).some((x) => S.under(k, x))) continue;
+        const b = st.base[k];
+        const mine = b.dir ? missing.filter((x) => x !== k && S.under(x, k) && !st.base[x].dir) : [];
+        if (b.dir && !mine.length) continue;
+        for (const [hk, h] of fresh) {
+          if (taken.has(hk) || h.dir !== b.dir) continue;
+          if (h.dir && !dirs.has(hk)) dirs.set(hk, await filesIn(h.abs));
+          const same = h.dir
+            ? mine.every((x) => { const s = dirs.get(hk).get(x.slice(k.length + 1)); return s && s.size === st.base[x].size && s.mtime === st.base[x].mtime; })
+            : h.size === b.size && h.mtime === b.mtime;
+          if (same) { hold(k, hk); break; }
+        }
+      }
+    }
+    st.parted = next;
+    st.outside = [...here.keys()].slice(0, 10000);
+  }
+
+  /** A move of a folder takes along what is noted below it. */
+  _moveParted(ctx, fromKey, to) {
+    const at = (k) => (S.under(k, fromKey) ? S.keyOf(to) + k.slice(fromKey.length) : k);
+    ctx.st.parted = Object.fromEntries(Object.entries(ctx.st.parted).map(([k, p]) => [at(k), { ...p, key: at(p.key) }]));
   }
 
   /** What is to come back from Drive is not going to be deleted there: a delete it waits for is called off. */
@@ -2159,6 +2224,7 @@ class DriveSync extends EventEmitter {
       return false;
     }
     ctx.st.base = S.rebase(ctx.st.base, m.fromKey, m.to);
+    this._moveParted(ctx, m.fromKey, m.to);
     return true;
   }
 
@@ -2174,6 +2240,7 @@ class DriveSync extends EventEmitter {
       return false;
     }
     ctx.st.base = S.rebase(ctx.st.base, m.fromKey, m.to);
+    this._moveParted(ctx, m.fromKey, m.to);
     return true;
   }
 
@@ -2235,7 +2302,7 @@ class DriveSync extends EventEmitter {
 }
 
 function freshState(scope) {
-  return { v: 1, scope: scope || null, rootId: null, cursor: null, tree: null, base: {}, pending: {}, quarantine: {}, owed: {}, unseen: [], undo: false, place: null, lastSyncAt: null, reassert: false };
+  return { v: 1, scope: scope || null, rootId: null, cursor: null, tree: null, base: {}, pending: {}, quarantine: {}, owed: {}, unseen: [], parted: {}, outside: [], undo: false, place: null, lastSyncAt: null, reassert: false };
 }
 
 /** Is `k` (or a folder above it) something this PC could not look at in this scan? */
@@ -2275,6 +2342,10 @@ function parseState(raw) {
     st.owed[k] = { path: o.path, pc: o.pc || o.path, dir: o.dir === true, undo: o.undo === true, aside: o.aside || null,
       nodeId: o.nodeId, rev: drive.count(o.rev) || 0, size: drive.count(o.size) || 0, mtime: drive.msOf(o.mtime), sha256: drive.sha256Of(o.sha256) };
   }
+  for (const [k, p] of Object.entries(raw.parted && typeof raw.parted === 'object' ? raw.parted : {})) {
+    if (st.base[k] && p && typeof p.key === 'string' && p.key.length <= 4096) st.parted[k] = { key: p.key, id: Number.isFinite(p.id) ? p.id : 0, name: S.baseName(typeof p.name === 'string' ? p.name.slice(0, 400) : p.key) };
+  }
+  st.outside = (Array.isArray(raw.outside) ? raw.outside : []).filter((k) => typeof k === 'string' && k.length <= 4096).slice(0, 10000);
   st.unseen = (Array.isArray(raw.unseen) ? raw.unseen : []).filter((k) => S.isInside(k)).slice(0, 10000);
   if (!st.rootId) { st.tree = null; st.cursor = null; }
   return st;
@@ -2287,6 +2358,20 @@ async function placeOf(dir) {
     const a = await ask();
     return a && a === await ask() ? a : null;
   } catch { return null; }
+}
+
+/** The files below `dir` → Map 'folder/name' in lower case → { size, mtime }; what cannot be read is missing. */
+async function filesIn(dir, rel = '', out = new Map()) {
+  const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const e of entries) {
+    const r = S.joinRel(rel, e.name);
+    if (e.isDirectory()) await filesIn(path.join(dir, e.name), r, out);
+    else if (e.isFile()) {
+      const s = await fs.promises.stat(path.join(dir, e.name)).catch(() => null);
+      if (s) out.set(S.keyOf(r), { size: s.size, mtime: Math.floor(s.mtimeMs) });
+    }
+  }
+  return out;
 }
 
 /** The keys of `map` below `fromKey` rewritten to below `toPath`. */
