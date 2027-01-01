@@ -27,7 +27,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { removeBelow } = require('../utils/remove-tree');
+const { removeBelow, removeMany } = require('../utils/remove-tree');
 
 const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 const MIN_ITEMS = 200;
@@ -72,6 +72,7 @@ class MailCache {
     this._pimDirty = false;
     this._photos = new Map();    // card id → { mime, data } (base64) read this session
     this._dirtyPhotos = new Set();
+    this._clearing = null;       // { done } while clear() removes the files
   }
 
   _disk() {
@@ -117,6 +118,7 @@ class MailCache {
     if (!this._loading) {
       this._loading = (async () => {
         let idx = null;
+        await this._cleared();
         const dir = this._disk() ? this._folder() : null;
         if (dir) {
           try { idx = await this._read(path.join(dir, 'index.bin')); } catch { idx = null; }
@@ -145,6 +147,7 @@ class MailCache {
   async flush() {
     clearTimeout(this._timer);
     this._timer = null;
+    if (this._clearing) await this._cleared();
     await this._flushPim();
     if (!this._dirty || !this._index || !this._disk()) return;
     const dir = this._folder();
@@ -288,6 +291,7 @@ class MailCache {
     if (!this._pimLoading) {
       this._pimLoading = (async () => {
         let p = null;
+        await this._cleared();
         const dir = this._disk() ? this._folder() : null;
         if (dir) {
           try { p = await this._read(path.join(dir, 'pim.bin')); } catch { p = null; }
@@ -521,8 +525,22 @@ class MailCache {
     this._photos.clear();
     this._dirtyPhotos.clear();
     const base = this.dir();
-    if (base) removeBelow(base);
+    if (!base) return;
+    const mine = { done: null };
+    this._clearing = mine; // until then nothing is read or written there
+    mine.done = removeMany(base, { ended: () => this._clearing !== mine });
+    await mine.done;
+    if (this._clearing === mine) this._clearing = null;
   }
+
+  /** The app ends: what clear() has not removed yet goes at once. */
+  finishClear() {
+    if (!this._clearing) return;
+    this._clearing = null;
+    removeBelow(this.dir());
+  }
+
+  async _cleared() { while (this._clearing) await this._clearing.done; }
 }
 
 module.exports = MailCache;

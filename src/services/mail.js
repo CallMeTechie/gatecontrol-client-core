@@ -273,6 +273,7 @@ class MailService extends EventEmitter {
     this._timer = null;
     for (const off of this._unsub.splice(0)) { try { off(); } catch { /* gone */ } }
     this.cancelSignIn();
+    this.cache.finishClear();
     this.cache.flush().catch(() => {});
   }
 

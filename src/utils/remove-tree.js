@@ -16,6 +16,7 @@ const { systemDll } = require('./windows-paths');
  * what is exchanged between looking and removing. Synchronous, throws nothing; false: something is in use or not ours to remove.
  */
 const DEPTH = 20;
+const STEP = 200;
 
 let api;
 function loadApi() {
@@ -95,4 +96,26 @@ function removeBelow(top, file = top) {
   return removeTree(path.dirname(top), [path.basename(top), ...(inside ? inside.split(path.sep) : [])]);
 }
 
-module.exports = { removeTree, removeBelow };
+/**
+ * The same for a folder with many files: the app can do other things in between. Synchronous for the first STEP files.
+ * `ended`: stop, somebody else removes the rest.
+ */
+async function removeMany(top, { ended = () => false } = {}) {
+  const files = [];
+  const list = (dir, depth) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { /* there is none */ }
+    for (const e of entries) {
+      if (e.isDirectory() && depth < DEPTH) list(path.join(dir, e.name), depth + 1); else files.push(path.join(dir, e.name));
+    }
+  };
+  list(top, 1);
+  for (let i = 0; i < files.length; i++) {
+    if (i > 0 && i % STEP === 0) await new Promise((r) => { setImmediate(r); });
+    if (ended()) return false;
+    removeBelow(top, files[i]);
+  }
+  return removeBelow(top);
+}
+
+module.exports = { removeTree, removeBelow, removeMany };
