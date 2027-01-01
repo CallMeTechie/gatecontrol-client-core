@@ -43,11 +43,14 @@ it('the person reads and opens a copy, and cannot change, add or exchange anythi
     console.log(before.join(' | '));
     for (const d of [path.dirname(dir), dir, path.join(dir, 'vault'), copy, path.join(copy, 'Beleg.txt')]) console.log(execFileSync(systemExe('icacls'), [d], { encoding: 'utf8' }));
     const answers = people.map((p) => {
-      ps("$c=[pscredential]::new($env:GC_P,(ConvertTo-SecureString $env:GC_W -AsPlainText -Force)); Start-Process cmd.exe -ArgumentList '/c', $env:GC_S -Credential $c -WorkingDirectory C:\\Users\\Public -WindowStyle Hidden -Wait", { GC_P: p, GC_W: password, GC_S: script });
+      ps("$c=[pscredential]::new($env:GC_P,(ConvertTo-SecureString $env:GC_W -AsPlainText -Force)); Start-Process cmd.exe -ArgumentList '/c', $env:GC_S -Credential $c -WorkingDirectory C:\\Users\\Public -WindowStyle Hidden", { GC_P: p, GC_W: password, GC_S: script });
+      // not -Wait: it fails when the process has ended already
+      const said = () => { try { return fs.readFileSync(path.join(share, `${p}.txt`), 'utf8'); } catch { return ''; } };
+      for (let i = 0; i < 60 && !/^done/m.test(said()); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
       console.log(fs.readFileSync(path.join(share, `${p}.txt.log`), 'utf8'));
       assert.deepEqual(all(), before, p);
       assert.equal(fs.readFileSync(path.join(copy, 'Beleg.txt'), 'utf8'), 'GEHEIM', p);
-      return fs.readFileSync(path.join(share, `${p}.txt`), 'utf8').split(/\r?\n/).filter(Boolean);
+      return said().split(/\r?\n/).filter(Boolean);
     });
     console.log(JSON.stringify(answers));
     assert.deepEqual(answers, [['GEHEIM', 'done'], ['done']]);
