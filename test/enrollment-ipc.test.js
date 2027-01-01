@@ -218,6 +218,33 @@ describe('another server: its configuration is not taken over', () => {
   });
 });
 
+describe('the question before a setup QR of another server', () => {
+  it('says how much is not sent yet: a number, nothing else', async () => {
+    const id = require.resolve('jsqr');
+    const before = require.cache[id];
+    require.cache[id] = { id, filename: id, loaded: true, exports: () => ({ data: 'gatecontrol://enroll?url=https%3A%2F%2Fnew.example.com&code=ABCD-EF01-2345-6789' }) };
+    try {
+      const { setLocale } = require('../src/i18n');
+      setLocale('de');
+      for (const [chats, notes, drive, expected] of [[0, 0, 0, null], [1, 0, 0, /^1 Nachricht, Änderung oder Datei ist /], [2, 1, 3, /^6 Nachrichten, Änderungen oder Dateien sind /]]) {
+        const made = makeCtx();
+        let asked = null;
+        made.ctx.dialog.showMessageBox = async (_, o) => { asked = o; return { response: 1 }; };
+        const svc = (n) => ({ unsent: () => n, on() {}, status: () => ({}), setDialog() {} });
+        Object.assign(made.ctx, { messenger: svc(chats), notes: svc(notes), drive: svc(drive) });
+        const handlers = {};
+        registerBaseHandlers({ handle: (ch, f) => { handlers[ch] = f; }, on() {} }, made.ctx);
+        const r = await handlers['config:import-qr']({}, { data: [], width: 0, height: 0 });
+        assert.equal(r.cancelled, true, JSON.stringify(r));
+        const line = asked.detail.split('\n\n')[1];
+        if (expected) assert.match(line, expected); else assert.equal(line, undefined);
+      }
+    } finally {
+      if (before) require.cache[id] = before; else delete require.cache[id];
+    }
+  });
+});
+
 describe('server:setup with a setup code', () => {
   let original;
   beforeEach(() => { original = ApiClient.redeemSetupCode; });

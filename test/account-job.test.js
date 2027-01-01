@@ -369,6 +369,20 @@ describe('answers after a change of the account', () => {
     assert.equal(await sharedCheck(svc, () => scope, async () => { n++; throw Object.assign(new Error('x'), { code: 'server_changed' }); }), 'status');
     assert.ok(n <= 5 && Date.now() - began >= 200, `${n} rounds in ${Date.now() - began} ms`);
     await assert.rejects(sharedCheck(svc, () => scope, async () => { throw new Error('other'); }), /other/);
+
+    // … and it is asked again later, while the service runs
+    const plan = [];
+    const real = global.setTimeout;
+    global.setTimeout = (f, ms) => { if (ms < 60000) return real(f, 0); plan.push(f); return { unref() {} }; };
+    try { await sharedCheck(svc, () => scope, async () => { throw Object.assign(new Error('x'), { code: 'server_changed' }); }); } finally { global.setTimeout = real; }
+    let asked = 0;
+    svc.check = async () => { asked++; };
+    assert.equal(plan.length, 1);
+    plan[0]();
+    assert.equal(asked, 0, 'stopped');
+    svc._started = true;
+    plan[0]();
+    assert.equal(asked, 1);
     assert.equal(svc._checking, null);
   });
 

@@ -46,10 +46,11 @@ function accountChanged(api) {
  * check() of a service: one at a time for the access of now (svc._checking). One that is under way for another access is not
  * shared, and begins anew when nobody else has asked for the new one: run() ends with 'server_changed' then. Each time it is
  * a job of its own (svc.api), also when it was asked for in the middle of one of the access before. After a few rounds it
- * gives up: then something else is wrong.
+ * gives up, something else is wrong then, and asks again later while the service runs.
  */
 const ROUNDS = 5;
 const ROUND_MS = 50;
+const AGAIN_MS = 60000;
 
 function sharedCheck(svc, scopeNow, run) {
   const now = scopeNow();
@@ -61,7 +62,11 @@ function sharedCheck(svc, scopeNow, run) {
       try { return await accountJob(svc.api, run, { anew: true }); } catch (err) {
         if (!err || err.code !== 'server_changed') throw err;
         if (svc._checking !== mine) return svc._checking || state();
-        if (round >= ROUNDS) return state();
+        if (round >= ROUNDS) {
+          const later = setTimeout(() => { if (svc._started || svc._running) svc.check().catch(() => {}); }, AGAIN_MS);
+          if (later.unref) later.unref();
+          return state();
+        }
         await new Promise((r) => { setTimeout(r, ROUND_MS * round); });
         if (svc._checking !== mine) return svc._checking || state(); // somebody else has asked meanwhile
         svc._checkingFor = scopeNow();
