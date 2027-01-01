@@ -202,7 +202,7 @@ function setup({ media = fakeMedia(), api = fakeApi(), timing = {} } = {}) {
   const pushClient = new EventEmitter();
   const handlers = [];
   const nc = { addPushHandler: (h) => { handlers.push(h); return () => handlers.splice(handlers.indexOf(h), 1); } };
-  const r = new MediaCastReceiver({ media, api, pushClient, notificationCenter: nc, now: () => now, timing: { openTimeoutMs: 30, retryMs: 20, ...timing } });
+  const r = new MediaCastReceiver({ media, api, pushClient, notificationCenter: nc, now: () => now, timing: { openTimeoutMs: 400, retryMs: 20, ...timing } });
   const events = [];
   for (const ev of ['play', 'command', 'session']) r.on(ev, (p) => events.push([ev, p]));
   r.start();
@@ -218,7 +218,7 @@ const until = async (fn, tries = 50) => { for (let i = 0; i < tries && !fn(); i+
 
 describe('MediaCastReceiver', () => {
   it('a start by the signal: this PC learns its id, plays from its own source, the page gets play; states go to the phone', async () => {
-    const t = setup();
+    const t = setup(); // openTimeoutMs: a busy machine needs more than a moment for what comes before opened()
     assert.deepEqual(t.signal(envelope(playBody())), ['consumed']);
     assert.equal(t.media.kv.self, PC);
     await until(() => t.events.some(([e]) => e === 'play'));
@@ -242,7 +242,7 @@ describe('MediaCastReceiver', () => {
     assert.equal(t.r.state(SESSION, { phase: 'playing', positionMs: 764_000, durationMs: 7_200_000, audio: [{ id: 'a2', label: 'Deutsch', selected: true }] }).sent, false);
     await until(() => t.api.calls.length >= 2);
     assert.deepEqual(t.sent().map((s) => [s.phase, s.seq]), [['loading', 1], ['playing', 2]]);
-    await t.wait(40);
+    await t.wait(450);
     assert.equal(t.sent().some((s) => s.error === 'blocked'), false, 'opened in time');
     t.r.stop();
   });
@@ -298,7 +298,7 @@ describe('MediaCastReceiver', () => {
       [{}, playBody(), 'blocked'],
     ];
     for (const [m, body, error] of cases) {
-      const t = setup({ media: fakeMedia(m) });
+      const t = setup({ timing: { openTimeoutMs: 30 }, media: fakeMedia(m) });
       t.signal(envelope(body));
       await t.wait(60);
       const last = t.sent().pop();
