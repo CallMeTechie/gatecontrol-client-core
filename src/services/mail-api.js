@@ -14,7 +14,7 @@
  *   POST   …/api/accounts { provider, email, password, … }           (the server checks IMAP and SMTP first)
  *   POST   …/api/accounts/microsoft { code, codeVerifier, redirectUri, name?, color?, kind? }
  *   PATCH  …/api/accounts/<id> · POST accounts/<id>/microsoft · DELETE accounts/<id>
- *   GET    …/api/folders · GET messages?box&folder&tab&unread&flagged&attachments&before&limit · GET search?q&…
+ *   GET    …/api/folders · GET messages?box&folder&tab&unread&flagged&attachments&before&limit · POST search { q, … } (GET search?q&… before Mail 1.25)
  *   GET    …/api/threads/<id> · GET messages/<id> · POST messages/<id>/images { allow }
  *   POST   …/api/messages/flags | move | archive | delete | junk | tab { ids, …, threads? }
  *          (Mail 1.13: copy too; the app's selection of ≤ 2000 in parts of 500; answers with count, ids, undo, purged)
@@ -116,6 +116,9 @@ class MailApi {
   constructor({ apiClient, log, http = null, getLang = null, sleep = null, now = Date.now } = {}) {
     this.log = log || noopLog();
     this.http = http || new MessengerApi({ apiClient, log: this.log });
+    // Every request, not only a GET: its answer is compared with the sign-in of now. Searches and the AI are asked with POST, and
+    // the answer to a change says something about the account of before as well.
+    this.http.strict = true;
     this.getLang = typeof getLang === 'function' ? getLang : () => null;
     this._sleep = typeof sleep === 'function' ? sleep : (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
     this.now = now;
@@ -136,9 +139,9 @@ class MailApi {
   }
 
   /** JSON call below …/gatecontrol-mail/api/. */
-  async api(method, p, { body, params, timeout = JSON_TIMEOUT_MS } = {}) {
+  async api(method, p, { body, params, timeout = JSON_TIMEOUT_MS, reads = false } = {}) {
     try {
-      return await this.http._call(method, mail.API_BASE + p, { body, params: { ...(params || {}), ...this._lang() }, timeout });
+      return await this.http._call(method, mail.API_BASE + p, { body, params: { ...(params || {}), ...this._lang() }, timeout, reads });
     } catch (err) {
       throw pluginError(err);
     }
@@ -179,7 +182,7 @@ class MailApi {
 
   async discover(email) {
     if (!mail.isEmail(email)) throw new MailError('invalid email', { code: 'invalid' });
-    return mail.normalizeDiscover(await this.api('POST', 'accounts/discover', { body: { email: email.trim() }, timeout: ACCOUNT_TIMEOUT_MS }));
+    return mail.normalizeDiscover(await this.api('POST', 'accounts/discover', { body: { email: email.trim() }, timeout: ACCOUNT_TIMEOUT_MS, reads: true }));
   }
 
   _account(r) {
@@ -226,10 +229,15 @@ class MailApi {
     return mail.normalizeList(await this.api('GET', 'messages', { params }));
   }
 
-  async search(query) {
+  /**
+   * `post` (feature `searchPost`): the words, the filters and the sender in the body. An address stands in the access log of the
+   * server and is judged by a firewall in front of it; older plugins know only that way.
+   */
+  async search(query, { post = false } = {}) {
     const params = mail.searchQuery(query);
     if (!params) throw new MailError('invalid search', { code: 'invalid' });
-    return mail.normalizeList(await this.api('GET', 'search', { params, timeout: params.stage && params.stage !== 'far' ? JSON_TIMEOUT_MS : 60000 }));
+    const timeout = params.stage && params.stage !== 'far' ? JSON_TIMEOUT_MS : 60000;
+    return mail.normalizeList(await (post ? this.api('POST', 'search', { body: mail.searchBody(params), timeout, reads: true }) : this.api('GET', 'search', { params, timeout })));
   }
 
   /** „Mit KI“ (feature `aiSearch`): a sentence → filters. Only the sentence and the day go along. */
@@ -256,7 +264,7 @@ class MailApi {
     const who = this.scope();
     // another sign-in meanwhile: the answer is about the mails of the one before
     const mine = (r) => { if (this.scope() !== who) throw new MailError('server changed', { code: 'server_changed' }); return r; };
-    let r = mine(await this.api('POST', p, { body, timeout: 60000 }));
+    let r = mine(await this.api('POST', p, { body, timeout: 60000, reads: true }));
     let missed = 0;
     while (r && typeof r.pending === 'string') {
       if (!/^[0-9a-f]{24}$/.test(r.pending) || Date.now() > until) throw new MailError('no answer in time', { code: 'timeout' });
@@ -556,7 +564,7 @@ class MailApi {
   // ── Drive ────────────────────────────────────────────────
 
   async suggest(id, aid) {
-    const r = await this.api('POST', `messages/${this._id(id)}/attachments/${this._id(aid)}/drive/suggest`, { body: {}, timeout: 120000 });
+    const r = await this.api('POST', `messages/${this._id(id)}/attachments/${this._id(aid)}/drive/suggest`, { body: {}, timeout: 120000, reads: true });
     return { suggestion: mail.normalizeSuggestion(r.suggestion), duplicate: r.duplicate === true };
   }
 
@@ -849,7 +857,7 @@ class MailApi {
   async mergePreview(ids) {
     const body = mail.previewBody({ ids });
     if (!body) throw this._bad('ids');
-    const p = mail.normalizePreview((await this.api('POST', 'cards/merge/preview', { body, timeout: 60000 })).preview);
+    const p = mail.normalizePreview((await this.api('POST', 'cards/merge/preview', { body, timeout: 60000, reads: true })).preview);
     if (!p) throw new MailError('bad preview answer', { code: 'bad_response' });
     return p;
   }
@@ -920,14 +928,14 @@ class MailApi {
   async freeBusy(input) {
     const body = mail.freeBusyBody(input);
     if (!body) throw this._bad('freebusy');
-    return mail.normalizeFreeBusy(await this.api('POST', 'freebusy', { body, timeout: 60000 }));
+    return mail.normalizeFreeBusy(await this.api('POST', 'freebusy', { body, timeout: 60000, reads: true }));
   }
 
   /** POST freebusy/suggest { duration, from?, to?, attendees, resources?, limit? } → { items, unknown, workHours, timeZone }. */
   async suggestTimes(input) {
     const body = mail.suggestBody(input);
     if (!body) throw this._bad('suggest');
-    return mail.normalizeSuggest(await this.api('POST', 'freebusy/suggest', { body, timeout: 60000 }));
+    return mail.normalizeSuggest(await this.api('POST', 'freebusy/suggest', { body, timeout: 60000, reads: true }));
   }
 
   /** GET calendars/<id>/shares → { items: [Share], freeBusy }. */

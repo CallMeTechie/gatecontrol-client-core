@@ -57,6 +57,7 @@ const SC = require('../utils/scan');
 const print = require('../utils/print');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 const { accountJob, sharedCheck } = require('../utils/account-job');
+const Kind = require('../utils/answer-kind');
 
 const { MessengerError } = MessengerApi;
 
@@ -226,7 +227,7 @@ class PrintService extends EventEmitter {
       if (err && err.status === 404) {
         this._retry = 0;
         gone('unsupported');
-      } else if (err && (err.status === 401 || err.status === 403)) {
+      } else if (Kind.isRefusal(err)) {
         gone(err.status === 401 ? 'auth' : 'forbidden');
       } else if (err && err.code === 'not_configured') {
         gone('not_configured');
@@ -234,7 +235,7 @@ class PrintService extends EventEmitter {
         // Network / 5xx: keep "available" (the page stays, the list comes from the last copy).
         const keep = this._state.state === 'available';
         this._setState({ ...this._state, state: keep ? 'available' : 'error', reason: (err && err.code) || 'network', checkedAt: this.now() });
-        next = Math.min(this.timing.retryMaxMs, this.timing.retryMinMs * (2 ** this._retry));
+        next = Kind.retryMs(this.timing, this._retry, err);
         this._retry = Math.min(this._retry + 1, 10);
       }
     }

@@ -164,6 +164,8 @@ function fail(err) {
   const out = { ok: false, code: (err && err.code) || 'failed', error: (err && err.message) || 'failed', status: (err && err.status) || null };
   const d = err && err.detail;
   if (d && typeof d === 'object') out.detail = d;
+  // server_changed after the server of before has done it (sent, deleted): the page says so instead of „failed“
+  if (err && err.done === true) out.detail = { ...out.detail, done: true };
   // Mail 1.8 'scan': 423 quarantined | scan_pending | scan_blocked, 410 attachment_removed, 409 attachment_blocked
   // { attachmentId, name, scan }, 422 infected → scan, finding, name, attachmentId, retryAfter
   return { ...out, ...SC.refusalFields(err) };

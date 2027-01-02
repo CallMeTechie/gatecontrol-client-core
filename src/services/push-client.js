@@ -14,7 +14,8 @@
  *     from scratch).
  *   - Reconnect with exponential backoff and jitter (1 s → 5 min); 404 (old
  *     server) / 503 push_disabled / 403 direct_not_allowed → hourly retry;
- *     401/403 → stop until restart() (server:setup); 429 → ≥ 15 min.
+ *     401/403 from GateControl itself (utils/answer-kind.js) → hourly, or restart() (server:setup); any other 401/403 and
+ *     503 address_blocked (a blocked address, a firewall, a proxy) pass: 1 → 5 min, or Retry-After; 429 → ≥ 15 min.
  *   - Keepalive watchdog: no byte for 2 × keepalive_s → reconnect.
  *   - Every notification is confirmed `delivered` (batched POST …/push/ack;
  *     failed confirmations are retried after the next hello).
@@ -55,6 +56,7 @@ const { SseParser } = require('../utils/sse-parser');
 const { readNotificationSettings } = require('../utils/notify-schema');
 const { checkPushPath, isTunnelOnly } = require('../utils/push-path');
 const notifyRoutes = require('../utils/notify-routes');
+const Kind = require('../utils/answer-kind');
 
 const ENDPOINT = '/api/v1/client/push';
 const TOPIC_RE = /^(?:security|devices|services|system|admin_notice|plugin:[a-z0-9]+(?:-[a-z0-9]+)*:[a-z][a-z0-9_-]{0,31})$/;
@@ -68,6 +70,8 @@ const DEFAULT_TIMING = Object.freeze({
   maxDelayMs: 5 * 60 * 1000,   // backoff ceiling
   disabledRetryMs: 60 * 60 * 1000, // 404 / push_disabled / direct_not_allowed
   rateLimitMs: 15 * 60 * 1000, // 429 minimum
+  blockedMinMs: 60 * 1000,     // the address or the way is blocked: not within the first minute
+  blockedMaxMs: 60 * 60 * 1000, // … and at the latest then, whatever Retry-After says
   connectTimeoutMs: 15000,     // until the response headers arrive
   defaultKeepaliveS: 25,       // until hello says otherwise
   stableAfterMs: 30000,        // a stream that lived this long resets the backoff
@@ -606,7 +610,7 @@ class PushClient extends EventEmitter {
       res.on('end', () => {
         if (gen !== this._gen) return;
         const data = parseJson(body);
-        this._httpError(gen, status, data && typeof data.error === 'string' ? data.error : null, res.headers);
+        this._httpError(gen, status, data && typeof data.error === 'string' ? data.error : null, res.headers, data);
       });
       res.on('error', () => { if (gen === this._gen) this._httpError(gen, status, null, res.headers); });
       return;
@@ -683,10 +687,18 @@ class PushClient extends EventEmitter {
     this._retry(gen, delay, { state: STATE.ERROR, reason });
   }
 
-  _httpError(gen, status, code, headers) {
+  _httpError(gen, status, code, headers, body = null) {
     this._teardown();
     if (!this._running) return;
     const T = this.timing;
+    const wait = Number(headers && headers['retry-after']);
+    const said = body && typeof body.code === 'string' ? body.code : code;
+    if (said === 'address_blocked' || Kind.isForeign(status, body, headers)) {
+      // a little later than it says: not all devices behind one address at once
+      const ms = Math.min(T.blockedMaxMs, Math.max(this._nextDelay(), T.blockedMinMs, Number.isFinite(wait) ? wait * 1000 : 0)) + Math.round(this.random() * T.blockedMinMs / 2);
+      this.log.warn(`Push stream blocked on the way (${status}) — next attempt in ${Math.max(1, Math.round(ms / 60000))} min`);
+      return this._retry(gen, ms, { state: STATE.ERROR, reason: 'blocked', code: said || status });
+    }
     if (status === 404) {
       this.log.info('Push not supported by this server — retrying hourly');
       return this._retry(gen, T.disabledRetryMs, { state: STATE.DISABLED, reason: 'unsupported', code: 404 });
@@ -700,16 +712,14 @@ class PushClient extends EventEmitter {
       return this._retry(gen, T.disabledRetryMs, { state: STATE.DISABLED, reason: 'direct_not_allowed', code });
     }
     if (status === 429) {
-      const retryAfter = Number(headers && headers['retry-after']);
-      const ms = Math.max(T.rateLimitMs, Number.isFinite(retryAfter) ? retryAfter * 1000 : 0);
+      const ms = Math.max(T.rateLimitMs, Number.isFinite(wait) ? wait * 1000 : 0);
       this.log.warn(`Push stream rate limited — next attempt in ${Math.round(ms / 60000)} min`);
       return this._retry(gen, ms, { state: STATE.ERROR, reason: 'rate_limited', code: code || 429 });
     }
-    if (status === 401 || status === 403) {
-      this.log.warn(`Push stream refused (${status} ${code || ''}) — stopped until the server setup changes`);
-      this._clearTimer('retry');
-      this._setStatus({ state: STATE.ERROR, reason: 'auth', code: code || status, via: null, since: null, retryAt: null });
-      return undefined;
+    if (Kind.isRefusal({ status, code: said, body })) {
+      // not given up for good: an account or a licence comes back, too
+      this.log.warn(`Push stream refused (${status} ${said || ''}) — asking again hourly`);
+      return this._retry(gen, T.disabledRetryMs, { state: STATE.ERROR, reason: 'auth', code: said || status });
     }
     this.log.debug(`Push stream HTTP ${status}${code ? ` ${code}` : ''}`);
     return this._retry(gen, this._nextDelay(), { state: STATE.ERROR, reason: code || `http_${status}`, code: code || status });

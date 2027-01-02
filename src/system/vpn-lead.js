@@ -7,7 +7,8 @@
  *   await lead.take('tunnel')     → 'app': this process may switch now, and nobody else until leave(); 'service': the service does;
  *                                   'other': another app of this PC is at it; 'unknown': it cannot be read
  *   lead.leave('tunnel')          nothing of ours stands any more
- *   await lead.handOver(clean)    → as take(); with 'app' it has worked: clean() first takes everything away, then the service leads
+ *   await lead.handOver(clean)    → as take(); with 'app' it has worked: clean() first takes everything away, then the service leads.
+ *                                   Meanwhile take() answers 'other'; who is still at it after clean() stops it (reason 'left')
  *   lead.value()                  → 'app' | 'service' | null   what is written down, without asking for more
  *
  * It is written down in the folder of the service, which only administrators can change (lead.json); whoever switches keeps
@@ -24,6 +25,7 @@ const FOLDER = 'GateControlVpnService';
 const ALONE = 0x10000000; // UV_FS_O_EXLOCK: on Windows nobody else can open it
 const WAIT_MS = 10000;    // the service lets go within a moment; a virus scanner may have it open, too
 const AGAIN_MS = 200;
+const HANDING = 'hand over';
 
 class VpnLead {
   /** @param {object} o - log; tests: folder() → path | null, open(file) → descriptor, io, waitMs */
@@ -39,6 +41,7 @@ class VpnLead {
     this._held = null;
     this._users = new Set();
     this._taking = null;
+    this._handing = false;
   }
 
   value() {
@@ -53,10 +56,16 @@ class VpnLead {
   }
 
   async take(user) {
+    if (this._handing) return 'other'; // what it still has up stays noted
+    return this._takeFor(user);
+  }
+
+  async _takeFor(user) {
     this._users.add(user);
     this._taking = this._taking || this._take().finally(() => { this._taking = null; });
     let who = 'unknown';
     try { who = await this._taking; } catch (err) { this.log?.warn(`Who runs the VPN cannot be told: ${err.code || err.message}`); }
+    if (who === 'app' && this._handing && user !== HANDING) who = 'other';
     if (who !== 'app') this.leave(user);
     return who;
   }
@@ -94,11 +103,15 @@ class VpnLead {
   async handOver(clean) {
     const dir = this._folder();
     if (!dir) return 'unknown'; // no service to take it
-    const who = await this.take('hand over');
-    if (who !== 'app') return who;
+    if (this._handing) return 'other';
+    this._handing = true;
     try {
+      const who = await this._takeFor(HANDING);
+      if (who !== 'app') return who;
       if (this._held === null) return 'unknown';
       await clean(); // throws: nothing has changed, the app leads on
+      const still = [...this._users].filter((u) => u !== HANDING);
+      if (still.length) throw Object.assign(new Error(`still in use: ${still.join(', ')}`), { reason: 'left' });
       // whole or not at all: whoever reads it finds the one or the other
       const file = path.join(dir, 'lead.json');
       const fd = this.io.openSync(`${file}.new`, 'w');
@@ -106,7 +119,7 @@ class VpnLead {
       this.io.renameSync(`${file}.new`, file);
       this._users.clear(); // ours is gone, whoever asks next hears it
       return 'app';
-    } finally { this.leave('hand over'); }
+    } finally { this._handing = false; this.leave(HANDING); }
   }
 }
 

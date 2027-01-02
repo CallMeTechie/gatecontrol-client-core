@@ -150,6 +150,15 @@ describe('another server: its configuration is not taken over', () => {
     }
   });
 
+  it('the settings file is held (steady-store.js): what is only kept to be written later is no new server', async () => {
+    const { handlers, stored, ctx, calls } = makeCtx();
+    Object.assign(stored, OLD);
+    const { set } = ctx.store;
+    ctx.store.sure = { set: (k, v) => { if (k === 'server.peerId') throw new Error('EPERM'); set(k, v); } };
+    assert.deepEqual(await handlers['server:setup']({}, KEY), { success: false, error: 'EPERM' });
+    assert.deepEqual([stored, calls.configure], [OLD, []]);
+  });
+
   it('a spent code whose device cannot be registered yet: the server of before stays, the same code goes on', async () => {
     const original = ApiClient.redeemSetupCode;
     let redeems = 0;

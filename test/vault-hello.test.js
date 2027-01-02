@@ -385,7 +385,7 @@ describe('VaultService: Windows Hello', () => {
     await assert.rejects(s.setHello({ on: 'yes' }), code('invalid'));
   });
 
-  it('delete account / account deleted on another device: record and key go', async () => {
+  it('delete account: record and key go; the server has no account any more: only once the copy here is removed', async () => {
     const srv = vaultServer();
     const { s, hello, dir } = device(srv, 2);
     await setUp(s);
@@ -400,10 +400,11 @@ describe('VaultService: Windows Hello', () => {
     await setUp(b.s);
     await b.s.setHello({ on: true, password: PW });
     srv.accounts.delete(3);
-    // Windows takes its time to remove the key: refreshAccount() does not wait for it, hello is true until it is done
+    await b.s.refreshAccount();
+    assert.deepEqual([b.s.status().account, b.s.status().gone, b.s.status().hello, b.hello.keys.size], ['ready', 'none', true, 1]);
     const remove = b.hello.remove;
     b.hello.remove = async (...args) => { await new Promise((r) => setTimeout(r, 60)); return remove(...args); };
-    await b.s.refreshAccount();
+    await b.s.dropCopy({ confirm: true });
     assert.equal(b.s.status().account, 'none');
     await until(() => !b.s.status().hello, 'Windows Hello is off');
     assert.equal(b.s.status().hello, false);

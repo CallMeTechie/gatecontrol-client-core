@@ -528,7 +528,10 @@ describe('NotesService: Tresor notebooks', () => {
     await third.vaultRecover(vid, nb.recoveryKey.toLowerCase());
     assert.equal((await third.note(notes[0].id)).note.body, 'Nr. 123');
     // a new key (after someone left): every approved device gets it
-    const rot = await svc.vaultRotate(vid);
+    // (the third PC came with the recovery key: confirmed here first)
+    const ask = await svc.vaultRotate(vid).then(() => null, (e) => e);
+    assert.deepEqual([ask.code, ask.check.devices.length, ask.check.recovery], ['vault_devices_check', 1, false]);
+    const rot = await svc.vaultRotate(vid, { devices: ask.check.devices });
     assert.equal(rot.vault.keyVersion, 2);
     await svc.updateNote(notes[0].id, { body: 'Nr. 456' });
     assert.equal(srv.state.notes.get(notes[0].id).keyVersion, 2);

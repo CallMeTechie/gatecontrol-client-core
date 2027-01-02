@@ -225,7 +225,7 @@ function normalizeCheck(raw) {
 
 /** 'https://me@Shop.example:8443/x?code=1' → 'Shop.example': a pasted address may carry secrets, only the host leaves the PC. */
 function hostOf(v) {
-  const m = typeof v === 'string' && v.length <= 2000 ? /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^/?#\s]*@)?([^/:?#@\s]+)/i.exec(v.trim()) : null;
+  const m = typeof v === 'string' && v.length <= 2000 ? /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^/\\?#\s]*@)?([^/\\:?#@\s]+)/i.exec(v.trim()) : null;
   return m ? m[1] : '';
 }
 
