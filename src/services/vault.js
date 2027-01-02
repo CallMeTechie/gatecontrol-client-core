@@ -862,7 +862,15 @@ class VaultService extends EventEmitter {
       dirty = this._learn(x, { items: s.items }) || dirty;
       return x;
     });
-    for (const v of vaults) if (v.kind !== 'personal') for (const p of [v, v.pending]) dirty = (p && this._proven(v.id, p.keyRev, p.sealedKey)) || dirty;
+    for (const v of vaults) {
+      if (v.kind === 'personal') continue;
+      for (const p of [v, v.pending]) {
+        const key = p && this._open(p.sealedKey);
+        if (key) dirty = trust.named(tr, v.id, p.keyRev, key) || dirty;
+        dirty = (p && this._proven(v.id, p.keyRev, p.sealedKey)) || dirty;
+        if (key && p === v) dirty = trust.inForce(tr, v.id, v.keyRev, key) || dirty;
+      }
+    }
     if (dirty) this._saveTrust();
     let noted = s.hadKeys && !s.before ? s : { ...s, hadKeys: true, before: null };
     const marks = vaults.filter((v) => v.created && this._writeKey(v)).map(vault.vaultMark).filter((m) => !(s.sure || []).includes(m));
@@ -896,6 +904,12 @@ class VaultService extends EventEmitter {
   /** Did a person say that nobody made the vault's new key? */
   _denied(v) { return this._checkOf(v) === 'key' && trust.isDenied(this._trust, v.id, this._askedKey(v)); }
 
+  /** What kind of question the key is: 'earlier' (the vault had a later one: a backup was put in), 'personal' (not remembered any more), else 'new'. */
+  _askKind(v) {
+    if (v.kind === 'personal') return 'personal';
+    return trust.earlier(this._trust, v.id, vault.wantedKeyRev(v), this._askedKey(v)) ? 'earlier' : 'new';
+  }
+
   /** What a person has to look at before this vault goes on: null | 'key' (a new key) | 'members' (before a key change). */
   _checkOf(v) {
     if (v.lost) return null;
@@ -906,7 +920,7 @@ class VaultService extends EventEmitter {
   }
 
   /**
-   * What is asked about a vault → { check: null | 'key' | 'members', code, denied, members: [{ userId, name, safetyNumber,
+   * What is asked about a vault → { check: null | 'key' | 'members', kind? ('new' | 'earlier' | 'personal', with 'key'), code, denied, members: [{ userId, name, safetyNumber,
    * changed }] }. 'key': the vault got a new key that this app cannot place (changed by an older app); until a person
    * confirms it, entries stay readable and changes wait on this device (`denied`: a person said that nobody made it —
    * the same, and the page keeps warning). 'members': the vault needs a new key, and these
@@ -918,7 +932,7 @@ class VaultService extends EventEmitter {
     const v = this._vault(vaultId);
     if (!v) throw fail('not_found');
     const check = this._checkOf(v);
-    if (check === 'key') return { check, code: trust.keyCode(this._askedKey(v)), denied: this._denied(v), members: [] };
+    if (check === 'key') return { check, kind: this._askKind(v), code: trust.keyCode(this._askedKey(v)), denied: this._denied(v), members: [] };
     return { check, code: null, denied: false, members: check === 'members' ? this._asks.get(v.id).map(({ publicKey, ...m }) => ({ ...m })) : [] };
   }
 
@@ -1110,7 +1124,7 @@ class VaultService extends EventEmitter {
     return {
       id: v.id, kind: v.kind, personal: v.kind === 'personal', name: x.name, role: v.role,
       canWrite: vault.canWrite(v), canManage: vault.canManage(v), ownerId: v.ownerId, keyRev: v.keyRev,
-      needsRekey: v.needsRekey, rekeying: !!v.pending, check: this._checkOf(v), denied: this._denied(v), members: v.members.map((m) => ({ ...m })),
+      needsRekey: v.needsRekey, rekeying: !!v.pending, check: this._checkOf(v), ...(this._checkOf(v) === 'key' ? { checkKind: this._askKind(v) } : {}), denied: this._denied(v), members: v.members.map((m) => ({ ...m })),
       updatedAt: v.updatedAt, count, trash, lost: v.lost || null,
     };
   }
@@ -2938,7 +2952,7 @@ class VaultService extends EventEmitter {
       newRev = v.keyRev + 1;
       const sealed = v.members.map((m) => ({ userId: m.userId, sealedKey: vc.sealNext(key, m.userId === me ? keys.publicKey : pks.get(m.userId), cur, vaultId, newRev) }));
       // remembered before it is sent: an interrupted change goes on with it
-      trust.add(this._trust, vaultId, newRev, key);
+      trust.attempt(this._trust, vaultId, newRev, key);
       this._saveTrust();
       let nv;
       try {

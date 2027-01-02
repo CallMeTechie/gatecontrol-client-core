@@ -565,6 +565,11 @@ safety number was compared here: added on this device, or confirmed (`check: 'me
 members })`). A change that was interrupted goes on only with a key made by a holder of the vault's key of now, or one
 confirmed.
 
+The vault's key of now makes the ones before it *earlier* keys: they only open. Names the server one of them again (a backup
+was put in on the server), a person is asked once (`check: 'key'`, `checkKind` / `kind`: `'earlier'`; a key not seen before:
+`'new'`; the personal vault, when the record is gone: `'personal'`). Drive and Notes do the same per vault (`top` in the record of
+known keys). A key made for a change whose answer never came is forgotten before the next attempt.
+
 Older keys stay known, so a save made before a key change goes out after a lock, and a **backup brought back** reads as
 before. Is the server's state older than the copy (`epoch` of the sync changed, or its counter or a key generation went
 back), `_catchUp()` takes the server's entries, sends entries it does not have and keeps different ones as a copy

@@ -30,7 +30,7 @@ class NotesVault extends DriveVault {
     if (m && v.nameCipher) { try { name = NV.decryptName(m, v.id, v.nameCipher); } catch { name = null; } }
     if (v.keyVersion) this._current.set(v.id, Math.max(this._current.get(v.id) || 0, v.keyVersion));
     return {
-      id: v.id, notebookId: v.notebookId, area: v.area, name, keyVersion: v.keyVersion, check: this.checkOf(v.id), denied: this.isOpen(v.id) && this.keyCheck(v.id).denied, needsRotation: v.needsRotation,
+      id: v.id, notebookId: v.notebookId, area: v.area, name, keyVersion: v.keyVersion, check: this.checkOf(v.id), ...this._question(v.id), needsRotation: v.needsRotation,
       pending: v.pending, recoveryHolder: v.recoveryHolder, createdAt: v.createdAt,
       state: this.isOpen(v.id) ? 'open' : mine ? (mine.state === 'approved' ? (this.isUnlocked() ? 'approved' : 'locked') : mine.state) : 'none',
     };
@@ -70,7 +70,7 @@ class NotesVault extends DriveVault {
       };
       const r = await this.api.createVault(body);
       if (this._still(scope)) {
-        this._learn(id, { keyVersion: 1, tk, deviceId: dev.id, recoveryPub: body.recoveryPub });
+        this._learn(id, { keyVersion: 1, tk, deviceId: dev.id, recoveryPub: body.recoveryPub, now: true });
         this._current.set(id, 1);
       }
       // locked meanwhile: it is made and its recovery key is shown, but it stays closed

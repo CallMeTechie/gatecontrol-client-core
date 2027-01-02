@@ -49,7 +49,7 @@
  *   vault:addMember        ({ vaultId, userId, role, safetyNumber }) → { ok, vault }
  *   vault:setRole          ({ vaultId, userId, role }) → { ok, vault }
  *   vault:removeMember     ({ vaultId, userId }) → { ok, vault }   (vault null after leaving)
- *   vault:keyCheck         ({ vaultId }) → { ok, check: null | 'key' | 'members', code, denied, members: [{ userId, name, safetyNumber, changed }] }
+ *   vault:keyCheck         ({ vaultId }) → { ok, check: null | 'key' | 'members', kind? ('new' | 'earlier' | 'personal'), code, denied, members: [{ userId, name, safetyNumber, changed }] }
  *   vault:export:encrypted ({ password }) → { ok, path, count }   every entry as an encrypted file (Save dialog); vault:import:parse takes it with { password }
  *   vault:account:restore  ({ password }) → { ok, status }   status().gone 'none': the account set up again from the copy, this master password stays
  *   vault:account:drop-copy ({ confirmed: true }) → { ok, status }   status().gone: the copy on this device goes

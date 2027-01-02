@@ -158,7 +158,7 @@ for (const [name, Class, F] of [['Drive', DriveVault, V], ['Notizen', NotesVault
       }
     });
 
-    it('a backup from before a key change, then another change: no question', async () => {
+    it('a backup from before a key change: asked once, nothing new is encrypted until then; then the next change goes on', async () => {
       const x = await pc(Class, F);
       await x.s.open(x.id);
       const before = x.srv.keys;
@@ -168,12 +168,53 @@ for (const [name, Class, F] of [['Drive', DriveVault, V], ['Notizen', NotesVault
       const first = x.s.current(x.id).tk;
       x.srv.keys = before;
       x.srv.keyVersion = 1;
-      await x.s.open(x.id, { fresh: true });
-      assert.equal(x.s.current(x.id).keyVersion, 1);
+      const old = x.tks[1];
+      for (const s of [x.s, x.make()]) {
+        await s.open(x.id, { fresh: true });
+        assert.deepEqual([s.keyCheck(x.id).check, s.keyCheck(x.id).kind], ['key', 'earlier']);
+        assert.throws(() => s.encryptName(x.id, 'Neu'), code('vault_key_check'));
+      }
+      // one more change on top of it does not lead past the question
+      const at1 = structuredClone([x.srv.keys, x.srv.keyVersion]);
       x.add(true);
       await x.s.open(x.id, { fresh: true });
-      assert.equal(x.s.current(x.id).keyVersion, 2);
-      assert.ok(!x.s.current(x.id).tk.equals(first), 'the key the server has now');
+      assert.deepEqual([x.s.keyCheck(x.id).check, x.s.keyCheck(x.id).kind], ['key', 'new']);
+      // nobody: it stays; the later key again: no question
+      [x.srv.keys, x.srv.keyVersion] = structuredClone(at1);
+      await x.s.open(x.id, { fresh: true });
+      assert.equal(x.s.confirmKey(x.id, x.s.keyCheck(x.id).code, { deny: true }).denied, true);
+      x.srv.keys = [...before, { keyVersion: 2, wrap: F.wrapKey(first, x.pub, x.id, 2) }];
+      x.srv.keyVersion = 2;
+      await x.s.open(x.id, { fresh: true });
+      assert.deepEqual([x.s.checkOf(x.id), x.s.current(x.id).keyVersion], [null, 2]);
+      // confirmed: written with, also after a restart, and the next change follows it
+      [x.srv.keys, x.srv.keyVersion] = structuredClone(at1);
+      await x.s.open(x.id, { fresh: true });
+      assert.equal(x.s.confirmKey(x.id, x.s.keyCheck(x.id).code).check, null);
+      assert.ok(x.s.current(x.id).tk.equals(old));
+      x.tks[1] = old;
+      x.add(true);
+      const later = x.make();
+      await later.open(x.id);
+      assert.equal(later.current(x.id).keyVersion, 2);
+      assert.ok(!later.current(x.id).tk.equals(first), 'the key the server has now');
+    });
+
+    it('a record of a version before this one: nothing is asked at first, from then on an earlier key is', async () => {
+      const x = await pc(Class, F);
+      await x.s.open(x.id);
+      const before = structuredClone(x.srv.keys);
+      x.add(true);
+      await x.s.open(x.id, { fresh: true });
+      delete x.s._knownOf(x.id).top;
+      x.s._saveKnown();
+      const s = x.make();
+      await s.open(x.id);
+      assert.deepEqual([s.checkOf(x.id), s.current(x.id).keyVersion], [null, 2]);
+      x.srv.keys = before;
+      x.srv.keyVersion = 1;
+      await s.open(x.id, { fresh: true });
+      assert.equal(s.keyCheck(x.id).kind, 'earlier');
     });
   });
 }
