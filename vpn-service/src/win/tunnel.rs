@@ -2,12 +2,13 @@
 
 use super::{block, failed, folder, log, wide, Failed};
 use crate::block::Block;
-use crate::conf::{self, Conf};
+use crate::conf::{self, Conf, Host};
 use crate::dns;
 use crate::route::{self, Ledger, Row, Want};
 use crate::store::{Leads, Store};
 use crate::tunnel::Net;
 use crate::wire::{self, Traffic};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::os::windows::ffi::OsStringExt;
@@ -145,6 +146,10 @@ impl Family for SOCKADDR_INET {
 }
 
 /// Löscht die Route, die der Dienst gesetzt hat, und nur sie.
+fn host(a: IpAddr) -> conf::Net {
+    (a, if a.is_ipv4() { 32 } else { 128 })
+}
+
 fn forget(ledger: &Ledger) {
     let Some(mine) = ledger.mine() else { return };
     for r in routes(if mine.to.is_ipv4() { AF_INET } else { AF_INET6 }).iter().filter(|r| row(r).is_some_and(|r| r.is(&mine))) {
@@ -157,7 +162,18 @@ struct Up {
     dll: Dll,
     adapter: *mut c_void,
     luid: NET_LUID_LH,
-    allowed: Vec<conf::Net>,
+    /// Was durch den Tunnel geht
+    routes: Vec<conf::Net>,
+    /// Dazu diese Namen
+    names: Vec<String>,
+    /// Nur ausgewählte Ziele
+    chosen: bool,
+    /// Hat das VPN IPv4, hat es IPv6?
+    families: [bool; 2],
+    /// Der Server, wenn er einen Namen hat
+    server: Option<String>,
+    /// Die Gegenstelle: Sie geht nie durch den Tunnel
+    to: Cell<IpAddr>,
     ledger: Arc<Ledger>,
 }
 
@@ -174,10 +190,15 @@ impl Up {
         let mut luid = NET_LUID_LH::default();
         unsafe { (dll.luid)(adapter, &mut luid) };
         // ab hier räumt Drop auf, auch wenn ein Schritt scheitert
-        let up = Up { dll, adapter, luid, allowed: c.allowed.clone(), ledger };
+        let families = [false, true].map(|v6| c.addresses.iter().any(|(a, _)| a.is_ipv6() == v6));
+        let server = if let Host::Name(n) = &c.endpoint.0 { Some(n.clone()) } else { None };
+        let up = Up { dll, adapter, luid, routes: c.routes(), names: c.names(), chosen: c.targets.is_some(), families, server, to: Cell::new(to.ip()), ledger };
         up.configure(c, to)?;
         for v6 in [false, true] {
-            if !c.addresses.iter().any(|(a, _)| a.is_ipv6() == v6) {
+            if !families[usize::from(v6)] {
+                if up.chosen {
+                    up.there(v6, 10);
+                }
                 continue;
             }
             match up.network(c, v6) {
@@ -189,14 +210,10 @@ impl Up {
         }
         up.names(c)?;
         up.tend(to.ip());
-        for (a, size) in &c.allowed {
-            if !c.addresses.iter().any(|(own, _)| own.is_ipv4() == a.is_ipv4()) {
-                continue;
-            }
-            let any = if a.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
-            match unsafe { CreateIpForwardEntry2(&route(luid, *a, *size, sockaddr(any))) } {
+        for n in up.routes.iter().filter(|n| **n != host(to.ip())) {
+            match up.through(*n) {
                 NO_ERROR | ERROR_OBJECT_ALREADY_EXISTS => {}
-                _ if a.is_ipv6() => {}
+                e if n.0.is_ipv6() || !families[0] => log::warn("Eine Route in den Tunnel fehlt", Failed("route", e.0)),
                 e => return Err(Failed("route", e.0)),
             }
         }
@@ -207,27 +224,42 @@ impl Up {
         Ok(up)
     }
 
+    /// Eine Route in den Tunnel. Hat das VPN diese Art von Adressen nicht, endet ein ausgewähltes Ziel dort: WireGuard weist die Pakete
+    /// ab, und es geht nicht still daran vorbei. Geht ohnehin alles durch den Tunnel, bleibt die andere Art, wie sie ist.
+    fn through(&self, (a, size): conf::Net) -> WIN32_ERROR {
+        if !self.chosen && !self.families[usize::from(a.is_ipv6())] {
+            return NO_ERROR;
+        }
+        let any = if a.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
+        unsafe { CreateIpForwardEntry2(&route(self.luid, a, size, sockaddr(any))) }
+    }
+
     fn configure(&self, c: &Conf, to: SocketAddr) -> Result<(), Failed> {
         let words = wire::encode(c, to);
         if unsafe { (self.dll.set_conf)(self.adapter, words.as_ptr().cast(), (words.len() * 8) as u32) } == 0 {
             return Err(last("config"));
         }
+        self.to.set(to.ip());
         Ok(())
+    }
+
+    /// Wartet, bis Windows den neuen Adapter für diese Art von Adressen kennt
+    fn there(&self, v6: bool, tries: u32) {
+        let mut i = MIB_IPINTERFACE_ROW { Family: if v6 { AF_INET6 } else { AF_INET }, InterfaceLuid: self.luid, ..Default::default() };
+        for _ in 0..tries {
+            if unsafe { GetIpInterfaceEntry(&mut i) } != ERROR_NOT_FOUND {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Adressen und die Eigenschaften der Schnittstelle
     fn network(&self, c: &Conf, v6: bool) -> Result<(), Failed> {
         let family = if v6 { AF_INET6 } else { AF_INET };
         let mut i = MIB_IPINTERFACE_ROW { Family: family, InterfaceLuid: self.luid, ..Default::default() };
-        // der neue Adapter ist manchmal noch nicht da
-        let mut tries = 0;
-        while let Err(f) = check("interface", unsafe { GetIpInterfaceEntry(&mut i) }) {
-            tries += 1;
-            if f.1 != ERROR_NOT_FOUND.0 || tries > 60 {
-                return Err(f);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        self.there(v6, 60);
+        check("interface", unsafe { GetIpInterfaceEntry(&mut i) })?;
         for (a, size) in c.addresses.iter().filter(|(a, _)| a.is_ipv6() == v6) {
             let mut row = MIB_UNICASTIPADDRESS_ROW::default();
             unsafe { InitializeUnicastIpAddressEntry(&mut row) };
@@ -243,7 +275,7 @@ impl Up {
         if let Some(m) = c.mtu {
             i.NlMtu = u32::from(m);
         }
-        if c.allowed.iter().any(|(a, size)| *size == 0 && a.is_ipv6() == v6) {
+        if self.routes.iter().any(|(a, size)| *size == 0 && a.is_ipv6() == v6) {
             (i.UseAutomaticMetric, i.Metric) = (false, 0); // alles durch den Tunnel: Er kommt vor allen anderen
         }
         if v6 {
@@ -289,10 +321,15 @@ impl Up {
 
     /// Führt eine Route den Weg zum Server in den Tunnel, bekommt er eine eigene daran vorbei, so wie Windows sonst ginge.
     fn tend(&self, to: IpAddr) {
-        let all = routes(if to.is_ipv4() { AF_INET } else { AF_INET6 });
+        let mut all = routes(if to.is_ipv4() { AF_INET } else { AF_INET6 });
+        // ein Ziel mit dieser Adresse kann da gewesen sein, bevor es der Server wurde
+        all.retain(|r| {
+            let inside = row(r).is_some_and(|r| route::leads_in(&r, to, unsafe { self.luid.Value }));
+            !(inside && unsafe { DeleteIpForwardEntry2(r) } == NO_ERROR)
+        });
         let rows: Vec<Row> = all.iter().filter_map(row).collect();
         let mine = self.ledger.mine();
-        let want = match route::want(&rows, to, mine.as_ref(), unsafe { self.luid.Value }, &self.allowed) {
+        let want = match route::want(&rows, to, mine.as_ref(), unsafe { self.luid.Value }, &self.routes) {
             Want::Wait => return,
             Want::None => None,
             Want::Some(b) => Some(b),
@@ -343,6 +380,8 @@ fn flush() {
 
 /// So lange darf die eigene Namensabfrage dauern
 const NAMES: Duration = Duration::from_secs(4);
+/// So viele Adressen je Name
+const MOST: usize = 16;
 
 /// Nach einem Namen fragen, solange die Sperre steht: ohne den Dienst von Windows, aber in derselben Reihenfolge.
 pub fn look_up(name: &str) -> Vec<IpAddr> {
@@ -446,7 +485,9 @@ struct Seat {
 pub struct Wg {
     seat: Mutex<Seat>,
     dll: Mutex<Option<Dll>>,
-    up: Mutex<Option<Up>>,
+    up: Arc<Mutex<Option<Up>>>,
+    /// Werden die Namen der Ziele gerade aufgelöst, und was kommt danach?
+    naming: Arc<Mutex<(bool, Option<Vec<String>>)>>,
     /// Woran die Sperre zuletzt scheiterte
     block: AtomicU32,
     ledger: Arc<Ledger>,
@@ -502,6 +543,23 @@ fn first_since_boot() -> bool {
     }
     let _ = unsafe { RegCloseKey(key) };
     how == REG_CREATED_NEW_KEY
+}
+
+/// Die Adressen hinter den Namen der Ziele kommen in den Tunnel, nie eine, unter der es den Server gibt.
+fn through_to(up: &Mutex<Option<Up>>, names: &[String]) {
+    // Windows fragt jetzt auch die Namensserver des VPN
+    let ask =
+        |name: &str| -> Vec<IpAddr> { (name, 0).to_socket_addrs().map(|a| a.map(|a| a.ip()).filter(conf::usable).take(MOST).collect()).unwrap_or_default() };
+    let server = lock(up).as_ref().and_then(|u| u.server.clone()).map(|n| ask(&n)).unwrap_or_default();
+    for n in names {
+        let all = ask(n);
+        // inzwischen kann es ein anderer Tunnel sein, oder keiner
+        if let Some(u) = lock(up).as_ref().filter(|u| u.names == names) {
+            for a in all.into_iter().filter(|a| u.to.get() != *a && !server.contains(a)) {
+                let _ = u.through(host(a));
+            }
+        }
+    }
 }
 
 impl Net for Wg {
@@ -561,8 +619,14 @@ impl Net for Wg {
     fn turn(&self, c: &Conf, to: SocketAddr) -> Result<(), &'static str> {
         let up = lock(&self.up);
         let Some(up) = up.as_ref() else { return Err("windows") };
+        let was = up.to.get();
         up.tend(to.ip());
-        up.configure(c, to).map_err(said)
+        up.configure(c, to).map_err(said)?;
+        // nicht mehr der Server, aber selbst ein Ziel
+        if was != to.ip() && up.routes.contains(&host(was)) {
+            let _ = up.through(host(was));
+        }
+        Ok(())
     }
     fn tend(&self, to: IpAddr) {
         if let Some(up) = lock(&self.up).as_ref() {
@@ -580,6 +644,34 @@ impl Net for Wg {
     }
     fn own(&self) -> Vec<conf::Net> {
         block::own_nets(self.luid()).unwrap_or_default()
+    }
+    fn names(&self, names: Vec<String>) {
+        {
+            let mut n = lock(&self.naming);
+            if n.0 {
+                n.1 = Some(names); // gleich danach
+                return;
+            }
+            n.0 = true;
+        }
+        let (up, naming) = (self.up.clone(), self.naming.clone());
+        let started = std::thread::Builder::new().spawn(move || {
+            let mut names = names;
+            loop {
+                through_to(&up, &names);
+                let mut n = lock(&naming);
+                match n.1.take() {
+                    Some(next) => names = next,
+                    None => {
+                        n.0 = false;
+                        return;
+                    }
+                }
+            }
+        });
+        if started.is_err() {
+            *lock(&self.naming) = (false, None);
+        }
     }
     fn blocked(&self) -> Option<bool> {
         block::is_on().ok()

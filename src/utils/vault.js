@@ -1948,14 +1948,15 @@ function partsOf(d) {
 const trimmed = (v) => (typeof v === 'string' ? v.trim() : Array.isArray(v) ? v.map(trimmed) : isObj(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, trimmed(x)])) : v);
 const partKey = (v) => (v === undefined || v === '' || (Array.isArray(v) && !v.length) ? '' : canon(trimmed(v)));
 
-// parts that only work together: one changed here, the other there is a clash of both
-const PAIRS = [['fields.username', 'fields.password'], ['fields.email', 'fields.password'], ['fields.ssid', 'fields.password'], ['fields.keyId', 'fields.secret']];
+// parts that only work together: the login, a card, a Wi-Fi, a key pair. Never some from here and some from there
+const GROUPS = [['fields.username', 'fields.email', 'fields.password'], ['fields.holder', 'fields.number', 'fields.expiry', 'fields.cvc', 'fields.pin'],
+  ['fields.ssid', 'fields.security', 'fields.password'], ['fields.keyId', 'fields.secret']];
 
 /**
  * What a form holds (`mine`), made from `base`, while the entry became `theirs` (somebody else, or another device of this
  * person) → { data, clashes, kept }. Parts only one side changed come from that side. `clashes`: parts both changed, each
  * to something else — data has theirs there, with { mine: true } ours. `kept`: parts of theirs that were not in the form.
- * Parts that belong together (PAIRS) are not mixed. Without a base every part that differs is a clash. A type changed on one side goes with nothing changed on the other.
+ * Parts that belong together (GROUPS) are not mixed. Without a base every part that differs is a clash. A type changed on one side goes with nothing changed on the other.
  */
 function entryMerge(base, mine, theirs, { mine: preferMine = false } = {}) {
   const b = base ? partsOf(base) : null;
@@ -1983,11 +1984,13 @@ function entryMerge(base, mine, theirs, { mine: preferMine = false } = {}) {
     if (preferMine) put(k);
   }
   if (typed && !clashes.includes('type')) { clashes.push('type'); if (preferMine) put('type'); }
-  for (const pair of PAIRS) {
-    const [a, c] = pair;
-    const only = (k, l) => byMe.includes(k) && !byThem.has(k) && byThem.has(l) && !byMe.includes(l);
-    if (!only(a, c) && !only(c, a)) continue;
-    for (const k of pair) {
+  for (const group of GROUPS) {
+    const mineOnly = group.filter((k) => byMe.includes(k) && at(m, k) !== at(t, k));
+    const theirsOnly = group.filter((k) => byThem.has(k) && at(m, k) !== at(t, k));
+    if (!mineOnly.length || !theirsOnly.length) continue;
+    // both changed something of it: all of it that differs is one question, taken from one side
+    for (const k of group) {
+      if (at(m, k) === at(t, k)) continue;
       if (!clashes.includes(k)) clashes.push(k);
       if (preferMine) put(k); else if (t.has(k)) out.set(k, t.get(k)); else out.delete(k);
     }

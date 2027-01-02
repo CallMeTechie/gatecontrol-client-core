@@ -372,6 +372,31 @@ describe('vault utils: entryMerge', () => {
     assert.deepEqual(m(a, b, { mine: true }).data.fields, { username: 'marc', password: 'alt' });
     assert.deepEqual(m(b, a).clashes.sort(), ['fields.password', 'fields.username']);
   });
+  it('parts that belong together are asked about together, and come from one side', () => {
+    const card = (o) => ({ v: 1, type: 'card', title: 'Karte', fields: { holder: 'M', number: '1', expiry: '01/27', cvc: '111', ...o } });
+    const r1 = v.entryMerge(card(), card({ number: '2' }), card({ expiry: '05/30', cvc: '222' }));
+    assert.deepEqual(r1.clashes.sort(), ['fields.cvc', 'fields.expiry', 'fields.number']);
+    assert.deepEqual(v.entryMerge(card(), card({ number: '2' }), card({ expiry: '05/30', cvc: '222' }), { mine: true }).data.fields, card({ number: '2' }).fields);
+    // theirs: user name and password, mine: the password only
+    const mine = f({ password: 'meins' });
+    const theirs = f({ username: 'neu', password: 'ihres' });
+    assert.deepEqual(m(mine, theirs).clashes.sort(), ['fields.password', 'fields.username']);
+    assert.deepEqual(m(mine, theirs, { mine: true }).data.fields, { username: 'admin', password: 'meins' });
+    assert.deepEqual(m(mine, theirs).data.fields, { username: 'neu', password: 'ihres' });
+    // any mix of changes: what comes out of a group was together on one side
+    const names = ['username', 'email', 'password'];
+    for (let x = 0; x < 729; x++) {
+      const pick = (n) => Object.fromEntries(names.map((k, i) => [k, ['alt', 'a', 'b'][Math.floor(n / 3 ** i) % 3]]));
+      const a = { fields: pick(x % 27) };
+      const b = { fields: pick(Math.floor(x / 27)) };
+      const base = e({ fields: pick(0) });
+      for (const o of [{}, { mine: true }]) {
+        const got = JSON.stringify(v.entryMerge(base, e(a), e(b), o).data.fields);
+        const ok = [a, b].some((s) => JSON.stringify(v.normalizeEntry(e(s)).fields) === got);
+        assert.ok(ok, JSON.stringify([a, b, o, got]));
+      }
+    }
+  });
   it('a type changed here and something else there: asked; without a base everything that differs', () => {
     assert.deepEqual(m({ type: 'note' }, { title: 'B' }).clashes, ['type']);
     assert.deepEqual(v.entryMerge(null, e({ title: 'B' }), e({ notes: 'n' })).clashes.sort(), ['notes', 'title']);

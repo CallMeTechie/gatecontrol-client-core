@@ -81,6 +81,9 @@ const Kind = require('../utils/answer-kind');
 
 const { MessengerError } = MessengerApi;
 
+/** A file that is there, but that another program holds just now. */
+const HELD = ['EBUSY', 'EPERM', 'EACCES'];
+
 const DEFAULT_TIMING = {
   recheckMs: 30 * 60 * 1000,    // plugin there / not there: ask again
   retryMinMs: 5000,             // network errors: 5 s …
@@ -88,6 +91,9 @@ const DEFAULT_TIMING = {
   syncMs: 5 * 60 * 1000,        // background sync while set up
   minuteMs: 60 * 1000,          // auto-lock unit (tests shorten it)
   clipboardMs: 30 * 1000,       // a copied secret leaves the clipboard
+  loadRetryMs: [50, 200, 500, 1500], // another program (a virus scanner) holds the copy
+  writeRetryMs: [50, 200, 500, 1500],
+  writeAgainMs: 15 * 1000,      // … for longer: until it works
 };
 
 const MAX_NOTICES = 5;
@@ -315,6 +321,7 @@ class VaultService extends EventEmitter {
 
   /** Pending writes of the offline copy done (tests, shutdown). */
   async flush() {
+    this._write();
     while (this._writing) await this._writing;
   }
 
@@ -397,7 +404,16 @@ class VaultService extends EventEmitter {
   }
 
   async _check() {
-    await this._ensureLoaded();
+    try { await this._ensureLoaded(); } catch (err) {
+      // the copy is held by another program: asked again soon
+      this._setAvail('error', (err && err.code) || 'failed', this._avail.version);
+      if (this._started) {
+        clearTimeout(this._timer);
+        this._timer = setTimeout(() => this.check().catch(() => {}), this.timing.retryMinMs);
+        if (this._timer.unref) this._timer.unref();
+      }
+      throw err;
+    }
     clearTimeout(this._timer);
     this._timer = null;
     let next = this.timing.recheckMs;
@@ -472,10 +488,12 @@ class VaultService extends EventEmitter {
       let st = null;
       if (owner && this.dir) {
         try {
-          const raw = await fs.promises.readFile(this._stateFile(owner), 'utf8');
+          const raw = await this._readCopy(this._stateFile(owner));
           st = vault.stateFromJson(JSON.parse(raw), owner);
           if (!st) this.log.warn('Vault: local copy does not belong to this login, ignored');
         } catch (err) {
+          // held by another program: it is there, with changes never sent perhaps — not begun anew; the next question tries again
+          if (err && err.code === 'copy_held') throw err;
           if (err && err.code !== 'ENOENT') this.log.warn(`Vault: local copy unreadable (${err.code || err.name})`);
         }
       }
@@ -496,6 +514,20 @@ class VaultService extends EventEmitter {
     return p;
   }
 
+  /** The copy's text; a file held for a moment is waited for → else an error 'copy_held'. */
+  async _readCopy(file) {
+    for (let i = 0; ; i++) {
+      try { return await fs.promises.readFile(file, 'utf8'); } catch (err) {
+        if (!err || !HELD.includes(err.code)) throw err;
+        if (i >= this.timing.loadRetryMs.length) {
+          this.log.warn(`Vault: local copy cannot be read just now (${err.code})`);
+          throw fail('copy_held');
+        }
+      }
+      await new Promise((r) => { setTimeout(r, this.timing.loadRetryMs[i]); });
+    }
+  }
+
   _setState(s) {
     this._state = this._trust ? this._settled(s) : s;
     this._persist();
@@ -505,12 +537,16 @@ class VaultService extends EventEmitter {
   _persist() {
     if (!this._owner || !this.dir) return;
     this._pendingWrite = { owner: this._owner, state: this._state };
-    if (!this._writing) {
-      this._writing = this._writeLoop().finally(() => { this._writing = null; });
-    }
+    this._write();
+  }
+
+  _write() {
+    clearTimeout(this._writeTimer);
+    if (!this._writing && this._pendingWrite) this._writing = this._writeLoop().finally(() => { this._writing = null; });
   }
 
   async _writeLoop() {
+    let tries = 0;
     while (this._pendingWrite) {
       const w = this._pendingWrite;
       this._pendingWrite = null;
@@ -518,6 +554,14 @@ class VaultService extends EventEmitter {
         await atomicWrite(this._stateFile(w.owner), JSON.stringify(vault.stateToJson(w.state, w.owner)));
       } catch (err) {
         this.log.warn(`Vault: local copy not written (${err.code || err.message})`);
+        // never given up: a change not sent yet may be in no other place
+        this._pendingWrite = this._pendingWrite || w;
+        if (tries >= this.timing.writeRetryMs.length) {
+          this._writeTimer = setTimeout(() => this._write(), this.timing.writeAgainMs);
+          if (this._writeTimer.unref) this._writeTimer.unref();
+          return;
+        }
+        await new Promise((r) => { setTimeout(r, this.timing.writeRetryMs[tries++]); });
       }
     }
   }
@@ -526,6 +570,8 @@ class VaultService extends EventEmitter {
     if (!owner || !this.dir) return;
     if (this._pendingWrite && this._pendingWrite.owner === owner) this._pendingWrite = null;
     await this.flush();
+    // (one that could not be written is not tried again over the removed file)
+    if (this._pendingWrite && this._pendingWrite.owner === owner) { this._pendingWrite = null; clearTimeout(this._writeTimer); }
     for (const f of [this._stateFile(owner), this._rememberFile(owner)]) {
       try { await fs.promises.rm(f, { force: true }); } catch (err) { this.log.warn(`Vault: ${path.basename(f)} not removed (${err.code})`); }
     }
@@ -1082,6 +1128,8 @@ class VaultService extends EventEmitter {
     const now = this._baseOf(e);
     const mine = keep === 'mine' && seen === now;
     const r = vault.entryMerge(from && from.data, data, e.data, { mine });
+    // (what it was made from is not known any more: whether the person or somebody else moved it, neither)
+    if (!from && e.vaultId !== vaultId) r.clashes.push('vaultId');
     if (r.clashes.length && !mine) return { ok: false, code: 'changed', gone: null, parts: r.clashes, base: now, entry: { ...vault.entrySummary(e), byMe: e.updatedBy === this._myUserId(), data: JSON.parse(JSON.stringify(e.data)) } };
     return { vaultId: moved ? vaultId : e.vaultId, data: r.data, kept: r.kept };
   }
