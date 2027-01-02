@@ -175,6 +175,27 @@ describe('Notizen & Aufgaben', () => {
     assert.deepEqual([svc.refused().count, svc.unsent(), dropped], [0, 0, []]);
   });
 
+  it('only what was sent goes: not the same done again after it, and not the same of somebody else', async () => {
+    const { srv, svc, apiClient } = await setup();
+    const list = srv.addShopList({ id: '6f1c2a90-1111-4c1d-9a00-000000000001', name: 'Einkauf', items: [{ text: 'Milch' }] });
+    await svc.shopping();
+    const tick = (checked) => ({ op: 'item_check', id: list.items[0], checked });
+    const other = { scope: 'somebody', owner: { server: 'https://x', installation: null, user: 7, name: 'Anna Muster' }, shop: [tick(true)], events: [] };
+    svc._saveLeft([other]);
+    for (const late of [false, true]) { // … already put aside when the answer comes
+      apiClient.apiKey = 'gc_token';
+      svc._ensureScope();
+      svc._queue().splice(0, Infinity, tick(true), tick(false), tick(true));
+      svc._saveQueue();
+      const send = svc.api.shoppingOps;
+      svc.api.shoppingOps = async (ops) => { svc.api.shoppingOps = send; apiClient.apiKey = 'gc_other'; if (late) svc._ensureScope(); return { applied: ops.length - 2, rejected: [{ index: 1, code: 'x' }, { index: 2, code: 'x' }], completed: [] }; };
+      await svc._shopFlush().catch((e) => { if (!changed(e)) throw e; });
+      svc._ensureScope();
+      assert.deepEqual(svc._left().map((g) => g.shop.map((o) => o.checked)), [[true], [false, true]], String(late));
+      svc._saveLeft([other]);
+    }
+  });
+
   it('… but what it refused, and what came after, still waits with that account', async () => {
     const { srv, svc, apiClient } = await setup();
     const id = '6f1c2a90-1111-4c1d-9a00-000000000001';

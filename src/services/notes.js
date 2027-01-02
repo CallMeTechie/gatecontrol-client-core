@@ -625,12 +625,12 @@ class NotesService extends EventEmitter {
     try { const v = this.store?.get(key); return v && v.scope === this._scopeNow() ? storedOwner(v.owner) : null; } catch { return null; }
   }
 
-  /** What was put aside: [{ owner, shop, events }], each of one person; what nobody knows the person of stays by itself. */
+  /** What was put aside: [{ scope, owner, shop, events }], each of one person; what nobody knows the person of stays by itself. */
   _left() {
     let v = null;
     try { v = this.store ? this.store.get(LEFT_KEY) : null; } catch { v = null; }
     return (Array.isArray(v) ? v : []).filter((g) => g && typeof g === 'object').map((g) => ({
-      owner: storedOwner(g.owner), shop: Shop.storedQueue({ scope: '', ops: g.shop }, ''), events: Ev.storedQueue({ scope: '', ops: g.events }, ''),
+      scope: typeof g.scope === 'string' ? g.scope : '', owner: storedOwner(g.owner), shop: Shop.storedQueue({ scope: '', ops: g.shop }, ''), events: Ev.storedQueue({ scope: '', ops: g.events }, ''),
     })).filter((g) => g.shop.length || g.events.length);
   }
 
@@ -661,7 +661,7 @@ class NotesService extends EventEmitter {
       }
       try { this.store.set(key, { scope, owner: null, ops: [] }); } catch { /* it is looked at again */ }
     }
-    for (const { owner, shop, events } of fresh) left.push({ owner, shop, events });
+    left.push(...fresh);
     if (fresh.length) this._saveLeft(left);
     while (left.length > LEFT_MAX) { this._dropLeft(left.shift()); this._saveLeft(left); }
     this._tellQuestion(); // nobody is known yet: a question of before is not open any more
@@ -873,25 +873,30 @@ class NotesService extends EventEmitter {
 
   /**
    * The server of before (`scope`) has done these, and only then the access changed: they do not wait any more, neither in the
-   * queue it had nor put aside. Otherwise they would be told as not sent.
+   * queue it had nor put aside. Otherwise they would be told as not sent. Each is taken out once, the first like it: what the
+   * person did after it may look the same.
    */
-  _sentBefore(scope, ops) {
+  _sentBefore(scope, queue, ops) {
     if (!this.store || !ops.length) return;
     // as stored the keys may stand in another order
     const key = (op) => op.clientId || JSON.stringify(Object.entries(op).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : 1)));
-    const done = new Set(ops.map(key));
-    const rest = (all) => (Array.isArray(all) ? all.filter((op) => !done.has(key(op))) : []);
-    if (this._scope === scope) { // nobody has asked for anything since: the queues of before are still here
-      if (this._shopQueue) this._shopQueue = rest(this._shopQueue);
-      if (this._evQueue) this._evQueue = rest(this._evQueue);
-    }
-    for (const name of [SHOP_QUEUE_KEY, EVENT_QUEUE_KEY]) {
-      let v = null;
-      try { v = this.store.get(name); } catch { v = null; }
-      if (v && v.scope === scope) { try { this.store.set(name, { ...v, ops: rest(v.ops) }); } catch (err) { this.log.warn(`Notizen: what was sent still waits: ${err.message}`); } }
+    const rest = (all) => {
+      const done = ops.map(key);
+      return all.filter((op) => { const i = done.indexOf(key(op)); if (i >= 0) done.splice(i, 1); return i < 0; });
+    };
+    const [stored, memory, name] = queue === 'events' ? [EVENT_QUEUE_KEY, '_evQueue', 'events'] : [SHOP_QUEUE_KEY, '_shopQueue', 'shop'];
+    if (this._scope === scope && this[memory]) this[memory] = rest(this[memory]); // nobody has asked for anything since
+    let v = null;
+    try { v = this.store.get(stored); } catch { v = null; }
+    if (v && v.scope === scope && Array.isArray(v.ops)) {
+      try { this.store.set(stored, { ...v, ops: rest(v.ops) }); } catch (err) { this.log.warn(`Notizen: what was sent still waits: ${err.message}`); }
+      return;
     }
     const left = this._left();
-    if (left.length) this._saveLeft(left.map((g) => ({ ...g, shop: rest(g.shop), events: rest(g.events) })).filter((g) => g.shop.length || g.events.length));
+    const mine = left.filter((g) => g.scope === scope && g[name].length).pop(); // the last one put aside from this access
+    if (!mine) return;
+    mine[name] = rest(mine[name]);
+    this._saveLeft(left.filter((g) => g.shop.length || g.events.length));
     this._tellQuestion();
   }
 
@@ -958,7 +963,7 @@ class NotesService extends EventEmitter {
         this._shop.loaded = false;
         continue;
       }
-      if (scope !== this._scopeNow()) { this._sentBefore(scope, batch.filter((op, i) => !r.rejected.some((x) => x.index === i))); break; }
+      if (scope !== this._scopeNow()) { this._sentBefore(scope, 'shop', batch.filter((op, i) => !r.rejected.some((x) => x.index === i))); break; }
       // kept before they leave the queue; without room they stay in it
       const stay = this._keepRejected(r.rejected.filter((x) => batch[x.index]).map((x) => ({ op: batch[x.index], code: x.code })));
       queue.splice(0, batch.length, ...stay);
@@ -1245,14 +1250,14 @@ class NotesService extends EventEmitter {
       try {
         if (op.what === 'event') {
           const r = await this.api.createEvent(op.body);
-          if (scope !== this._scopeNow()) { this._sentBefore(scope, [op]); break; }
+          if (scope !== this._scopeNow()) { this._sentBefore(scope, 'events', [op]); break; }
           out.made.push({ clientId: op.clientId, event: r.event, items: r.items });
         } else {
           // offlineEdits (plugin 1.1.0): a task with a clientId is made once, whatever is sent again
           const body = { ...op.body };
           if (!this._offers('offlineEdits')) delete body.clientId;
           const r = await this.api.createTask(body);
-          if (scope !== this._scopeNow()) { this._sentBefore(scope, [op]); break; }
+          if (scope !== this._scopeNow()) { this._sentBefore(scope, 'events', [op]); break; }
           out.asTask.push({ clientId: op.clientId, task: r.task });
         }
         q.shift();
