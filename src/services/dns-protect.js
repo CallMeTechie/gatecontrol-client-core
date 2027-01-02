@@ -65,6 +65,8 @@ const DEFAULT_TIMING = {
 // Refusals that mean "no DNS protection (any more)".
 const GONE = (e) => dns.pluginGone(e) || e.status === 501 || (e.status === 409 && e.code === 'off') || (e.status === 403 && (e.code === 'forbidden' || e.code === 'no_user'));
 
+const noProof = () => ({ at: -Infinity, problem: null, running: null });
+
 function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
 
 class DnsProtectService extends EventEmitter {
@@ -90,7 +92,7 @@ class DnsProtectService extends EventEmitter {
     this.getLocale = getLocale;
     this.getInterfaces = getInterfaces;
     this.sendProof = prove;
-    this._proof = { at: -Infinity, problem: null, running: null };
+    this._proof = noProof();
 
     this._avail = { state: 'unknown', reason: null, plugin: null, filter: null, checkedAt: null };
     this._data = null;
@@ -147,6 +149,7 @@ class DnsProtectService extends EventEmitter {
   }
 
   _forget() {
+    this._proof = noProof(); // whatever still runs belongs to the other account
     this._refreshing = null;
     this._data = null;
     this._fetchedAt = null;
@@ -242,23 +245,26 @@ class DnsProtectService extends EventEmitter {
   _proveSoon() {
     const h = this._data && this._data.home;
     if (!h || h.state !== 'prove') { if (h) this._proof.problem = null; return; }
-    if (!this._watched || this._proof.running || this.now() - this._proof.at < this.timing.proveMs) return;
+    if (!this._watched || this._proof.running || Math.abs(this.now() - this._proof.at) < this.timing.proveMs) return;
     this.prove().catch(() => {});
   }
 
   /** → 'ok' or why not ('behind_router' | 'unsure' | …); a second call waits for the first. */
   prove() {
-    if (!this._proof.running) {
-      this._proof.at = this.now();
-      this._proof.running = this._prove().catch((err) => { this.log.debug(`dns-protect: not proven (${(err && err.code) || 'error'})`); return 'failed'; })
+    const mine = this._proof;
+    if (!mine.running) {
+      mine.at = this.now();
+      mine.running = this._prove().catch((err) => { this.log.debug(`dns-protect: not proven (${(err && err.code) || 'error'})`); return 'failed'; })
         .then((r) => {
-          this._proof.running = null;
-          this._proof.problem = r === 'ok' ? null : r;
+          mine.running = null;
+          // another account meanwhile: this answer is not about it
+          if (mine !== this._proof) return 'failed';
+          mine.problem = r === 'ok' ? null : r;
           if (r !== 'ok') { this._publish(); return r; }
           return this._refreshNow().then(() => r);
         });
     }
-    return this._proof.running;
+    return mine.running;
   }
 
   async _prove() {

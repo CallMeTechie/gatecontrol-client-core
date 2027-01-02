@@ -583,6 +583,31 @@ describe('at home without the VPN (plugin 1.4.0)', () => {
     s.stop();
   });
 
+  it('another account does not see what the gateway said about the one before and asks at once; a clock set back stops nothing', async () => {
+    let answer;
+    const { s, api, asked, tick } = at(HOME({ state: 'prove' }), { 'POST pages/home-prove': PROOF }, { prove: () => new Promise((r) => { answer = r; }) });
+    await s.check();
+    s._started = true; s._watched = true;
+    await s.refresh();
+    const first = s.prove();
+    await new Promise((r) => setImmediate(r));
+    const old = answer;
+    api.key = 'https://other.example\ntoken';
+    await s.check();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(asked('POST pages/home-prove'), 2, 'the other one asks for itself');
+    old('behind_router');
+    assert.equal(await first, 'failed');
+    assert.equal(s.snapshot().data.home.problem, null);
+    answer('unsure');
+    await s.prove();
+    assert.equal(s.snapshot().data.home.problem, 'unsure');
+    tick(-3600_000);
+    await s.refresh();
+    assert.equal(asked('POST pages/home-prove'), 3);
+    s.stop();
+  });
+
   it('asks for the PC and takes it back', async () => {
     const st = (state) => ({ ok: true, status: status({ home: HOME({ state }) }) });
     const { s, api } = at(HOME({ state: 'unassigned' }), { 'POST pages/home-request': st('requested'), 'POST pages/home-withdraw': st('unassigned') });
