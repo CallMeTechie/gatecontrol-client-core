@@ -26,7 +26,8 @@ const GUEST = 'gcvpnguest';
 const HOST = 'gcvpn.test';
 const VPN = 'vpn.gcvpn.test';
 const FAR = 'far.gcvpn.test';
-const TWO = 'two.gcvpn.test'; // nobody answers at its first address
+const TWO = 'two.gcvpn.test';
+const GONE = '192.0.2.78'; // nobody answers there
 const password = `${crypto.randomBytes(12).toString('hex')}aA1!`;
 const probe = BIN && path.join(BIN, 'gc-vpn-probe.exe');
 const FOLDER = path.join(process.env.ProgramData || '', 'GateControlVpnService');
@@ -118,7 +119,14 @@ async function withServer(body) {
     }
     Remove-Item "Cert:\\LocalMachine\\My\\$($c.Thumbprint)"
   }`, { GC_DIR: made });
-  fs.writeFileSync(hosts, `${before}\r\n127.0.0.1 ${HOST}\r\n${ownAddress()} ${VPN}\r\n198.51.100.77 ${FAR}\r\n2001:db8:77::7 ${FAR}\r\n192.0.2.78 ${TWO}\r\n${ownAddress()} ${TWO}\r\n`);
+  /** Where the server TWO is now; Windows reads its file again by itself */
+  const two = async (...addresses) => {
+    fs.writeFileSync(hosts, [before, `127.0.0.1 ${HOST}`, `${ownAddress()} ${VPN}`, `198.51.100.77 ${FAR}`, `2001:db8:77::7 ${FAR}`, ...addresses.map((a) => `${a} ${TWO}`), ''].join('\r\n'));
+    const named = async () => (await dns.lookup(TWO, { all: true, family: 4, verbatim: true }).catch(() => [])).map((a) => a.address);
+    for (let i = 0; i < 50 && String((await named()).sort()) !== String([...addresses].sort()); i++) await sleep(200);
+    return named();
+  };
+  await two(GONE);
 
   const srv = { asked: [], policy: { killSwitch: 'required', autoConnect: 'user' }, answer: null, config: null };
   const serve = (pfx) => new Promise((resolve) => {
@@ -143,7 +151,7 @@ async function withServer(body) {
   const bad = await serve('bad.pfx');
   const at = (s) => `https://${HOST}:${s.address().port}`;
   try {
-    await body({ srv, good, bad, at });
+    await body({ srv, good, bad, at, two });
   } finally {
     console.log(powershell(`(Get-EventLog -LogName Application -Source ${SERVICE} -Newest 12 | ForEach-Object { $_.ReplacementStrings }) -join ' | '`));
     fs.writeFileSync(hosts, before);
@@ -335,7 +343,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     mute.close();
   }));
 
-  it('holds the tunnel: connects, comes back after a start, and leaves nothing behind', () => withServer(async ({ srv, good, at }) => {
+  it('holds the tunnel: connects, comes back after a start, and leaves nothing behind', () => withServer(async ({ srv, good, at, two }) => {
     const { peer, peerExe, wg } = await otherEnd();
     Object.assign(srv, { config: () => wg(), policy: { killSwitch: 'user', autoConnect: 'user' } });
     const one = async (...o) => (await asPerson('ask', order(...o))).at(-1);
@@ -421,13 +429,26 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.equal(six(), '2001:db8:77::7/128');
 
       // the server moves to the address of a target: the route that was there for it goes
+      console.log(`two addresses, as Windows orders them: ${JSON.stringify(await two(GONE, ownAddress()))}, its own: ${ownAddress()}`);
+      assert.deepEqual(await two(GONE), [GONE]);
       await switches({ targets: `192.0.2.0/28\n${ownAddress()}` });
       srv.config = () => wg({ allowed: '0.0.0.0/0', name: TWO });
       assert.equal((await one('look')).ok, true);
-      const before = [];
-      for (let i = 0; i < 100 && (before.length === 0 || (await vpn()).state !== 'connected'); i++) { const r = through(); if (r && r !== before.at(-1)) before.push(r); await sleep(200); }
-      console.log(`routes while the server moves: ${JSON.stringify(before)}`);
-      assert.ok(before.some((r) => r.includes(`${ownAddress()}/32`)), 'there was one');
+      const seen = [];
+      const sees = async (done) => {
+        for (let i = 0; i < 60; i++) {
+          const now = [through(), (await vpn()).state];
+          if (String(now) !== String(seen.at(-1))) seen.push(now);
+          if (done(...now)) return true;
+          await sleep(200);
+        }
+        return false;
+      };
+      const there = await sees((r, state) => r.includes(`${ownAddress()}/32`) && state === 'connecting');
+      await two(ownAddress());
+      const moved = await sees((r, state) => !r.includes(`${ownAddress()}/32`) && state === 'connected');
+      console.log(`routes while the server moves: ${JSON.stringify(seen)}`);
+      assert.deepEqual([there, moved], [true, true]);
       assert.equal(through(), '10.98.7.0/24 10.98.7.1/32 192.0.2.0/28');
       assert.equal(await echo(), true);
       srv.config = () => wg();
