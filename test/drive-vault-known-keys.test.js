@@ -247,6 +247,26 @@ for (const [name, Class, F] of [['Drive', DriveVault, V], ['Notizen', NotesVault
       assert.deepEqual([sent.length, x.srv.keyVersion], [0, at]);
     });
 
+    it('looked at again also after the clock was put back; taken out of the vault: nothing is written any more', async () => {
+      const x = await pc(Class, F);
+      let t = Date.now();
+      x.s.now = () => t;
+      await x.s.open(x.id);
+      let asked = 0;
+      const keys = x.s.api.vaultKeys;
+      x.s.api.vaultKeys = async (...a) => { asked++; return keys(...a); };
+      await x.s.withCurrent(x.id, async () => 1);
+      assert.equal(asked, 0);
+      t -= 3600000;
+      await x.s.withCurrent(x.id, async () => 1);
+      assert.equal(asked, 1);
+      x.s.api.vaultKeys = async (i, d) => ({ deviceId: d, state: 'revoked', keyVersion: 1, keys: [] });
+      t += 60000;
+      let wrote = 0;
+      await assert.rejects(x.s.withCurrent(x.id, async () => { wrote++; }), code('vault_no_access'));
+      assert.equal(wrote, 0);
+    });
+
     it('a record of a version before this one: nothing is asked at first, from then on an earlier key is', async () => {
       const x = await pc(Class, F);
       await x.s.open(x.id);

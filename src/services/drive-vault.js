@@ -482,7 +482,12 @@ class DriveVault {
    * (an upload) began with; another one by now → 'stale_key', withCurrent() starts over.
    */
   async sure(vaultId, cur = null) {
-    if (this.isOpen(vaultId) && this.now() - (this._asked.get(vaultId) || 0) >= KEYS_SURE_MS) await this.open(vaultId, { fresh: true });
+    // (also when the PC's clock was put back since)
+    if (this.isOpen(vaultId) && Math.abs(this.now() - (this._asked.get(vaultId) || 0)) >= KEYS_SURE_MS) {
+      const r = await this.open(vaultId, { fresh: true });
+      // this device was taken out of the vault: nothing goes out with the key that is still in memory
+      if (r.state !== 'open') throw new DriveError('this device has no access to the vault any more', { code: r.state === 'locked' ? 'vault_locked' : 'vault_no_access' });
+    }
     if (!cur) return;
     const now = this.current(vaultId);
     if (now.keyVersion !== cur.keyVersion || this.V.keyPrint(now.tk) !== this.V.keyPrint(cur.tk)) throw new DriveError('the vault has another key by now', { code: 'stale_key' });

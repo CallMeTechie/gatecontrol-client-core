@@ -390,6 +390,8 @@ class VaultService extends EventEmitter {
       sync: { ...this._sync },
       lastSyncAt: s.lastSyncMs || null,
       pending: s.outbox.length,
+      // of those: changes of the own vault that its key does not open — they stay here and are not sent
+      stuck: this._keys ? s.outbox.filter((o) => { const v = this._vault(o.vaultId); return !!v && this._shut(v, o); }).length : 0,
       unreadable: this._unreadable,
       dataRev: this._dataRev,
       myUserId: this._myUserId(),

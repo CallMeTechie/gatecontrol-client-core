@@ -854,6 +854,7 @@ describe('vault-trust: the record', () => {
     const q = await s.keyCheck(pid);
     assert.deepEqual([q.entries.total, q.entries.opens, q.entries.titles], [3, 1, ['Zwei']]);
     assert.equal((await s.confirmKeys(pid, { code: q.code, entries: q.entries.seen })).check, null);
+    assert.equal(s.status().stuck, 1);
     await s.save({ vaultId: pid, data: login('Vier') });
     await s.sync();
     await s.sync();
