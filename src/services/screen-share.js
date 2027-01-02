@@ -121,8 +121,8 @@ class ScreenShare extends EventEmitter {
       tk = await this.api.screenToken(s.ref);
     } catch (err) {
       if (s.ended) return;
-      // the ticket is gone, the plugin stopped, no licence: nothing to come back to
-      if (err && (err.status === 404 || err.status === 403 || err.status === 401 || err.code === 'not_found')) { this.end('failed', 'token_failed'); return; }
+      // the ticket is gone, the plugin stopped, no licence, another server or account: nothing to come back to
+      if (err && (err.status === 404 || err.status === 403 || err.status === 401 || err.code === 'not_found' || err.code === 'server_changed')) { this.end('failed', 'token_failed'); return; }
       this._retry();
       return;
     }

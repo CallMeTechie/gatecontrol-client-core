@@ -172,20 +172,28 @@ class MessengerApi {
     return a.serverUrl && a.apiKey ? `${String(a.scopeUrl || a.serverUrl).replace(/\/+$/, '')}\n${a.apiKey}` : '';
   }
 
-  async _call(method, path, { body, params, timeout = JSON_TIMEOUT_MS, headers = null } = {}) {
+  /**
+   * `reads`: a POST that only asks (a search, a question to the AI, a check before a change). Its answer is compared with the
+   * access of now like that of a GET; for another account it counts for nothing ('server_changed').
+   * A POST that changes something is not marked: the server of before has carried it out, and the services keep the books by its
+   * answer. Were it an error, they would take it for failed – and send it again for the account of now, or ask the person to.
+   * `strict` (chat, mail) compares those as well; the error says so then (`done`), and nobody sends them again.
+   */
+  async _call(method, path, { body, params, timeout = JSON_TIMEOUT_MS, headers = null, reads = false } = {}) {
     const client = this._client();
     const scope = this.scope();
-    const reads = method === 'GET' || this.strict;
+    const asks = method === 'GET' || reads === true;
+    const compare = asks || this.strict;
     try {
       const res = await client.request({ method, url: path, data: body, params, timeout, ...(headers ? { headers } : {}) });
       const data = res.data;
-      if (reads) this._same(scope, method !== 'GET');
+      if (compare) this._same(scope, !asks);
       if (data && typeof data === 'object' && data.ok === false) {
         throw new MessengerError(typeof data.error === 'string' ? data.error : 'refused', { status: res.status, code: data.code || 'failed', body: data });
       }
       return data && typeof data === 'object' ? data : {};
     } catch (err) {
-      if (reads && !(err instanceof MessengerError)) this._same(scope);
+      if (compare && !(err instanceof MessengerError)) this._same(scope);
       throw toMessengerError(err);
     }
   }

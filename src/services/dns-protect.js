@@ -400,7 +400,7 @@ class DnsProtectService extends EventEmitter {
   async checkPage(args) {
     const body = dns.pageBody('check', args);
     if (!body) throw new MessengerError('invalid argument', { code: 'invalid' });
-    const page = dns.normalizeCheck(await this._pages((base) => this.api._call('POST', `${base}pages/check`, { body, params: this._params() })));
+    const page = dns.normalizeCheck(await this._pages((base) => this.api._call('POST', `${base}pages/check`, { body, params: this._params(), reads: true })));
     if (!page) throw new MessengerError('unexpected answer', { code: 'bad_response', status: 502 });
     return { ok: true, page };
   }
