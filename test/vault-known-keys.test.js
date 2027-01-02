@@ -389,7 +389,7 @@ describe('Vault: a shared vault gets a new key', () => {
 describe('Vault: older keys stay on the device', () => {
   const copyOf = (srv) => structuredClone({ vaults: srv.vaults, items: srv.items, history: srv.history, accounts: srv.accounts, seq: srv.seq });
 
-  it('a backup from before a key change: everything readable, saving and the next change work', async () => {
+  it('a backup from before a key change: everything readable, asked once per device; then saving and the next change work', async () => {
     const { srv, anna, marc, fam, item } = await family();
     const backup = copyOf(srv);
     await anna.removeMember(fam, 4);
@@ -405,10 +405,16 @@ describe('Vault: older keys stay on the device', () => {
         s.lock();
         await open(s);
         assert.deepEqual([await titles(s, fam), s.status().unreadable], [['Router'], 0]);
-        assert.equal((await view(s, fam)).check, null);
+        const v = await view(s, fam);
+        assert.deepEqual([v.check, v.checkKind, (await s.keyCheck(fam)).kind], ['key', 'earlier', 'earlier']);
       }
     }
+    // until then a change waits here, encrypted with the later key
     const { id } = await anna.save({ vaultId: fam, data: login('Danach') });
+    await anna.sync();
+    assert.equal(srv.items.get(id), undefined);
+    assert.deepEqual(await titles(anna, fam), ['Danach', 'Router']);
+    for (const s of [anna, marc]) assert.equal((await s.confirmKeys(fam, { code: (await s.keyCheck(fam)).code })).check, null);
     await anna.sync();
     assert.equal(srv.items.get(id).keyRev, 1);
     // the same generation once more, with another key
@@ -420,6 +426,149 @@ describe('Vault: older keys stay on the device', () => {
     assert.deepEqual(await titles(marc, fam), ['Danach', 'Router']);
     assert.equal(marc.status().unreadable, 0);
     assert.ok(srv.items.get(item));
+  });
+
+  it('an earlier key: a change on top of it does not lead past the question; nobody did it, and the later key is there again: none', async () => {
+    const { srv, anna, marc, lena, fam } = await family();
+    const backup = copyOf(srv);
+    await anna.removeMember(fam, 4);
+    await anna.sync();
+    await marc.sync();
+    const later = copyOf(srv);
+    Object.assign(srv, structuredClone(backup));
+    srv.seq += 1e6;
+    await marc.sync();
+    assert.equal((await marc.keyCheck(fam)).kind, 'earlier');
+    // somebody who still has the earlier key makes the next one
+    const key = vc.newVaultKey();
+    const old = lena._open(srv.vaults.get(fam).members.get(4).sealedKey);
+    for (const [uid, m] of srv.vaults.get(fam).members) m.pendingKey = vc.sealNext(key, srv.accounts.get(uid).publicKey, old, fam, 2);
+    srv.vaults.get(fam).pendingKeyRev = 2;
+    srv.seq++;
+    await marc.sync();
+    assert.deepEqual([(await view(marc, fam)).check, (await marc.keyCheck(fam)).kind], ['key', 'new']);
+    Object.assign(srv, structuredClone(backup));
+    srv.seq += 2e6;
+    await marc.sync();
+    const q = await marc.keyCheck(fam);
+    assert.equal(q.kind, 'earlier');
+    assert.equal((await marc.confirmKeys(fam, { code: q.code, deny: true })).denied, true);
+    assert.equal((await view(marc, fam)).denied, true);
+    Object.assign(srv, structuredClone(later));
+    srv.seq += 3e6;
+    await marc.sync();
+    assert.deepEqual([(await view(marc, fam)).check, (await view(marc, fam)).denied], [null, false]);
+  });
+
+  it('an entry nobody else has yet, a backup, another key change, and only then the answer here: it arrives everywhere', async () => {
+    for (const how of ['done', 'pending', 'restart']) {
+      const x = await family();
+      const { srv, anna, fam } = x;
+      let { marc } = x;
+      srv.epoch = 'a';
+      for (const d of [anna, marc]) await d.sync();
+      const backup = copyOf(srv);
+      await anna.removeMember(fam, 4);
+      await anna.sync();
+      await marc.sync();
+      await marc.save({ vaultId: fam, data: login('Nur bei Marc') });
+      await marc.sync();
+      Object.assign(srv, structuredClone(backup), { epoch: 'b' });
+      srv.seq += 1e6;
+      await anna.sync();
+      await anna.confirmKeys(fam, { code: (await anna.keyCheck(fam)).code });
+      const key = vc.newVaultKey();
+      if (how === 'pending') {
+        const cur = anna._open(srv.vaults.get(fam).members.get(2).sealedKey);
+        for (const [uid, m] of srv.vaults.get(fam).members) m.pendingKey = vc.sealNext(key, srv.accounts.get(uid).publicKey, cur, fam, 2);
+        srv.vaults.get(fam).pendingKeyRev = 2;
+        srv.seq++;
+      } else {
+        await anna.removeMember(fam, 4);
+        await anna.sync();
+      }
+      await marc.sync();
+      const q = await marc.keyCheck(fam);
+      assert.deepEqual([q.check, q.kind], ['key', 'new'], how);
+      await marc.confirmKeys(fam, { code: q.code });
+      if (how === 'restart') {
+        await marc.flush();
+        marc = await open(device(srv, 3, 'marc', marc.dir));
+      }
+      for (let i = 0; i < 2; i++) for (const s of [marc, anna]) await s.sync();
+      assert.deepEqual([await titles(marc, fam), await titles(anna, fam), marc.status().pending], [['Nur bei Marc', 'Router'], ['Nur bei Marc', 'Router'], 0], how);
+      assert.equal((await view(marc, fam)).check, null);
+    }
+  });
+
+  it('a change that waits, a backup and another key change of the same generation: asked before it goes out, also without `epoch`', async () => {
+    for (const ep of [true, false]) {
+      const { srv, anna, marc, fam } = await family();
+      if (ep) srv.epoch = 'a';
+      for (const d of [anna, marc]) await d.sync();
+      const backup = copyOf(srv);
+      await anna.removeMember(fam, 4);
+      await anna.sync();
+      await marc.sync();
+      srv.offline = true;
+      const { id } = await marc.save({ vaultId: fam, data: login('Wartet') });
+      await marc.sync();
+      srv.offline = false;
+      assert.equal(marc._state.outbox.length, 1);
+      Object.assign(srv, structuredClone(backup), ep ? { epoch: 'b' } : {});
+      srv.seq += 1e6;
+      await anna.sync();
+      await anna.confirmKeys(fam, { code: (await anna.keyCheck(fam)).code });
+      await anna.removeMember(fam, 4);
+      await anna.sync();
+      await marc.sync();
+      assert.equal(srv.items.get(id), undefined, `epoch ${ep}`);
+      assert.equal((await marc.keyCheck(fam)).kind, 'new');
+      await marc.confirmKeys(fam, { code: (await marc.keyCheck(fam)).code });
+      await marc.sync();
+      const now = anna._open(srv.vaults.get(fam).members.get(2).sealedKey);
+      assert.ok(opens(now, { ...srv.items.get(id), id, vaultId: fam }));
+      assert.equal(marc.status().pending, 0);
+    }
+  });
+
+  it('an answer from before a key change that comes after it: no question', async () => {
+    const { srv, anna, marc, fam } = await family();
+    const req = marc._req.bind(marc);
+    let late;
+    marc._req = async (m, p, o) => { const r = await req(m, p, o); if (m !== 'GET' && /vaults\/[^/]+$/.test(p) && !late) await new Promise((ok) => { late = ok; }); return r; };
+    const p = marc.renameVault(fam, 'Andere');
+    while (!late) await new Promise((ok) => { setTimeout(ok, 5); });
+    await anna.sync();
+    await anna.removeMember(fam, 4);
+    await anna.sync();
+    await marc.sync();
+    late();
+    await p;
+    assert.equal((await view(marc, fam)).check, null);
+    await marc.sync();
+    assert.deepEqual([marc._vault(fam).keyRev, srv.vaults.get(fam).keyRev, (await view(marc, fam)).name], [2, 2, 'Andere']);
+  });
+
+  it('key changes without an answer: only the last attempt is remembered, the vault\'s key stays', async () => {
+    const { srv, anna, fam } = await family();
+    let on = true;
+    const req = anna._req.bind(anna);
+    anna._req = async (m, p, o) => { if (on && /rekey\/start$/.test(p)) throw Object.assign(new Error('network'), { code: 'network' }); return req(m, p, o); };
+    await anna.removeMember(fam, 4).catch(() => {});
+    for (let i = 0; i < 60; i++) await anna._rekey(fam).catch(() => {});
+    const keys = anna._trust.vaults.get(fam).keys;
+    assert.deepEqual(keys.map((k) => [k.rev, !!k.tried]), [[1, false], [2, true]]);
+    assert.ok(anna._writeKey(anna._vault(fam)));
+    // also after a restart
+    const again = await open(device(srv, 2, 'pc', anna.dir));
+    await again.sync();
+    on = false;
+    await anna.sync();
+    await anna.sync();
+    assert.equal(srv.vaults.get(fam).keyRev, 2);
+    assert.ok(anna._trust.vaults.get(fam).keys.every((k) => !k.tried));
+    assert.equal((await view(anna, fam)).check, null);
   });
 
   it('a backup from before some changes: newer entries of the devices come back once, different ones as a copy', async () => {
@@ -636,10 +785,80 @@ describe('vault-trust: the record', () => {
       s.lock();
     }
     s = await open(device(srv, 2, 'pc', anna.dir));
-    await s.confirmKeys(pid, { code: (await s.keyCheck(pid)).code });
+    const own = await s.keyCheck(pid);
+    await s.confirmKeys(pid, { code: own.code, entries: own.entries.seen });
     await s.save({ vaultId: pid, data: login('Wieder') });
     await s.sync();
     assert.deepEqual([s.status().pending, await titles(s, pid)], [0, ['Eigenes', 'Wieder']]);
+  });
+
+  it('the own vault, its key not remembered any more: tried on every entry here with that key alone; what was shown counts, and only that', async () => {
+    const srv = vaultServer();
+    const anna = await setUp(device(srv, 2));
+    const pid = personal(anna);
+    const a = await anna.save({ vaultId: pid, data: login('Eins') });
+    await anna.save({ vaultId: pid, data: login('Zwei') });
+    await anna.sync();
+    await anna.flush();
+    anna.lock();
+    const forget = () => fs.rmSync(path.join(anna.dir, fs.readdirSync(anna.dir).find((f) => f.startsWith('known-'))));
+    forget();
+    const s = await open(device(srv, 2, 'pc', anna.dir));
+    const q = await s.keyCheck(pid);
+    assert.deepEqual([q.check, q.kind, { ...q.entries, seen: null }], ['key', 'personal', { total: 2, opens: 2, titles: ['Eins', 'Zwei'], seen: null }]);
+    await assert.rejects(s.confirmKeys(pid, { code: q.code }), code('safety'));
+    // another key named by the server, and one entry made with it: the others are read with keys known here, but not with that one
+    const key = vc.newVaultKey();
+    srv.vaults.get(pid).members.get(2).sealedKey = vc.sealKey(key, srv.accounts.get(2).publicKey);
+    const it = srv.items.get(a.id);
+    it.rev++;
+    it.blob = vc.encryptItem(key, { vaultId: pid, itemId: a.id, rev: it.rev }, { v: 1, ...login('Eins') });
+    it.seq = ++srv.seq;
+    srv.vaults.get(pid).seq = ++srv.seq;
+    await s.sync();
+    const bad = await s.keyCheck(pid);
+    assert.notEqual(bad.code, q.code);
+    assert.deepEqual([bad.entries.total, bad.entries.opens, bad.entries.titles], [2, 1, ['Eins']]);
+    await assert.rejects(s.confirmKeys(pid, { code: bad.code, entries: q.entries.seen }), code('safety'));
+    assert.equal((await view(s, pid)).check, 'key');
+    // none opens: refused
+    it.blob = vc.encryptItem(vc.newVaultKey(), { vaultId: pid, itemId: a.id, rev: ++it.rev }, { v: 1, ...login('Eins') });
+    it.seq = ++srv.seq;
+    await s.sync();
+    const none = await s.keyCheck(pid);
+    assert.deepEqual([none.entries.total, none.entries.opens], [2, 0]);
+    await assert.rejects(s.confirmKeys(pid, { code: none.code, entries: none.entries.seen }), code('safety'));
+  });
+
+  it('the own vault with one damaged entry: taken after a look at the others; the damaged one and a waiting change like it stay here', async () => {
+    const srv = vaultServer();
+    const anna = await setUp(device(srv, 2));
+    const pid = personal(anna);
+    const a = await anna.save({ vaultId: pid, data: login('Eins') });
+    const b = await anna.save({ vaultId: pid, data: login('Zwei') });
+    await anna.sync();
+    const it = srv.items.get(a.id);
+    it.blob = vc.encryptItem(vc.newVaultKey(), { vaultId: pid, itemId: a.id, rev: ++it.rev }, { v: 1, ...login('Eins') });
+    it.seq = ++srv.seq;
+    await anna.sync();
+    await anna.flush();
+    anna.lock();
+    fs.rmSync(path.join(anna.dir, fs.readdirSync(anna.dir).find((f) => f.startsWith('known-'))));
+    const s = await open(device(srv, 2, 'pc', anna.dir));
+    const rev = srv.items.get(b.id).rev;
+    s._setState({ ...s._state, outbox: [{ id: b.id, vaultId: pid, keyRev: 1, baseRev: rev, blob: vc.encryptItem(vc.newVaultKey(), { vaultId: pid, itemId: b.id, rev: rev + 1 }, { v: 1, ...login('Zwei', 'neu') }) }] });
+    const both = await s.keyCheck(pid);
+    assert.deepEqual([both.entries.total, both.entries.opens], [2, 0], 'an entry counts once, and only with its waiting change');
+    const c = { id: 'eintrag-nummer-drei', vaultId: pid, keyRev: 1, baseRev: 0 };
+    s._setState({ ...s._state, outbox: [{ ...c, blob: vc.encryptItem(vc.newVaultKey(), { vaultId: pid, itemId: c.id, rev: 1 }, { v: 1, ...login('Drei') }) }] });
+    const q = await s.keyCheck(pid);
+    assert.deepEqual([q.entries.total, q.entries.opens, q.entries.titles], [3, 1, ['Zwei']]);
+    assert.equal((await s.confirmKeys(pid, { code: q.code, entries: q.entries.seen })).check, null);
+    await s.save({ vaultId: pid, data: login('Vier') });
+    await s.sync();
+    await s.sync();
+    assert.deepEqual([srv.items.has(c.id), s._state.outbox.map((o) => o.id), s._state.items.has(a.id), srv.items.size], [false, [c.id], true, 3]);
+    assert.deepEqual(await titles(s, pid), ['Vier', 'Zwei']);
   });
 
   it('nothing readable on disk; gone with the account', async () => {

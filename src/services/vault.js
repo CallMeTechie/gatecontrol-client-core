@@ -51,6 +51,9 @@
  * service's own: `locked`, `wrong_password`, `recovery_key`, `weak_password`,
  * `read_only`, `too_large`, `no_setup`, `not_remembered`, `remember_failed`,
  * `unsupported`, `empty`, `import_encrypted`, `import_unknown`, `import_backup_codes` (a file of backup codes, no export),
+ * `copy_held` (another program holds a file of the vault just now), `user_key_damaged` (the right password, but its package
+ * holds no key: repairPassword or the recovery key), `not_damaged`, `recovery_key_damaged`, `access_damaged` (a trusted
+ * person's package), `key_mismatch`, `no_recovery_key` (confirmRecoveryKey without one),
  * `invalid_answer`, `hello_on` (remember while Windows
  * Hello is on); Windows Hello: `hello_unavailable`, `hello_off`, `hello_cancelled`, `hello_locked`, `hello_failed`,
  * `hello_invalid` (the Hello key is gone or changed: turned off), `hello_blocked` (too many tries); wifiScan(): `no_adapter`,
@@ -76,13 +79,28 @@ const vh = require('../utils/vault-hello');
 const vpdf = require('../utils/vault-pdf');
 const vkeys = require('../utils/vault-keys');
 const { t } = require('../i18n');
-const { accountJob } = require('../utils/account-job');
+const { accountJob, sharedCheck } = require('../utils/account-job');
 const Kind = require('../utils/answer-kind');
 
 const { MessengerError } = MessengerApi;
 
+/**
+ * Whether record `a` of an account is newer than `b` of the same one. Since plugin 1.8.3 `rev` begins at a multiple of 1024 of the
+ * account's own; a record from before counts from 1: then only what was counted is compared.
+ */
+function newerRev(a, b) {
+  const old = Math.min(a.rev, b.rev) < 1024;
+  return (old ? a.rev % 1024 : a.rev) > (old ? b.rev % 1024 : b.rev);
+}
+
 /** A file that is there, but that another program holds just now. */
 const HELD = ['EBUSY', 'EPERM', 'EACCES'];
+
+/**
+ * { from, until } (ms): trusted people named in this time may hold an empty package, nobody can tell from here — the person
+ * is asked once to seal it anew (emergency(): `check`). null: nobody is asked.
+ */
+const EMERGENCY_CHECK = { from: Date.parse('2026-10-23T21:09:00Z'), until: Date.parse('2027-04-02T05:49:28Z') };
 
 const DEFAULT_TIMING = {
   recheckMs: 30 * 60 * 1000,    // plugin there / not there: ask again
@@ -164,7 +182,7 @@ class VaultService extends EventEmitter {
   constructor({
     apiClient, log, dir = null, protect = null, clipboard = null, notificationCenter = null, pushClient = null,
     powerMonitor = null, deviceName = null, kdf = null, api = null, timing = {}, now = Date.now, wifiScan = null,
-    totpQr = null, hello = null, helloName = 'GateControl Vault', dialog = null, getMainWindow = null, trashItem = null,
+    totpQr = null, hello = null, emergencyCheck = EMERGENCY_CHECK, helloName = 'GateControl Vault', dialog = null, getMainWindow = null, trashItem = null,
   } = {}) {
     super();
     this.log = log || noopLog();
@@ -216,6 +234,8 @@ class VaultService extends EventEmitter {
     this._unreadable = 0;
     this._dataRev = 0;
     this._recovering = false;
+    this._newRecovery = null;     // { key, recoveryKey, password?: { kdf, userKeyPw }, sent } until confirmRecoveryKey()
+    this._sentRecovery = null;    // { userKeyRk, seen, userKeyPw (with a new master password), read? }: sent, but no answer came — what the server has settles it
     this._pendingSetup = null;    // createAccount() result until confirmSetup()
     this._made = new Set();
     this._bases = new Map();      // what entry() handed out → { id, vaultId, data }: a save says what it was made from
@@ -232,7 +252,11 @@ class VaultService extends EventEmitter {
     this._notices = [];
 
     this._mutex = Promise.resolve();
-    this._pendingWrite = null;
+    this._emergencyCheck = emergencyCheck;
+    this._damagedPw = null;          // the package a right password opened and found empty
+    this._locks = 0;                 // +1 on every lock (_since)
+    this._pendingWrites = new Map(); // owner → its state, not on disk yet
+    this._inWrite = null;            // { owner, state } being written just now
     this._writing = null;
     this._rememberOn = false;
     this._copied = null;
@@ -310,6 +334,7 @@ class VaultService extends EventEmitter {
     this._sync = { state: 'idle', code: null, at: null };
     this._avail = { state: 'unknown', reason: null, version: null, checkedAt: null };
     this._emit();
+    this._checking = null; // (one under way has set what was cleared here already, also with the same access)
     if (this._started) {
       try {
         await this.check();
@@ -356,6 +381,12 @@ class VaultService extends EventEmitter {
       unlocked: !!this._keys,
       recovering: this._recovering,
       setupPending: !!this._pendingSetup,
+      // the right password opened a package without a key here (repairPassword)
+      emergencyAsks: !!this._emergencyCheck, // emergency() may have trusted people to ask about
+      // a new recovery key was sent and no answer came: 'open' | 'taken' | 'not' (what the server has since said)
+      recoverySent: this._recoverySent(),
+      recoveryWithPassword: this._recoveryWithPassword(), // (a new master password went with it, and is still the one)
+      passwordDamaged: !!(this._damagedPw && s.account && s.account.userKeyPw === this._damagedPw),
       sync: { ...this._sync },
       lastSyncAt: s.lastSyncMs || null,
       pending: s.outbox.length,
@@ -398,12 +429,13 @@ class VaultService extends EventEmitter {
 
   /** Ask GET /api/v1/client/plugins (and GET account while not known) → status(). */
   check() {
-    if (this._checking) return this._checking;
-    this._checking = this._check().finally(() => { this._checking = null; });
-    return this._checking;
+    return sharedCheck(this, () => this._scopeNow(), () => this._check());
   }
 
   async _check() {
+    const scope = this._scopeNow();
+    // what was asked for the login before says nothing about this one: it is asked anew (sharedCheck)
+    const mine = () => { if (this._scopeNow() !== scope) throw fail('server_changed'); };
     try { await this._ensureLoaded(); } catch (err) {
       // the copy is held by another program: asked again soon
       this._setAvail('error', (err && err.code) || 'failed', this._avail.version);
@@ -419,12 +451,14 @@ class VaultService extends EventEmitter {
     let next = this.timing.recheckMs;
     try {
       const data = await this.api._call('GET', PLUGINS_PATH);
+      mine();
       const plugins = Array.isArray(data.plugins) ? data.plugins : [];
       const p = plugins.find((x) => x && x.id === vault.PLUGIN_ID);
       this._retry = 0;
       if (!p) this._setAvail('unavailable', 'not_installed', null);
       else this._setAvail('available', null, typeof p.version === 'string' ? p.version.slice(0, 40) : null);
     } catch (err) {
+      mine();
       if (err && err.status === 404) {
         this._retry = 0;
         this._setAvail('unavailable', 'unsupported', null);
@@ -442,6 +476,7 @@ class VaultService extends EventEmitter {
     }
     if (this._avail.state === 'available' && !this._state.account) {
       await this.refreshAccount().catch(() => {});
+      mine();
     }
     if (this._started) {
       this._timer = setTimeout(() => this.check().catch(() => {}), next);
@@ -461,10 +496,15 @@ class VaultService extends EventEmitter {
     return typeof this.api.scope === 'function' ? this.api.scope() : '';
   }
 
-  _req(method, p, { body, params, restore = false } = {}) {
+  _req(method, p, { body, params, restore = false, late = false } = {}) {
     // the server does not know this account (status().gone): nothing of ours goes into another one
     if (this._state.gone && method !== 'GET' && !restore) return Promise.reject(fail('account_gone'));
-    return this.api._call(method, vault.API_BASE + p, { body, params });
+    const owner = this._owner;
+    const scope = this._scopeNow();
+    // what is made from this copy goes nowhere with another login, and no answer of this login into another one's copy
+    if (method !== 'GET' && owner && vault.ownerKey(scope) !== owner) return Promise.reject(fail('locked'));
+    const ours = () => { if (!late && (this._scopeNow() !== scope || (owner && this._owner !== owner))) throw fail('locked'); };
+    return this.api._call(method, vault.API_BASE + p, { body, params }).then((r) => { ours(); return r; }, (err) => { ours(); throw err; });
   }
 
   _seg(id) {
@@ -488,7 +528,9 @@ class VaultService extends EventEmitter {
       let st = null;
       if (owner && this.dir) {
         try {
-          const raw = await this._readCopy(this._stateFile(owner));
+          // one that could not be written yet is newer than the file
+          const unwritten = this._pendingWrites.get(owner) || (this._inWrite && this._inWrite.owner === owner && this._inWrite.state);
+          const raw = unwritten ? JSON.stringify(vault.stateToJson(unwritten, owner)) : await this._readCopy(this._stateFile(owner));
           st = vault.stateFromJson(JSON.parse(raw), owner);
           if (!st) this.log.warn('Vault: local copy does not belong to this login, ignored');
         } catch (err) {
@@ -502,6 +544,8 @@ class VaultService extends EventEmitter {
       this.lock('server');
       this._wipeSetup();
       this._owner = owner;
+      this._sentRecovery = null;
+      this._damagedPw = null;
       this._state = st || vault.emptyState();
       this._loaded = true;
       this._rememberOn = !!(owner && this.dir && fs.existsSync(this._rememberFile(owner)));
@@ -514,13 +558,13 @@ class VaultService extends EventEmitter {
     return p;
   }
 
-  /** The copy's text; a file held for a moment is waited for → else an error 'copy_held'. */
-  async _readCopy(file) {
+  /** A file of this login (the copy's text; `encoding` null: bytes); one held for a moment is waited for → else an error 'copy_held'. */
+  async _readCopy(file, encoding = 'utf8') {
     for (let i = 0; ; i++) {
-      try { return await fs.promises.readFile(file, 'utf8'); } catch (err) {
+      try { return await fs.promises.readFile(file, encoding); } catch (err) {
         if (!err || !HELD.includes(err.code)) throw err;
         if (i >= this.timing.loadRetryMs.length) {
-          this.log.warn(`Vault: local copy cannot be read just now (${err.code})`);
+          this.log.warn(`Vault: ${path.basename(file).split('-')[0]} file cannot be read just now (${err.code})`);
           throw fail('copy_held');
         }
       }
@@ -536,26 +580,29 @@ class VaultService extends EventEmitter {
 
   _persist() {
     if (!this._owner || !this.dir) return;
-    this._pendingWrite = { owner: this._owner, state: this._state };
+    this._pendingWrites.set(this._owner, this._state);
     this._write();
   }
 
   _write() {
     clearTimeout(this._writeTimer);
-    if (!this._writing && this._pendingWrite) this._writing = this._writeLoop().finally(() => { this._writing = null; });
+    if (!this._writing && this._pendingWrites.size) this._writing = this._writeLoop().finally(() => { this._writing = null; });
   }
 
   async _writeLoop() {
     let tries = 0;
-    while (this._pendingWrite) {
-      const w = this._pendingWrite;
-      this._pendingWrite = null;
+    while (this._pendingWrites.size) {
+      const [owner, state] = this._pendingWrites.entries().next().value;
+      this._pendingWrites.delete(owner);
+      this._inWrite = { owner, state };
       try {
-        await atomicWrite(this._stateFile(w.owner), JSON.stringify(vault.stateToJson(w.state, w.owner)));
+        await atomicWrite(this._stateFile(owner), JSON.stringify(vault.stateToJson(state, owner)));
+        this._inWrite = null;
       } catch (err) {
+        this._inWrite = null;
         this.log.warn(`Vault: local copy not written (${err.code || err.message})`);
-        // never given up: a change not sent yet may be in no other place
-        this._pendingWrite = this._pendingWrite || w;
+        // never given up: a change not sent yet may be in no other place (behind the other logins' ones, which may go through)
+        if (!this._pendingWrites.has(owner)) this._pendingWrites.set(owner, state);
         if (tries >= this.timing.writeRetryMs.length) {
           this._writeTimer = setTimeout(() => this._write(), this.timing.writeAgainMs);
           if (this._writeTimer.unref) this._writeTimer.unref();
@@ -568,10 +615,11 @@ class VaultService extends EventEmitter {
 
   async _forgetCopy(owner) {
     if (!owner || !this.dir) return;
-    if (this._pendingWrite && this._pendingWrite.owner === owner) this._pendingWrite = null;
+    this._pendingWrites.delete(owner);
     await this.flush();
     // (one that could not be written is not tried again over the removed file)
-    if (this._pendingWrite && this._pendingWrite.owner === owner) { this._pendingWrite = null; clearTimeout(this._writeTimer); }
+    this._pendingWrites.delete(owner);
+    if (!this._pendingWrites.size) clearTimeout(this._writeTimer);
     for (const f of [this._stateFile(owner), this._rememberFile(owner)]) {
       try { await fs.promises.rm(f, { force: true }); } catch (err) { this.log.warn(`Vault: ${path.basename(f)} not removed (${err.code})`); }
     }
@@ -584,12 +632,13 @@ class VaultService extends EventEmitter {
   _settingsFile() { return this.dir ? path.join(this.dir, 'settings.json') : null; }
 
   _readSettings() {
-    const out = { autoLockMinutes: vault.DEFAULT_AUTO_LOCK };
+    const out = { autoLockMinutes: vault.DEFAULT_AUTO_LOCK, emergencyChecked: [] };
     const f = this._settingsFile();
     if (!f) return out;
     try {
       const o = JSON.parse(fs.readFileSync(f, 'utf8'));
       if (vault.AUTO_LOCK_CHOICES.includes(o.autoLockMinutes)) out.autoLockMinutes = o.autoLockMinutes;
+      if (Array.isArray(o.emergencyChecked)) out.emergencyChecked = o.emergencyChecked.filter((x) => typeof x === 'string' && vault.EMERGENCY_ID_RE.test(x)).slice(-200);
     } catch { /* defaults */ }
     return out;
   }
@@ -813,7 +862,15 @@ class VaultService extends EventEmitter {
       dirty = this._learn(x, { items: s.items }) || dirty;
       return x;
     });
-    for (const v of vaults) if (v.kind !== 'personal') for (const p of [v, v.pending]) dirty = (p && this._proven(v.id, p.keyRev, p.sealedKey)) || dirty;
+    for (const v of vaults) {
+      if (v.kind === 'personal') continue;
+      for (const p of [v, v.pending]) {
+        const key = p && this._open(p.sealedKey);
+        if (key) dirty = trust.named(tr, v.id, p.keyRev, key) || dirty;
+        dirty = (p && this._proven(v.id, p.keyRev, p.sealedKey)) || dirty;
+        if (key && p === v) dirty = trust.inForce(tr, v.id, v.keyRev, key) || dirty;
+      }
+    }
     if (dirty) this._saveTrust();
     let noted = s.hadKeys && !s.before ? s : { ...s, hadKeys: true, before: null };
     const marks = vaults.filter((v) => v.created && this._writeKey(v)).map(vault.vaultMark).filter((m) => !(s.sure || []).includes(m));
@@ -847,6 +904,32 @@ class VaultService extends EventEmitter {
   /** Did a person say that nobody made the vault's new key? */
   _denied(v) { return this._checkOf(v) === 'key' && trust.isDenied(this._trust, v.id, this._askedKey(v)); }
 
+  /** What kind of question the key is: 'earlier' (the vault had a later one: a backup was put in), 'personal' (not remembered any more), else 'new'. */
+  _askKind(v) {
+    if (v.kind === 'personal') return 'personal';
+    return trust.earlier(this._trust, v.id, vault.wantedKeyRev(v), this._askedKey(v)) ? 'earlier' : 'new';
+  }
+
+  /**
+   * For the question about the own vault: every entry here, with a change of it that still waits, tried now with the key that is
+   * asked about and with no other → { total, opens, titles (of the ones it opens), seen }. `seen` stands for exactly this answer:
+   * the confirmation names it. One that does not open may be damaged, or the key somebody else's: the person looks at the titles.
+   */
+  _askEntries(v) {
+    const key = this._askedKey(v);
+    const entries = new Map(); // id → its title, null: not (all of it) opened
+    const put = (i) => {
+      let title = null;
+      try { title = String(vc.decryptItem(key, i).title || ''); } catch { /* another key's, or damaged */ }
+      entries.set(i.id, entries.get(i.id) === null ? null : title);
+    };
+    for (const i of this._state.items.values()) if (i.vaultId === v.id && i.blob) put(i);
+    for (const o of this._state.outbox) if (o.vaultId === v.id && o.blob) put({ id: o.id, vaultId: o.vaultId, rev: o.baseRev + 1, blob: o.blob });
+    const open = [...entries].filter(([, title]) => title !== null).sort((a, b) => a[1].localeCompare(b[1], 'de', { sensitivity: 'base' }) || (a[0] < b[0] ? -1 : 1));
+    const seen = crypto.createHash('sha256').update(JSON.stringify([trust.keyCode(key), entries.size, open])).digest('hex').slice(0, 16);
+    return { total: entries.size, opens: open.length, titles: open.map(([, title]) => title), seen };
+  }
+
   /** What a person has to look at before this vault goes on: null | 'key' (a new key) | 'members' (before a key change). */
   _checkOf(v) {
     if (v.lost) return null;
@@ -857,7 +940,7 @@ class VaultService extends EventEmitter {
   }
 
   /**
-   * What is asked about a vault → { check: null | 'key' | 'members', code, denied, members: [{ userId, name, safetyNumber,
+   * What is asked about a vault → { check: null | 'key' | 'members', kind? ('new' | 'earlier' | 'personal', with 'key'), entries? ('personal': { total, opens, titles, seen }, _askEntries()), code, denied, members: [{ userId, name, safetyNumber,
    * changed }] }. 'key': the vault got a new key that this app cannot place (changed by an older app); until a person
    * confirms it, entries stay readable and changes wait on this device (`denied`: a person said that nobody made it —
    * the same, and the page keeps warning). 'members': the vault needs a new key, and these
@@ -869,15 +952,15 @@ class VaultService extends EventEmitter {
     const v = this._vault(vaultId);
     if (!v) throw fail('not_found');
     const check = this._checkOf(v);
-    if (check === 'key') return { check, code: trust.keyCode(this._askedKey(v)), denied: this._denied(v), members: [] };
+    if (check === 'key') return { check, kind: this._askKind(v), ...(v.kind === 'personal' ? { entries: this._askEntries(v) } : {}), code: trust.keyCode(this._askedKey(v)), denied: this._denied(v), members: [] };
     return { check, code: null, denied: false, members: check === 'members' ? this._asks.get(v.id).map(({ publicKey, ...m }) => ({ ...m })) : [] };
   }
 
   /**
-   * A person confirmed what keyCheck() showed: { code } the new key ({ code, deny: true }: nobody made it), or { members: [{ userId, safetyNumber }] } the
+   * A person confirmed what keyCheck() showed: { code } the new key (the own vault: with `entries`, the `seen` of its entries; { code, deny: true }: nobody made it), or { members: [{ userId, safetyNumber }] } the
    * members' numbers — exactly what was shown, anything else is refused ('safety').
    */
-  async confirmKeys(vaultId, { code = null, deny = false, members = null } = {}) {
+  async confirmKeys(vaultId, { code = null, deny = false, members = null, entries = null } = {}) {
     await this._ensureLoaded();
     this._needKeys();
     const v = this._vault(vaultId);
@@ -886,8 +969,12 @@ class VaultService extends EventEmitter {
     if (check === 'key') {
       const key = this._askedKey(v);
       if (code !== trust.keyCode(key)) throw fail('safety');
+      if (v.kind === 'personal' && !deny) {
+        const n = this._askEntries(v);
+        if (entries !== n.seen || (n.total && !n.opens)) throw fail('safety');
+      }
       if (deny) trust.deny(this._trust, v.id, key);
-      else trust.confirm(this._trust, v.id, vault.wantedKeyRev(v), key, v.pending ? this._open(v.sealedKey) : null);
+      else trust.confirm(this._trust, v.id, vault.wantedKeyRev(v), key);
     } else if (check === 'members') {
       const shown = new Map((Array.isArray(members) ? members : []).map((m) => [m && m.userId, m && m.safetyNumber]));
       const asked = this._asks.get(v.id);
@@ -921,8 +1008,21 @@ class VaultService extends EventEmitter {
     this.syncSoon();
   }
 
+  /** → a check after waiting: throws `locked` once another login is there (its account is none of ours). */
+  _sameLogin() {
+    const owner = this._owner;
+    return () => { if (this._owner !== owner || vault.ownerKey(this._scopeNow()) !== owner) throw fail('locked'); };
+  }
+
+  /** → a question to ask after waiting: has nothing been locked, and is it still this login? */
+  _since() {
+    const [locks, owner] = [this._locks, this._owner];
+    return () => this._locks === locks && this._owner === owner;
+  }
+
   /** Forget every key and everything decrypted. reason: manual | timeout | hidden | system | server | account */
   lock(reason = 'manual') {
+    this._locks++;
     clearTimeout(this._lockTimer);
     this._lockTimer = null;
     const was = !!this._keys;
@@ -936,6 +1036,7 @@ class VaultService extends EventEmitter {
     this._keysDraft = null;
     this._backupFiles.clear();
     this._recovering = false;
+    this._wipeNewRecovery();
     // a setup not yet confirmed holds keys too: it starts over after a lock
     this._wipeSetup();
     // a copied secret does not outlive the unlock (only while it is still what we put there)
@@ -1047,7 +1148,7 @@ class VaultService extends EventEmitter {
     return {
       id: v.id, kind: v.kind, personal: v.kind === 'personal', name: x.name, role: v.role,
       canWrite: vault.canWrite(v), canManage: vault.canManage(v), ownerId: v.ownerId, keyRev: v.keyRev,
-      needsRekey: v.needsRekey, rekeying: !!v.pending, check: this._checkOf(v), denied: this._denied(v), members: v.members.map((m) => ({ ...m })),
+      needsRekey: v.needsRekey, rekeying: !!v.pending, check: this._checkOf(v), ...(this._checkOf(v) === 'key' ? { checkKind: this._askKind(v) } : {}), denied: this._denied(v), members: v.members.map((m) => ({ ...m })),
       updatedAt: v.updatedAt, count, trash, lost: v.lost || null,
     };
   }
@@ -1146,7 +1247,9 @@ class VaultService extends EventEmitter {
   /** GET account: is Vault set up here? → status(). */
   async refreshAccount() {
     await this._ensureLoaded();
+    const mine = this._sameLogin();
     const a = vault.parseAccountAnswer(await this._req('GET', 'account'));
+    mine();
     if (!a) throw fail('invalid_answer');
     this._takeAccount(a.account);
     return this.status();
@@ -1173,6 +1276,7 @@ class VaultService extends EventEmitter {
       }
       return false;
     }
+    if (this._sentRecovery) this._sentRecovery.seen = true;
     const rec = (a) => JSON.stringify([a.kdf.alg, a.kdf.m, a.kdf.t, a.kdf.p, a.kdf.salt, a.userKeyPw, a.userKeyRk, a.privateKeyEnc]);
     const same = rec(account) === rec(mine);
     this._setState({ ...s, account, known: true, gone: null, kept: same ? s.kept || null : s.kept || mine });
@@ -1195,7 +1299,7 @@ class VaultService extends EventEmitter {
     if (typeof password !== 'string' || !password) throw fail('invalid');
     await this._ready;
     let own = null;
-    try { own = this._anyRecord(a, (x) => { vc.wipe(vc.unlock(x, password)); return x; }, { older: true }); } catch { throw fail(this._newerThanKept(password) ? 'password_changed' : 'wrong_password'); }
+    try { own = this._anyRecord(a, (x) => { vc.wipe(vc.unlock(x, password)); return x; }, { older: true }); } catch (err) { throw fail(this._passwordCode(err, password)); }
     const k = this._writeKey(p);
     if (!k || this._trust.hold) throw fail('locked');
     const name = this._with(p, p.keyRev, (key) => vc.decryptName(key, p.id, p.nameEnc)) || t('vault.personalName');
@@ -1226,7 +1330,9 @@ class VaultService extends EventEmitter {
 
   /** Is the account on the server still ours? Before anything that changes or deletes it. */
   async _ours() {
+    const mine = this._sameLogin();
     const a = vault.parseAccountAnswer(await this._req('GET', 'account'));
+    mine();
     if (!a) throw fail('invalid_answer');
     if (!this._takeAccount(a.account)) throw fail('account_gone');
   }
@@ -1242,11 +1348,17 @@ class VaultService extends EventEmitter {
     return this.status();
   }
 
-  async _wipeCopy() {
-    const owner = this._owner;
-    const known = this._state.account && trust.fileName(vc.unb64(this._state.account.publicKey));
-    this.lock('account');
-    this._setState({ ...vault.emptyState(), known: true });
+  /** Whose copy this is: its login and the name of its key file. */
+  _copyNow() {
+    return { owner: this._owner, known: this._state.account && trust.fileName(vc.unb64(this._state.account.publicKey)) };
+  }
+
+  /** Removes a copy: the one open here, or of a login that is no longer the one of now (that one's stays as it is). */
+  async _wipeCopy({ owner, known } = this._copyNow()) {
+    if (owner === this._owner && vault.ownerKey(this._scopeNow()) === owner) {
+      this.lock('account');
+      this._setState({ ...vault.emptyState(), known: true });
+    }
     await this._forgetCopy(owner);
     if (known) this._trustMem.delete(known);
     if (known && this.dir) await fs.promises.rm(path.join(this.dir, known), { force: true }).catch(() => {});
@@ -1282,12 +1394,18 @@ class VaultService extends EventEmitter {
       if (!account) throw fail('invalid_answer');
     } catch (err) {
       // offline: the person may try again with the same recovery key; refused: start over
-      if (!(err && err.transient)) {
+      if (!(err && err.transient) && this._pendingSetup === p) {
         this._wipeSetup();
         this._emit();
         if (err && err.code === 'exists') this.refreshAccount().catch(() => {});
       }
       throw err;
+    }
+    if (this._pendingSetup !== p) {
+      // locked meanwhile: the account is there, its keys are wiped here. It opens with the master password
+      if (!this._state.account) this._setState({ ...vault.emptyState(), account, known: true });
+      this._emit();
+      throw fail('locked');
     }
     this._pendingSetup = null;
     const { userKey, publicKey, secretKey, personalKey } = p.keys;
@@ -1313,15 +1431,28 @@ class VaultService extends EventEmitter {
       return fn(account);
     } catch (err) {
       const { kept } = this._state;
-      if (!kept || (older && account.rev > kept.rev)) throw err;
-      return fn(kept);
+      if (!kept || (older && newerRev(account, kept))) throw err;
+      try { return fn(kept); } catch (again) { throw err && err.code === 'user_key_damaged' ? err : again; }
     }
+  }
+
+  /**
+   * Why `password` did not open the account → an error code. `user_key_damaged`: it is the right one, but what it opens
+   * holds no key (status().passwordDamaged from then on, until the package is another one).
+   */
+  _passwordCode(err, password) {
+    if (err && err.code === 'user_key_damaged' && this._state.account) {
+      this._damagedPw = this._state.account.userKeyPw;
+      this._emit();
+      return 'user_key_damaged';
+    }
+    return this._newerThanKept(password) ? 'password_changed' : 'wrong_password';
   }
 
   /** The password was right here before the server had a newer record: changed on another device, it seems. Opens nothing. */
   _newerThanKept(password) {
     const { account, kept } = this._state;
-    if (!account || !kept || account.rev <= kept.rev) return false;
+    if (!account || !kept || !newerRev(account, kept)) return false;
     try { vc.wipe(vc.unlock(kept, password)); return true; } catch { return false; }
   }
 
@@ -1337,16 +1468,19 @@ class VaultService extends EventEmitter {
   async unlock({ password } = {}) {
     if (typeof password !== 'string' || !password) throw fail('invalid');
     let account = await this._accountForUnlock();
+    let why = null;
+    const same = this._since();
     try {
       this._opened(vc.unlock(account, password));
       if (this._state.kept) this._setState({ ...this._state, kept: null });
       return this.status();
     } catch (err) {
-      if (!this._state.kept && (!(err instanceof vc.VaultCryptoError) || err.code !== 'decrypt')) throw fail('invalid');
+      why = err;
+      if (!this._state.kept && (!(err instanceof vc.VaultCryptoError) || !['decrypt', 'user_key_damaged'].includes(err.code))) throw fail('invalid');
     }
     // the server's record is not newer than the one that last opened here (a backup): that one still opens the copy
     const kept = this._state.kept;
-    if (kept && account.rev <= kept.rev) {
+    if (kept && !newerRev(account, kept)) {
       try {
         this._opened(vc.unlock(kept, password));
         return this.status();
@@ -1355,12 +1489,13 @@ class VaultService extends EventEmitter {
     // changed on another device meanwhile? ask once
     const before = account.rev;
     try { await this.refreshAccount(); } catch { /* offline: the copy decides */ }
+    if (!same()) throw fail('locked');
     account = this._state.account;
-    if (!account || account.rev === before) throw fail(this._newerThanKept(password) ? 'password_changed' : 'wrong_password');
+    if (!account || account.rev === before) throw fail(this._passwordCode(why, password));
     try {
       this._opened(vc.unlock(account, password));
-    } catch {
-      throw fail(this._newerThanKept(password) ? 'password_changed' : 'wrong_password');
+    } catch (err) {
+      throw fail(this._passwordCode(err, password));
     }
     return this.status();
   }
@@ -1370,10 +1505,19 @@ class VaultService extends EventEmitter {
     const account = await this._accountForUnlock();
     if (!this._protectAvailable()) throw fail('unsupported');
     if (!this._rememberOn || !this._owner || !this.dir) throw fail('not_remembered');
+    const same = this._since();
     let buf;
+    let file;
     try {
-      buf = Buffer.from(this.protect.decrypt(await fs.promises.readFile(this._rememberFile(this._owner))));
-    } catch {
+      file = await this._readCopy(this._rememberFile(this._owner), null);
+      // the file may have been waited for: locked or another login meanwhile, nothing opens and nothing is turned off
+      if (!same()) throw fail('locked');
+      if (this._keys) return this.status();
+      buf = Buffer.from(this.protect.decrypt(file));
+    } catch (err) {
+      if (!same()) throw fail('locked');
+      // held by another program just now: it stays on, the password opens the vault meanwhile
+      if (err && err.code === 'copy_held') throw err;
       await this.setSettings({ remember: false }).catch(() => {});
       throw fail('remember_failed');
     }
@@ -1432,12 +1576,13 @@ class VaultService extends EventEmitter {
     return this._helloChecking;
   }
 
-  /** The record of this login (DPAPI-opened), or null. */
+  /** The record of this login (DPAPI-opened), or null; held by another program for long → an error 'copy_held'. */
   async _readHello(owner) {
     let raw;
     try {
-      raw = await fs.promises.readFile(this._helloFile(owner));
-    } catch {
+      raw = await this._readCopy(this._helloFile(owner), null);
+    } catch (err) {
+      if (err && err.code === 'copy_held') throw err;
       return null;
     }
     try {
@@ -1489,8 +1634,8 @@ class VaultService extends EventEmitter {
     let check;
     try {
       check = vc.unlock(this._state.account, password);
-    } catch {
-      throw fail('wrong_password');
+    } catch (err) {
+      throw fail(err && err.code === 'user_key_damaged' ? this._passwordCode(err, password) : 'wrong_password');
     }
     const same = this._keys === keys && check.userKey.length === keys.userKey.length && Buffer.from(check.userKey).equals(Buffer.from(keys.userKey));
     vc.wipe(check);
@@ -1583,14 +1728,17 @@ class VaultService extends EventEmitter {
     if (this._helloFails >= vh.MAX_FAILS) throw fail('hello_blocked');
     if (!this._protectAvailable()) throw fail('hello_unavailable');
     const owner = this._owner;
+    const same = this._since();
     const record = await this._readHello(owner);
+    if (!same()) throw fail('locked');
+    if (this._keys) return this.status();
     if (!record || record.keyName !== this._helloKeyName(owner)) {
       this.log.warn('Vault: Windows Hello record unreadable, turned off');
       await this._forgetHello(owner);
       throw fail('hello_invalid');
     }
     const res = await this.hello.sign(record.keyName, Buffer.from(record.challenge, 'base64url'));
-    if (this._owner !== owner) {
+    if (!same()) {
       if (res) wipeBytes(res.signature);
       throw fail('locked');
     }
@@ -1642,9 +1790,28 @@ class VaultService extends EventEmitter {
     try {
       this._opened(this._anyRecord(account, (a) => vc.unlockWithRecovery(a, recoveryKey), { older: true }), { recovering: true });
     } catch (err) {
-      throw fail(err && err.code === 'recovery_key' ? 'recovery_key' : 'wrong_password');
+      throw fail(err && ['recovery_key', 'recovery_key_damaged'].includes(err.code) ? err.code : 'wrong_password');
     }
     return this.status();
+  }
+
+  /**
+   * After recover(): the new master password, and the new recovery key to show. Nothing is changed yet — the old password and
+   * the old recovery key go on until confirmRecoveryKey(); a lock or cancelRecoveryKey() drops both new ones.
+   */
+  async prepareRecovery({ password } = {}) {
+    const keys = this._needKeys();
+    if (!this._recovering) throw fail('invalid');
+    if (!vault.goodMasterPassword(password)) throw fail('weak_password');
+    await this._ready;
+    const { account } = this._state;
+    if (this._keys !== keys) throw fail('locked');
+    if (!account || !vc.isUserKey(account, keys.userKey)) throw fail('key_mismatch');
+    const { kdf, userKeyPw } = vc.changePassword(account, keys, password, this.kdfOpts);
+    this._wipeNewRecovery();
+    this._newRecovery = { ...vc.newRecoveryKey(), password: { kdf, userKeyPw }, sent: false };
+    this.touch();
+    return { recoveryKey: this._newRecovery.recoveryKey };
   }
 
   /** After recover(): a new master password and a new recovery key → { recoveryKey } (show once). Needs the server. */
@@ -1663,6 +1830,111 @@ class VaultService extends EventEmitter {
     return { recoveryKey };
   }
 
+  /**
+   * The package of the master password holds no key (user_key_damaged): with the vault open here — Windows Hello, a kept
+   * sign-in — the person types the same password once more and the key in use is sealed with it. Only then: a wrong password
+   * (`wrong_password`) or a sound package (`not_damaged`) changes nothing, nor does a key that is not this account's.
+   */
+  async repairPassword({ password } = {}) {
+    await this._ensureLoaded();
+    const keys = this._needKeys();
+    if (typeof password !== 'string' || !password) throw fail('invalid');
+    await this._ready;
+    const same = this._since();
+    await this.refreshAccount();
+    if (!same() || this._keys !== keys) throw fail('locked');
+    await this._updateAccount((account, k) => {
+      if (!same()) throw fail('locked');
+      let why = null;
+      try { vc.wipe(vc.unlock(account, password)); } catch (err) { why = err; }
+      if (!why) throw fail('not_damaged');
+      if (why.code !== 'user_key_damaged') throw fail('wrong_password');
+      return { body: vc.changePassword(account, k, password, this.kdfOpts), extra: null };
+    });
+    this._damagedPw = null;
+    this._emit();
+    return this.status();
+  }
+
+  _wipeNewRecovery() {
+    if (this._newRecovery) vc.wipe({ key: this._newRecovery.key });
+    this._newRecovery = null;
+  }
+
+  /**
+   * Another recovery key for the vault that is open: the master password once more, then the new key to show. Nothing is
+   * changed yet — the one of now goes on until confirmRecoveryKey(); a lock or cancelRecoveryKey() drops the new one.
+   */
+  async newRecoveryKey({ password } = {}) {
+    await this._ensureLoaded();
+    const keys = this._needKeys();
+    if (this._recovering) throw fail('invalid');
+    if (typeof password !== 'string' || !password) throw fail('invalid');
+    const same = this._since();
+    await this._ready;
+    await this.refreshAccount();
+    const { account } = this._state;
+    if (!same() || this._keys !== keys) throw fail('locked');
+    if (!account) throw fail('no_account');
+    if (!vc.isUserKey(account, keys.userKey)) throw fail('key_mismatch');
+    try { vc.wipe(vc.unlock(account, password)); } catch (err) { throw fail(this._passwordCode(err, password)); }
+    this._wipeNewRecovery();
+    this._newRecovery = { ...vc.newRecoveryKey(), sent: false };
+    this.touch();
+    return { recoveryKey: this._newRecovery.recoveryKey };
+  }
+
+  _recoverySent() {
+    const x = this._sentRecovery;
+    if (!x) return null;
+    const { account } = this._state;
+    if (account && account.userKeyRk === x.userKeyRk) return 'taken';
+    return x.read ? null : x.seen ? 'not' : 'open';
+  }
+
+  _recoveryWithPassword() {
+    const x = this._sentRecovery;
+    if (!x || !x.userKeyPw) return false;
+    return this._recoverySent() !== 'taken' || this._state.account.userKeyPw === x.userKeyPw;
+  }
+
+  /** The person has read how it ended (status().recoverySent). */
+  async recoverySeen() {
+    // it may still be on its way: should it arrive after all, that is said
+    if (this._recoverySent() === 'taken') this._sentRecovery = null;
+    else if (this._sentRecovery) this._sentRecovery.read = true;
+    this._emit();
+    return this.status();
+  }
+
+  /** The person has kept it: from now on the new recovery key opens the account, the one before no longer. */
+  async confirmRecoveryKey() {
+    this._needKeys();
+    const made = this._newRecovery;
+    if (!made) throw fail('no_recovery_key');
+    await this._updateAccount((account, keys) => {
+      if (this._newRecovery !== made) throw fail('locked');
+      const body = { ...vc.changeRecovery(account, keys, made), ...(made.password || {}) };
+      made.userKeyRk = body.userKeyRk; // (a second try sends the same package)
+      // (an answer that does not come leaves it open which one counts)
+      made.sent = true;
+      this._sentRecovery = { userKeyRk: body.userKeyRk, seen: false, userKeyPw: made.password ? body.userKeyPw : null };
+      return { body, extra: null };
+    });
+    this._sentRecovery = null;
+    if (made.password) this._recovering = false;
+    if (this._newRecovery === made) this._wipeNewRecovery();
+    this._emit();
+    return this.status();
+  }
+
+  /** Not wanted → { unsure }: whether the new one may already be at the server (sent, no answer): then both are to be kept. */
+  async cancelRecoveryKey() {
+    const unsure = !!(this._newRecovery && this._newRecovery.sent);
+    this._wipeNewRecovery();
+    return { unsure };
+  }
+
   /** A new master password (the user key stays — nothing else changes). `current` is checked first. */
   async changePassword({ current, password } = {}) {
     const keys = this._needKeys();
@@ -1671,23 +1943,35 @@ class VaultService extends EventEmitter {
     await this._ready;
     try {
       vc.wipe(vc.unlock(this._state.account, current));
-    } catch {
-      throw fail('wrong_password');
+    } catch (err) {
+      throw fail(err && err.code === 'user_key_damaged' ? this._passwordCode(err, current) : 'wrong_password');
     }
+    const same = this._since();
     if (!this._keys || this._keys !== keys) throw fail('locked');
-    await this._updateAccount((account, k) => ({ body: vc.changePassword(account, k, password, this.kdfOpts), extra: null }));
+    await this._updateAccount((account, k) => {
+      if (!same()) throw fail('locked');
+      return { body: vc.changePassword(account, k, password, this.kdfOpts), extra: null };
+    });
     return this.status();
   }
 
   async _updateAccount(make) {
+    // another person signed in meanwhile: what is made here is not for their account, and what comes back is not ours
+    const mine = this._sameLogin();
     for (let i = 0; i < 2; i++) {
       await this._ours();
+      mine();
       const keys = this._needKeys();
       const account = this._state.account;
       if (!account) throw fail('no_account');
+      // what is sealed anew is this account's key, or nothing is sent
+      if (!vc.isUserKey(account, keys.userKey)) throw fail('key_mismatch');
       const { body, extra } = make(account, keys);
+      // whose packages these are: the server takes them for no other account (older plugins do not look at it)
+      body.publicKey = account.publicKey;
       try {
         const a = vault.parseAccount((await this._req('PUT', 'account', { body })).account);
+        mine();
         if (!a) throw fail('invalid_answer');
         if (!this._takeAccount(a)) throw fail('invalid_answer');
         this._setState({ ...this._state, kept: null });
@@ -1696,6 +1980,7 @@ class VaultService extends EventEmitter {
         // another device changed it meanwhile: take theirs and do it again on top
         const cur = err && err.code === 'conflict' && err.body ? vault.parseAccount(err.body.account) : null;
         if (!cur) throw err;
+        mine();
         if (!this._takeAccount(cur)) throw fail('account_gone');
       }
     }
@@ -1708,9 +1993,10 @@ class VaultService extends EventEmitter {
     this._needKeys();
     if (confirm !== 'DELETE') throw fail('invalid');
     await this._ours();
-    const r = await this._req('POST', 'account/delete', { body: { confirm: 'DELETE' } });
+    const copy = this._copyNow();
+    const r = await this._req('POST', 'account/delete', { body: { confirm: 'DELETE' }, late: true });
     if (!r || r.account !== null) throw fail('invalid_answer');
-    await this._wipeCopy();
+    await this._wipeCopy(copy);
     this._emit();
     return this.status();
   }
@@ -1733,7 +2019,7 @@ class VaultService extends EventEmitter {
       do {
         this._again = false;
         r = await this._syncOnce();
-      } while (this._again && r.state === 'done');
+      } while (this._again && (r.state === 'done' || r.state === 'idle'));
       return r;
     })().finally(() => { this._syncing = null; });
     return this._syncing;
@@ -1741,6 +2027,7 @@ class VaultService extends EventEmitter {
 
   async _syncOnce() {
     await this._ensureLoaded();
+    const owner = this._owner;
     this._sync = { ...this._sync, state: 'running' };
     this._emit();
     let res;
@@ -1751,7 +2038,10 @@ class VaultService extends EventEmitter {
       res = { state: err && err.transient ? 'offline' : 'error', code: (err && err.code) || 'failed' };
       if (!(err && err.transient)) this.log.warn(`Vault: sync failed (${res.code})`);
     }
-    this._sync = { ...res, at: this.now() };
+    // it was the sync of the login before: how it ended says nothing about this one's copy
+    const other = this._owner !== owner || vault.ownerKey(this._scopeNow()) !== owner;
+    if (other) res = { state: 'idle', code: null };
+    this._sync = { ...res, at: other ? null : this.now() };
     this._emit();
     if (res.state === 'done' && this._keys) await this._runRekeys();
     return res;
@@ -1778,7 +2068,11 @@ class VaultService extends EventEmitter {
     return [...new Set(outbox.map((o) => o.vaultId))].every((id) => {
       const here = this._vault(id);
       const there = page.vaults.find((v) => v.id === id);
-      return !here || (!!there && !(here.created && there.created && here.created !== there.created));
+      if (!here) return true;
+      if (!there || (here.created && there.created && here.created !== there.created)) return false;
+      // another key of the same generation by now (the server compares that alone, and would take it): what it is comes first
+      const keys = (v) => [v, v.pending].filter(Boolean);
+      return here.kind === 'personal' || !keys(here).some((a) => keys(there).some((b) => a.keyRev === b.keyRev && a.sealedKey !== b.sealedKey));
     });
   }
 
@@ -1865,7 +2159,7 @@ class VaultService extends EventEmitter {
     for (let round = 0; round < 60 && this._keys && this._state.outbox.length; round++) {
       this._rekeyOutbox();
       // a vault whose new key a person still has to confirm: its saves wait here
-      const ready = this._state.outbox.filter((o) => { const v = this._vault(o.vaultId); return (!v || (this._writeKey(v) && !(this._state.back || []).includes(v.id))) && !held.has(o.id); });
+      const ready = this._state.outbox.filter((o) => { const v = this._vault(o.vaultId); return (!v || (this._writeKey(v) && !(this._state.back || []).includes(v.id) && !this._shut(v, o))) && !held.has(o.id); });
       if (!ready.length) break;
       const [batch] = vault.batches(ready);
       const results = vault.parseSaveResults(await this._req('POST', 'items', { body: { items: batch, device: this.deviceName } }));
@@ -1972,6 +2266,13 @@ class VaultService extends EventEmitter {
     this._rebuild();
     this._emit();
     return stale;
+  }
+
+  /** A waiting change of the own vault that its key does not open (the person took the key all the same): it stays here, nobody could read it. */
+  _shut(v, o) {
+    const w = v.kind === 'personal' ? this._writeKey(v) : null;
+    if (!w || o.keyRev !== w.keyRev) return false;
+    try { vc.decryptItem(w.key, { id: o.id, vaultId: o.vaultId, rev: o.baseRev + 1, blob: o.blob }); return false; } catch { return true; }
   }
 
   /** Is this save encrypted with `key` (not only with one of the same generation)? */
@@ -2479,6 +2780,13 @@ class VaultService extends EventEmitter {
 
   _applyVault(v) {
     const s = this._state;
+    const here = s.vaults.find((x) => x.id === v.id);
+    if (here && v.keyRev < here.keyRev) {
+      // an answer from before a key change that came late (or a backup was put in): the sync says what is there now
+      this.syncSoon();
+      const y = this._views.find((x) => x.vault.id === v.id);
+      return y ? this._vaultView(y) : null;
+    }
     const vaults = s.vaults.some((x) => x.id === v.id) ? s.vaults.map((x) => (x.id === v.id ? v : x)) : [...s.vaults, v];
     this._setState({ ...s, vaults });
     this._rebuild();
@@ -2686,7 +2994,7 @@ class VaultService extends EventEmitter {
       newRev = v.keyRev + 1;
       const sealed = v.members.map((m) => ({ userId: m.userId, sealedKey: vc.sealNext(key, m.userId === me ? keys.publicKey : pks.get(m.userId), cur, vaultId, newRev) }));
       // remembered before it is sent: an interrupted change goes on with it
-      trust.add(this._trust, vaultId, newRev, key);
+      trust.attempt(this._trust, vaultId, newRev, key);
       this._saveTrust();
       let nv;
       try {
@@ -2746,7 +3054,23 @@ class VaultService extends EventEmitter {
     await this._ensureLoaded();
     const r = vault.parseEmergencyList(await this._req('GET', 'emergency'));
     if (!r) throw fail('invalid_answer');
-    return r;
+    const w = this._emergencyCheck;
+    const asks = (e) => {
+      const at = Date.parse(e.createdAt || '');
+      return !!w && e.status === 'ready' && at >= w.from && at < w.until && !this._settings.emergencyChecked.includes(e.id);
+    };
+    return { ...r, granted: r.granted.map((e) => ({ ...e, check: asks(e) })) };
+  }
+
+  /** The person answered the question about this trusted person (sealed anew, or not wanted): not asked again on this PC. */
+  async emergencyChecked(id) {
+    if (typeof id !== 'string' || !vault.EMERGENCY_ID_RE.test(id)) throw fail('invalid');
+    if (!this._settings.emergencyChecked.includes(id)) {
+      this._settings = { ...this._settings, emergencyChecked: [...this._settings.emergencyChecked, id].slice(-200) };
+      const f = this._settingsFile();
+      if (f) await atomicWrite(f, JSON.stringify(this._settings));
+    }
+    return {};
   }
 
   /** Names a trusted person: the user key sealed to them, released after waitHours (1–720) → Emergency. */
@@ -2794,7 +3118,7 @@ class VaultService extends EventEmitter {
     const access = vault.parseAccess(await this._req('GET', `emergency/${id}/access`));
     if (!access) throw fail('invalid_answer');
     let grantor;
-    try { grantor = vc.openEmergency(access, mine); } catch { throw fail('decrypt'); }
+    try { grantor = vc.openEmergency(access, mine); } catch (err) { throw fail(err && err.code === 'access_damaged' ? 'access_damaged' : 'decrypt'); }
     const keysByVault = new Map();
     try {
       for (const v of access.vaults) {
@@ -3559,8 +3883,8 @@ class VaultService extends EventEmitter {
     await this._ready;
     try {
       this._anyRecord(this._state.account, (a) => vc.wipe(vc.unlock(a, password)), { older: true });
-    } catch {
-      throw fail(this._newerThanKept(password) ? 'password_changed' : 'wrong_password');
+    } catch (err) {
+      throw fail(this._passwordCode(err, password));
     }
     const names = new Map(this._views.map((x) => [x.vault.id, x.name || '']));
     const entries = this._entries.filter((e) => !e.trashed).map((e) => ({ vaultName: names.get(e.vaultId) || '', data: e.data }));

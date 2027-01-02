@@ -48,6 +48,7 @@ const { MessengerError: DriveError } = MessengerApi;
 
 const STORE_KEY = 'driveVault';
 const RETRY_OPEN_MS = 30 * 1000;
+const KEYS_SURE_MS = 30 * 1000; // sure(): the keys asked for this long ago are asked for again before a write
 const NAMES_MAX = 20000;
 
 function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
@@ -88,6 +89,7 @@ class DriveVault {
     this._states = new Map();  // vaultId → { state, at }
     this._names = new Map();   // node id → { name, vaultId } (decrypted)
     this._opening = new Map();
+    this._asked = new Map();   // vaultId → when its keys were asked for last (sure())
     this._wraps = new Map();   // `${vaultId} ${keyVersion}` → the wrap its key in memory came from
     this._known = null;        // this server's known keys (_knownOf)
     this._locks = 0;           // +1 on every forget() / clear(): a flow of an earlier unlock stops
@@ -95,12 +97,16 @@ class DriveVault {
 
   // ── scope, device ─────────────────────────────────────────
 
+  /** How often the vaults were locked: create() compares with the count of when the person asked. */
+  get locks() { this._ensureScope(); return this._locks; }
+
   /** Drive 1.11: the vaults lock — every vault key wiped, the decrypted names forgotten (the device stays). */
   forget() {
     this._locks++;
     for (const m of this._keys.values()) for (const k of m.values()) this.V.wipe(k);
     this._keys.clear();
     this._states.clear();
+    this._asked.clear();
     this._names.clear();
     this._opening.clear();
   }
@@ -112,6 +118,7 @@ class DriveVault {
     this._keys.clear();
     this._current.clear();
     this._states.clear();
+    this._asked.clear();
     this._names.clear();
     this._opening.clear();
     this._wraps.clear();
@@ -125,6 +132,12 @@ class DriveVault {
       this.clear();
       this._scope = s;
     }
+  }
+
+  /** Whether it is still the login of `scope`: an answer that comes later teaches nothing to another one. */
+  _still(scope) {
+    this._ensureScope();
+    return this._scope === scope;
   }
 
   _scopeKey() {
@@ -207,6 +220,7 @@ class DriveVault {
 
   /** What this PC knows of the vaults of this server: { [vaultId]: { keys: { [version]: [print] }, devices: [id], recovery: [public key], denied: [code] } } */
   _loadKnown() {
+    this._ensureScope(); // (the list of this login, never the one before's)
     if (this._known) return this._known;
     let o = null;
     try {
@@ -217,6 +231,8 @@ class DriveVault {
       this.log.warn(`${this.label}: known keys unreadable, made again`);
     }
     this._known = new Map(o && typeof o === 'object' ? Object.entries(o) : []);
+    // a version before this one started the list anew (a person confirmed a key there) and left `top` as it was: it says nothing any more
+    for (const k of this._known.values()) if (k && k.top && !((k.keys || {})[k.top.v] || []).includes(k.top.p)) delete k.top;
     return this._known;
   }
 
@@ -242,31 +258,54 @@ class DriveVault {
     return !!k && (k.keys[keyVersion] || []).includes(this.V.keyPrint(tk));
   }
 
-  /** Remembers a key (and, with them, a device or the recovery key's public key). */
-  _learn(vaultId, { keyVersion = null, tk = null, deviceId = null, recoveryPub = null }) {
+  /**
+   * May this key be written with? It is the vault's key of now as this app knows it (`top`: the last one the server named that a
+   * holder of the one before made, or a person confirmed) — an earlier one the server names again is asked about.
+   */
+  _isNow(vaultId, keyVersion, tk) {
+    const k = this._loadKnown().get(vaultId);
+    if (!k || !k.top) return this._isKnown(vaultId, keyVersion, tk);
+    return k.top.v === keyVersion && k.top.p === this.V.keyPrint(tk);
+  }
+
+  /** Remembers a key (and, with them, a device or the recovery key's public key); `now`: it is the vault's key from here on. */
+  _learn(vaultId, { keyVersion = null, tk = null, deviceId = null, recoveryPub = null, now = false }) {
     const k = this._knownOf(vaultId);
     const put = (list, x) => { if (list.includes(x)) return list; return [...list, x].slice(-200); };
     if (tk) k.keys[keyVersion] = put(k.keys[keyVersion] || [], this.V.keyPrint(tk));
+    if (tk && now) k.top = { v: keyVersion, p: this.V.keyPrint(tk) };
     if (deviceId) k.devices = put(k.devices, deviceId);
     if (recoveryPub) k.recovery = put(k.recovery, recoveryPub);
     this._saveKnown();
   }
 
-  /** After a vault's keys were opened: the first time all of them are remembered, later those that follow a known one. */
+  /** After a vault's keys were opened: the first time all of them are remembered, later those that follow the vault's key of now, one by one. */
   _judge(vaultId, list) {
     const m = this._keys.get(vaultId);
     if (!m || !m.size) return;
     const k = this._loadKnown().get(vaultId);
+    const want = this._current.get(vaultId) || Math.max(...m.keys());
     if (!k || !Object.keys(k.keys).length) {
-      for (const [kv, tk] of m) this._learn(vaultId, { keyVersion: kv, tk });
+      for (const [kv, tk] of m) this._learn(vaultId, { keyVersion: kv, tk, now: kv === want });
       return;
     }
+    if (k.top) {
+      for (const w of [...list].sort((a, b) => a.keyVersion - b.keyVersion)) {
+        const tk = m.get(w.keyVersion);
+        const before = m.get(w.keyVersion - 1);
+        if (!tk || !before || w.keyVersion > want || !this._isNow(vaultId, w.keyVersion - 1, before)) continue;
+        if (this.V.follows(w.wrap, tk, this._device.publicRaw, before, vaultId, w.keyVersion)) this._learn(vaultId, { keyVersion: w.keyVersion, tk, now: true });
+      }
+      return;
+    }
+    // a record of a version before this one: as it was, and the key of now is noted once
     for (const w of [...list].sort((a, b) => a.keyVersion - b.keyVersion)) {
       const tk = m.get(w.keyVersion);
       const before = m.get(w.keyVersion - 1);
       if (!tk || !before || this._isKnown(vaultId, w.keyVersion, tk) || !this._isKnown(vaultId, w.keyVersion - 1, before)) continue;
       if (this.V.follows(w.wrap, tk, this._device.publicRaw, before, vaultId, w.keyVersion)) this._learn(vaultId, { keyVersion: w.keyVersion, tk });
     }
+    if (m.get(want) && this._isKnown(vaultId, want, m.get(want))) this._learn(vaultId, { keyVersion: want, tk: m.get(want), now: true });
   }
 
   /** null, or 'key': the current key is open here but not known — nothing new is encrypted until a person confirms it. */
@@ -275,16 +314,24 @@ class DriveVault {
     if (!m) return null;
     const want = this._current.get(vaultId) || Math.max(...m.keys());
     const tk = m.get(want);
-    return tk && !this._isKnown(vaultId, want, tk) ? 'key' : null;
+    return tk && !this._isNow(vaultId, want, tk) ? 'key' : null;
   }
 
-  /** What is asked about the key → { check: null | 'key', keyVersion, code, denied } (denied: a person said that nobody made it). */
+  /** What is asked about the key → { check: null | 'key', kind? ('new' | 'earlier': the vault had a later one, a backup was put in), keyVersion, code, denied } (denied: a person said that nobody made it). */
   keyCheck(vaultId) {
     const m = this.keys(vaultId);
     const check = this.checkOf(vaultId);
     const keyVersion = this._current.get(vaultId) || Math.max(...m.keys());
     const code = check ? this.V.keyPrint(m.get(keyVersion)).slice(0, 16) : null;
-    return { check, keyVersion, code, denied: !!code && (this._knownOf(vaultId).denied || []).includes(code) };
+    const kind = check ? { kind: this._isKnown(vaultId, keyVersion, m.get(keyVersion)) ? 'earlier' : 'new' } : {};
+    return { check, ...kind, keyVersion, code, denied: !!code && (this._knownOf(vaultId).denied || []).includes(code) };
+  }
+
+  /** For a vault's view: { denied, checkKind? }. */
+  _question(vaultId) {
+    if (!this.isOpen(vaultId)) return { denied: false };
+    const q = this.keyCheck(vaultId);
+    return { denied: q.denied, ...(q.kind ? { checkKind: q.kind } : {}) };
   }
 
   /** A person confirmed the key keyCheck() showed (`code`), or said that nobody made it (`deny`) → like keyCheck(). */
@@ -299,8 +346,8 @@ class DriveVault {
         this._saveKnown();
         return this.keyCheck(vaultId);
       }
-      k.keys = {};
-      this._learn(vaultId, { keyVersion: q.keyVersion, tk: this.keys(vaultId).get(q.keyVersion) });
+      if (q.kind !== 'earlier') k.keys = {};
+      this._learn(vaultId, { keyVersion: q.keyVersion, tk: this.keys(vaultId).get(q.keyVersion), now: true });
     }
     return this.keyCheck(vaultId);
   }
@@ -391,6 +438,7 @@ class DriveVault {
     const priv = this._private();
     try {
       this._addKeys(id, r.keys, priv, this._device.publicRaw);
+      this._asked.set(id, this.now());
     } finally {
       this.V.wipe(priv);
     }
@@ -424,12 +472,25 @@ class DriveVault {
     const want = this._current.get(vaultId) || Math.max(...m.keys());
     const tk = m.get(want);
     if (!tk) throw new DriveError('the current vault key is missing here', { code: 'stale_key' });
-    if (!this._isKnown(vaultId, want, tk)) throw new DriveError('the vault has a new key not known here', { code: 'vault_key_check' });
+    if (!this._isNow(vaultId, want, tk)) throw new DriveError('the vault has a new key not known here', { code: 'vault_key_check' });
     return { keyVersion: want, tk };
+  }
+
+  /**
+   * Before something is written: are the keys here still the vault's? Asked again when that was a while ago — the server compares
+   * the generation only, and after a backup was put in there can be another key of the same one. `cur`: the key a longer write
+   * (an upload) began with; another one by now → 'stale_key', withCurrent() starts over.
+   */
+  async sure(vaultId, cur = null) {
+    if (this.isOpen(vaultId) && this.now() - (this._asked.get(vaultId) || 0) >= KEYS_SURE_MS) await this.open(vaultId, { fresh: true });
+    if (!cur) return;
+    const now = this.current(vaultId);
+    if (now.keyVersion !== cur.keyVersion || this.V.keyPrint(now.tk) !== this.V.keyPrint(cur.tk)) throw new DriveError('the vault has another key by now', { code: 'stale_key' });
   }
 
   /** Runs `fn(current)` and, on 409 stale_key, once more after fetching the keys again. */
   async withCurrent(vaultId, fn) {
+    await this.sure(vaultId);
     try {
       return await fn(this.current(vaultId));
     } catch (err) {
@@ -489,7 +550,7 @@ class DriveVault {
     if (v.keyVersion) this._current.set(v.id, Math.max(this._current.get(v.id) || 0, v.keyVersion));
     return {
       id: v.id, nodeId: v.nodeId, areaId: v.areaId, parentId: v.parentId, name, keyVersion: v.keyVersion,
-      check: this.checkOf(v.id), denied: this.isOpen(v.id) && this.keyCheck(v.id).denied, needsRotation: v.needsRotation, pending: v.pending, recoveryHolder: v.recoveryHolder, createdAt: v.createdAt,
+      check: this.checkOf(v.id), ...this._question(v.id), needsRotation: v.needsRotation, pending: v.pending, recoveryHolder: v.recoveryHolder, createdAt: v.createdAt,
       state: this.isOpen(v.id) ? 'open' : mine ? (mine.state === 'approved' ? (this.isUnlocked() ? 'approved' : 'locked') : mine.state) : 'none',
     };
   }
@@ -514,8 +575,8 @@ class DriveVault {
    * A new vault folder `name` in `parentId` → { vault, node, recoveryKey } — recoveryKey (text) is shown once; Drive
    * keeps only its public key and the SHA-256 of its proof.
    */
-  async create(parentId, name) {
-    this._ensureScope();
+  async create(parentId, name, { locks = this.locks } = {}) {
+    const scope = this.scope();
     const dev = await this.device();
     const id = this.V.newVaultId();
     const tk = this.V.newVaultKey();
@@ -533,11 +594,17 @@ class DriveVault {
         wrap: this.V.wrapKey(tk, this._device.publicRaw, id, 1),
       };
       const r = await this.api.createVault(body);
-      this._learn(id, { keyVersion: 1, tk, deviceId: dev.id, recoveryPub: body.recoveryPub });
-      this._keys.set(id, new Map([[1, Buffer.from(tk)]]));
-      this._current.set(id, 1);
-      this._states.set(id, { state: 'open', at: this.now() });
-      this._remember(r.node.id, name, id);
+      if (this._still(scope)) {
+        this._learn(id, { keyVersion: 1, tk, deviceId: dev.id, recoveryPub: body.recoveryPub, now: true });
+        this._current.set(id, 1);
+        this._asked.set(id, this.now());
+      }
+      // locked meanwhile: it is made and its recovery key is shown, but it stays closed
+      if (this._locks === locks) {
+        this._keys.set(id, new Map([[1, Buffer.from(tk)]]));
+        this._states.set(id, { state: 'open', at: this.now() });
+        this._remember(r.node.id, name, id);
+      }
       return { vault: this.view(r.vault), node: { ...r.node, name, vaultRoot: true }, recoveryKey: rec.text };
     } finally {
       this.V.wipe(tk);
@@ -576,6 +643,8 @@ class DriveVault {
    * the one shown) — every key version wrapped for its public key → device.
    */
   async approve(vaultId, deviceId, safetyNumber) {
+    const scope = this.scope();
+    await this.sure(vaultId);
     const h = this._hold(vaultId);
     try {
       const d = (await this.devices(vaultId)).find((x) => x.deviceId === deviceId);
@@ -585,7 +654,7 @@ class DriveVault {
       const pub = this.V.unb64u(d.publicKey, 32, 'public key');
       if (this.V.deviceId(pub) !== d.deviceId) throw new DriveError('device id does not match its key', { code: 'safety' });
       const done = await this.api.approveVaultDevice(vaultId, deviceId, { wraps: this._wrapsFor(vaultId, pub, h.keys) });
-      this._learn(vaultId, { deviceId });
+      if (this._still(scope)) this._learn(vaultId, { deviceId });
       return done;
     } finally {
       h.done();
@@ -613,12 +682,12 @@ class DriveVault {
    * Opens the vault with its recovery key (the 56 characters written down): the recovery key pair is checked against
    * recoveryPub, its wraps unwrapped, this device asks and approves itself with the key's proof → { state: 'open' }.
    */
-  async recover(vaultId, text) {
+  async recover(vaultId, text, { locks = this.locks } = {}) {
+    const scope = this.scope();
     const key = await this.V.parseRecoveryKey(text);
     const rk = this.V.recoveryKeyPair(key);
     try {
       const dev = await this.device();
-      const locks = this._locks;
       const r = await this.api.vaultRecovery(vaultId);
       if (this.V.b64u(rk.publicRaw) !== r.recoveryPub) throw new DriveError('not this vault\'s recovery key', { code: 'recovery_key' });
       const keys = new Map();
@@ -631,13 +700,14 @@ class DriveVault {
       if (asked.state !== 'approved') {
         await this.api.approveVaultDevice(vaultId, dev.id, { wraps: this._wrapsFor(vaultId, this._device.publicRaw, keys), via: 'recovery', recoveryAuth: this.V.recoveryAuth(key) });
       }
-      this._learn(vaultId, { recoveryPub: r.recoveryPub });
+      if (this._still(scope)) this._learn(vaultId, { recoveryPub: r.recoveryPub });
       // locked meanwhile: this PC is approved, the vault stays closed
       if (this._locks !== locks) throw new DriveError('vault is locked', { code: 'vault_locked' });
       const m = this._keys.get(vaultId) || new Map();
       for (const [kv, tk] of keys) if (!m.has(kv)) m.set(kv, tk);
       this._keys.set(vaultId, m);
       this._judge(vaultId, []);
+      this._asked.set(vaultId, this.now());
       this._states.set(vaultId, { state: 'open', at: this.now() });
       // the versions the recovery key did not have (none, normally) come with the device's own keys
       await this.open(vaultId, { fresh: true }).catch(() => null);
@@ -657,6 +727,8 @@ class DriveVault {
    * `recovery`, after recover() with the key's text or with `newRecovery: true`.
    */
   async rotate(vaultId, { devices: shown = [], newRecovery = false } = {}) {
+    const scope = this.scope();
+    await this.sure(vaultId);
     const h = this._hold(vaultId);
     const { keys } = h;
     const before = keys.get(h.keyVersion);
@@ -716,7 +788,8 @@ class DriveVault {
         try {
           const b = await body(forceRecovery);
           out = await this.api.rotateVault(vaultId, b);
-          this._learn(vaultId, { keyVersion: next, tk });
+          if (!this._still(scope)) break;
+          this._learn(vaultId, { keyVersion: next, tk, now: true });
           for (const w of b.wraps) this._learn(vaultId, { deviceId: w.deviceId });
           if (b.recovery) this._learn(vaultId, { recoveryPub: b.recovery.pub });
           break;
@@ -730,7 +803,7 @@ class DriveVault {
       // locked meanwhile: the new key is known, it stays closed
       const m = this._keys.get(vaultId);
       if (m && m.size) m.set(next, Buffer.from(tk));
-      this._current.set(vaultId, next);
+      if (this._still(scope)) this._current.set(vaultId, next);
       return { vault: this.view(out), recoveryKey: rec ? rec.text : null };
     } finally {
       h.done();
