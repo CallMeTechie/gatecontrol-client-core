@@ -14,11 +14,14 @@
  *                                 not (keys, the access to a server, the kill switch, what leaves a queue for it). What waited
  *                                 is written with it, never after it.
  *   sure(store)                   store.sure, or the store itself when it has none
+ *   patiently(open, { log })      opens a store: a file that cannot be read just now is tried again for a few seconds, then it throws
  */
 
 'use strict';
 
 const RETRY_MS = [250, 1000, 5000, 15000, 60000];
+const OPEN_MS = 5000;
+const OPEN_PAUSE_MS = 100;
 const UNSAFE = new Set(['__proto__', 'constructor', 'prototype']);
 
 /** An error of the file system (EPERM, EBUSY, ENOSPC …), not of the value: those have no code, or one like ERR_… */
@@ -52,6 +55,19 @@ function apply(root, { key, value, gone }) {
   if (gone) delete at[last]; else at[last] = copy(value);
 }
 
+/** The app cannot start without its settings, and nothing else runs yet: it waits. */
+function patiently(open, { log, ms = OPEN_MS }) {
+  const end = Date.now() + ms;
+  for (let told = false; ;) {
+    try { return open(); } catch (err) {
+      if (!ofTheFile(err) || Date.now() >= end) throw err;
+      if (!told) log.warn(`The settings file cannot be opened just now (${err.code}), trying again`);
+      told = true;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, OPEN_PAUSE_MS);
+    }
+  }
+}
+
 /** What set() was called with, as changes. */
 function changesOf(key, value) {
   if (isObject(key)) return Object.entries(key).flatMap(([k, v]) => changesOf(k, v));
@@ -68,9 +84,12 @@ function changesOf(key, value) {
  */
 function steadyStore(store, { log, retryMs = RETRY_MS }) {
   const file = { get: store.get.bind(store), has: store.has.bind(store), set: store.set.bind(store), delete: store.delete.bind(store) };
-  const whole = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(store), 'store');
+  // `store` is an accessor of conf's class; electron-store is a subclass of that
+  let at = Object.getPrototypeOf(store);
+  while (at && !Object.hasOwn(at, 'store')) at = Object.getPrototypeOf(at);
+  const whole = Object.getOwnPropertyDescriptor(at, 'store');
   const readAll = () => copy({ ...whole.get.call(store) });
-  let here = readAll(); // what the settings are, also when the file does not have it yet
+  let here = patiently(readAll, { log }); // what the settings are, also when the file does not have it yet
   let waiting = []; // the changes the file does not have yet, in order: { key, value } | { key, gone: true }
   let timer = null;
   let tries = 0;
@@ -171,4 +190,4 @@ function steadyStore(store, { log, retryMs = RETRY_MS }) {
 
 const sure = (store) => store?.sure || store;
 
-module.exports = { steadyStore, sure };
+module.exports = { steadyStore, sure, patiently };
