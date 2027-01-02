@@ -494,6 +494,31 @@ describe('KillSwitch per-edition rule prefix', () => {
       });
     }
 
+    it('both at once, in whatever order the steps come: it is open in the end', async () => {
+      for (let seed = 0; seed < 60; seed++) {
+        const fw = new FakeFirewall(USER_POLICY);
+        // each order to the firewall takes its own while
+        let x = seed * 7919 + 1;
+        const slow = async (args) => { x = (x * 1103515245 + 12345) % 2147483648; for (let n = x % 5; n > 0; n--) await new Promise(setImmediate); return fw.netsh(args); };
+        const ks = ['pro', 'community'].map((e) => makeEditionKs(fw, e, { otherEditionHasExit: () => true, netsh: slow }));
+        for (const k of ks) await k.enable(configPath);
+        await Promise.all(ks.map((k) => k.disable()));
+        assert.deepEqual([shut(fw), fw.rules.length], [0, 0], `seed ${seed}`);
+      }
+    });
+
+    it('the app ends after its rules are gone and before it has looked again: the next start opens', async () => {
+      const fw = new FakeFirewall(USER_POLICY);
+      const { pro, community } = await both(fw);
+      const remove = pro._removeAllRules.bind(pro);
+      pro._removeAllRules = async (s) => { await remove(s); await community.disable(); await new Promise(() => {}); };
+      pro.disable();
+      for (let n = 0; n < 200 && fw.rules.length; n++) await new Promise((r) => { setTimeout(r, 5); });
+      fw.policy = Object.fromEntries(Object.keys(fw.policy).map((p) => [p, 'blockinbound,blockoutbound'])); // the worst case
+      assert.equal(await makeEditionKs(fw, 'pro', { otherEditionHasExit: () => true }).recoverStaleState(), 'cleaned');
+      assert.equal(shut(fw), 0);
+    });
+
     it('cleaning up after a crash leaves the block of the other one alone', async () => {
       const fw = new FakeFirewall(USER_POLICY);
       const { community } = await both(fw);
@@ -527,6 +552,24 @@ describe('KillSwitch per-edition rule prefix', () => {
         const { pro } = await both(fw, extra);
         await pro.disable();
         assert.equal(shut(fw), 0);
+        assert.deepEqual(prefixes(fw), ['GateControl_Community_KS']);
+      });
+    }
+
+    for (const open of [true, false]) {
+      it(`turning it on fails, the other one ${open ? 'has only rules left: it is open again' : 'blocks: that stays'}`, async () => {
+        const fw = new FakeFirewall(USER_POLICY);
+        const community = makeEditionKs(fw, 'community', { otherEditionHasExit: () => true });
+        await community.enable(configPath);
+        if (open) fw.policy = { ...USER_POLICY };
+        let block = 0;
+        const pro = makeEditionKs(fw, 'pro', {
+          otherEditionHasExit: () => true,
+          netsh: async (args) => { const r = await fw.netsh(args); if (/blockoutbound/.test(args.join(' ')) && ++block === 2) throw new Error('netsh failed'); return r; },
+        });
+        await assert.rejects(() => pro.enable(configPath));
+        assert.equal(block > 1, true);
+        assert.equal(shut(fw), open ? 0 : 3);
         assert.deepEqual(prefixes(fw), ['GateControl_Community_KS']);
       });
     }
