@@ -854,6 +854,12 @@ describe('MailService', () => {
     await svc.createDraft({ subject: 'Alt', html: '<p>x</p>', saveKey: 'schluessel-nummer-0', clientKey: 'schluessel-nummer-0', partial: { to: 'Cla' }, attachments: [{ driveNodeId: 7, as: 'copy', key: 'schluessel-nummer-0' }] });
     assert.deepEqual(Object.keys(srv.state.lastDraftBody).sort(), ['attachments', 'html', 'subject']);
     assert.equal(srv.state.lastDraftBody.attachments[0].key, undefined);
+    const sent = [];
+    const { send } = svc.api;
+    svc.api.send = async (...x) => { sent.push(x[2]); return { outboxId: 1 }; };
+    await svc.send([...srv.state.drafts.keys()][0], null, 3);
+    svc.api.send = send;
+    assert.deepEqual(sent, [null]);
     srv.state.drafts.clear();
     srv.state.features.push('drafts');
     await svc.me();

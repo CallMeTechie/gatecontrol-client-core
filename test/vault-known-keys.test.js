@@ -855,6 +855,12 @@ describe('vault-trust: the record', () => {
     assert.deepEqual([q.entries.total, q.entries.opens, q.entries.titles], [3, 1, ['Zwei']]);
     assert.equal((await s.confirmKeys(pid, { code: q.code, entries: q.entries.seen })).check, null);
     assert.equal(s.status().stuck, 1);
+    // (the status is asked for all the time: a change that waits is opened once, not with every status)
+    const { decryptItem } = vc;
+    let opened = 0;
+    vc.decryptItem = (...x) => { opened++; return decryptItem(...x); };
+    try { for (let i = 0; i < 5; i++) assert.equal(s.status().stuck, 1); } finally { vc.decryptItem = decryptItem; }
+    assert.equal(opened, 0);
     await s.save({ vaultId: pid, data: login('Vier') });
     await s.sync();
     await s.sync();

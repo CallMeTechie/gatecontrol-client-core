@@ -978,7 +978,7 @@ class MailService extends EventEmitter {
   /** Sends a draft (10 s to undo) or at `sendAt` → { ok, outboxId, undoUntil, sendAt }. */
   async send(id, sendAt = null, rev = null) {
     return this._run(async () => {
-      const r = await this.api.send(id, sendAt, rev);
+      const r = await this.api.send(id, sendAt, rev && (await this._has('drafts')) ? rev : null);
       this.emit('outbox', {});
       return { ok: true, ...r, undoUntil: r.undoUntil || this.now() + 10000 };
     });
