@@ -101,7 +101,9 @@ const hello = { ok: true, version: 1 };
 const refused = (code) => ({ ok: false, code });
 
 /** An address of this PC that is not the loopback: a VPN server is never this PC itself. */
-const ownAddress = () => Object.values(os.networkInterfaces()).flat().find((a) => a.family === 'IPv4' && !a.internal).address;
+// Asked for once, before there is a tunnel: afterwards the first one may be the address of the tunnel itself
+const firstAddress = () => Object.values(os.networkInterfaces()).flat().find((a) => a.family === 'IPv4' && !a.internal)?.address;
+const OWN = firstAddress();
 
 /** A GateControl server at https://gcvpn.test, with a certificate this PC trusts (good) and one it does not (bad). `body` gets both. */
 async function withServer(body) {
@@ -123,7 +125,7 @@ async function withServer(body) {
   }`, { GC_DIR: made });
   /** Where the server TWO is now; Windows reads its file again by itself */
   const two = async (...addresses) => {
-    fs.writeFileSync(hosts, [before, `127.0.0.1 ${HOST}`, `${ownAddress()} ${VPN}`, `198.51.100.77 ${FAR}`, `2001:db8:77::7 ${FAR}`, ...addresses.map((a) => `${a} ${TWO}`), ''].join('\r\n'));
+    fs.writeFileSync(hosts, [before, `127.0.0.1 ${HOST}`, `${OWN} ${VPN}`, `198.51.100.77 ${FAR}`, `2001:db8:77::7 ${FAR}`, ...addresses.map((a) => `${a} ${TWO}`), ''].join('\r\n'));
     const named = async () => (await dns.lookup(TWO, { all: true, family: 4, verbatim: true }).catch(() => [])).map((a) => a.address);
     for (let i = 0; i < 50 && String((await named()).sort()) !== String([...addresses].sort()); i++) await sleep(200);
     return named();
@@ -445,9 +447,9 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.equal(way, 'True True', 'anything else out of this machine, the target into the tunnel');
 
       // the server moves to the address of a target: the route that was there for it goes
-      console.log(`two addresses, as Windows orders them: ${JSON.stringify(await two(GONE, ownAddress()))}, its own: ${ownAddress()}`);
+      console.log(`this PC: ${OWN}; the first address while the tunnel stands: ${firstAddress()}; server: ${GONE}, then ${OWN}`);
       assert.deepEqual(await two(GONE), [GONE]);
-      await switches({ targets: `192.0.2.0/28\n${ownAddress()}` });
+      await switches({ targets: `192.0.2.0/28\n${OWN}` });
       srv.config = () => wg({ allowed: '0.0.0.0/0', name: TWO });
       assert.equal((await one('look')).ok, true);
       const seen = [];
@@ -460,9 +462,9 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
         }
         return false;
       };
-      const there = await sees((r, state) => r.includes(`${ownAddress()}/32`) && state === 'connecting');
-      await two(ownAddress());
-      const moved = await sees((r, state) => !r.includes(`${ownAddress()}/32`) && state === 'connected');
+      const there = await sees((r, state) => r.includes(`${OWN}/32`) && state === 'connecting');
+      await two(OWN);
+      const moved = await sees((r, state) => !r.includes(`${OWN}/32`) && state === 'connected');
       console.log(`routes while the server moves: ${JSON.stringify(seen)}`);
       assert.deepEqual([there, moved], [true, true]);
       assert.equal(through(), '10.98.7.0/24 10.98.7.1/32 192.0.2.0/28');
