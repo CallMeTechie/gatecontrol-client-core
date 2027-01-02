@@ -22,13 +22,14 @@ und die vorige; sonst `{"ok":false,"code":"version","versions":[älteste, neuest
 
 | Auftrag | Antwort |
 |---|---|
-| `{"order":"status"}` | `{"ok":true,"vpn":{"state","waits","problem","sent","received","kill_switch","blocked","suspended","block_problem","boot"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
+| `{"order":"status"}` | `{"ok":true,"vpn":{"state","waits","problem","sent","received","kill_switch","blocked","suspended","block_problem","boot","leads"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
 | `{"order":"connect"}` | `{"ok":true,"n"}`, sobald der Server geantwortet hat; sonst nach höchstens 20 Sekunden eine Ablehnung, versucht wird es weiter |
 | `{"order":"disconnect"}` | `{"ok":true,"n"}`; beendet ein laufendes Verbinden (dort `ended`) |
 | `{"order":"killswitch","on":true}` oder `false` | `{"ok":true,"n"}` |
 | `{"order":"setup","server","key"}` | `{"ok":true}`: Zugang eingerichtet. Nur mit Administratorrechten |
 | `{"order":"renew","key"}` | `{"ok":true}`: neuer Schlüssel für dasselbe Gerät am eingerichteten Server |
 | `{"order":"set","boot","admin_only"}` | `{"ok":true}`: Schalter für den ganzen PC, mindestens einer, `true` oder `false`. Nur mit Administratorrechten |
+| `{"order":"hand_back"}` | `{"ok":true,"n"}`: Tunnel und Sperre sind weg, die App führt das VPN wieder selbst. Nur mit Administratorrechten |
 | `{"order":"look"}` | `{"ok":true}`: nachgesehen, ob sich am Server etwas geändert hat |
 
 `state` ist `not_set_up`, `off`, `connecting` oder `connected`. `sent` und `received` sind die Bytes seit dem Verbinden. `waits` sagt,
@@ -36,7 +37,7 @@ warum es noch nicht steht: `name` (der Name des Servers lässt sich nicht auflö
 oder ihr Treiber geht nicht), `windows` (etwas anderes in Windows). `kill_switch`: Die Person will ihn. `blocked`: Die Sperre steht.
 `suspended`: Der Notausgang hat sie ausgesetzt. `block_problem`: Windows lehnt die letzte Änderung daran ab, es gilt weiter, was vorher
 war. Diese vier fehlen, wenn es nicht so ist. `boot`: `off`, wenn der PC beim Hochfahren nicht von selbst verbinden soll, `required`, wenn
-der Server es vorschreibt; sonst fehlt es. `problem` betrifft den Zugang und fehlt, wenn alles stimmt:
+der Server es vorschreibt; sonst fehlt es. `leads`: `app`, solange die App das VPN führt. `problem` betrifft den Zugang und fehlt, wenn alles stimmt:
 
 | `problem` | Bedeutung |
 |---|---|
@@ -63,7 +64,7 @@ Ablehnung: `{"ok":false,"code"}`, nie mit Texten von Windows, Pfaden oder Adress
 | `waiting` | von diesem Konto wartet schon ein Verbinden | bleibt |
 | `session` | geschaltet wird nur aus einer Sitzung, die gerade benutzt wird | bleibt |
 | `policy` | eine Richtlinie schreibt es vor, auch für Administratoren | bleibt |
-| `admin_needed` | `setup`, `set`, oder „Ausschalten nur mit Administratorrechten“ ist an | bleibt |
+| `admin_needed` | `setup`, `set`, `hand_back`, oder „Ausschalten nur mit Administratorrechten“ ist an | bleibt |
 | `unreachable`, `certificate` | der Server antwortet nicht brauchbar; sein Zertifikat passt nicht | bleibt |
 | `refused`, `forbidden`, `off` | der Server kennt den Schlüssel nicht; lässt das Gerät nicht; hat es ausgeschaltet | bleibt |
 | `answer` | der Server hat keine gültige Konfiguration oder Richtlinie geschickt | bleibt |
@@ -71,6 +72,7 @@ Ablehnung: `{"ok":false,"code"}`, nie mit Texten von Windows, Pfaden oder Adress
 | `store` | es lässt sich nichts speichern | bleibt |
 | `name`, `no_answer`, `driver`, `windows` | `connect`: noch nicht verbunden, wie `waits`. Der Dienst versucht es weiter, bis jemand trennt | bleibt |
 | `ended` | ein Trennen kam dazwischen, oder der Dienst hält an | bleibt |
+| `app` | `connect`, `killswitch`: Die App führt das VPN, oder hat es noch nicht losgelassen | bleibt |
 | `not_set_up` | noch kein Zugang eingerichtet | bleibt |
 
 `setup`, `set` und `renew` zählen wie Schaltvorgänge. Alle drei Aufträge zum Zugang laufen neben der Reihe: Ein langsamer Server hält das Trennen
@@ -92,6 +94,20 @@ wird erst vollständig daneben, dann umbenannt. Felder, die der Dienst nicht ken
 
 Die Konfiguration (`src/conf.rs`) wird streng gelesen: nur bekannte Felder, jedes höchstens einmal, genau eine Gegenstelle, höchstens 16 KB.
 Befehle (`PostUp` und ähnliche) gibt es nicht.
+
+## Wer das VPN führt
+
+Die App oder der Dienst, nie beide (`src/system/vpn-lead.js`, `lead` in `src/tunnel.rs`). Im geschützten Ordner steht es in `lead.json`:
+`{"leads":"service"}`, sonst die App. Schalten darf nur, wer dort steht **und** `lead.lock` allein geöffnet hält. Windows gibt die Datei
+frei, sobald ein Prozess endet, wie auch immer.
+
+- **Übergeben:** Die App hält die Datei, baut Tunnel und Kill-Switch ab, prüft das, trägt den Dienst ein und lässt los. Bricht es
+  vorher ab, führt sie weiter. Der Dienst sieht alle 5 Sekunden nach, und sofort, wenn jemand verbinden will.
+- **Zurückgeben** (`hand_back`): Der Dienst baut zuerst Tunnel und Sperre ab und trägt dann die App ein. Endet er dazwischen, führt er
+  nach dem nächsten Start weiter.
+- **Eine ältere App** kennt das nicht. Steht ein Adapter der Art `GateControl`, der nicht der des Dienstes ist, gibt der Dienst von selbst
+  zurück, samt Sperre, und bleibt dabei, bis ihm eine App das VPN wieder übergibt.
+- Führt die App, hebt der Dienst beim Start eine Sperre auf, die noch von ihm steht. Lässt sich die Datei gerade nicht lesen, ändert er nichts.
 
 ## Tunnel
 

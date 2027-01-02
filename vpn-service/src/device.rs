@@ -25,6 +25,8 @@ const LONGEST: Duration = Duration::from_secs(60 * 60);
 
 /// Abbauen geht schnell; so lange wartet ein Trennen höchstens
 const DOWN: Duration = Duration::from_secs(10);
+/// So lange darf die App brauchen, bis sie das VPN losgelassen hat
+const TAKES: Duration = Duration::from_secs(5);
 
 struct Known {
     set_up: bool,
@@ -73,7 +75,7 @@ pub struct Device<A, N> {
     open: Open<A>,
     /// None: Der geschützte Ordner oder die Datei darin stimmt nicht
     access: Mutex<Option<Access<A>>>,
-    known: Mutex<Known>,
+    known: Arc<Mutex<Known>>,
     woken: Condvar,
     notes: Arc<Notes>,
     reach: Arc<Reach>,
@@ -102,35 +104,56 @@ fn next(r: Result<Changed, Why>, asked: bool, refused: u32) -> Duration {
     }
 }
 
+impl Known {
+    fn wishes(&self, notes: &Notes) -> (Option<Arc<Conf>>, Option<bool>) {
+        let (on, wished) = {
+            let n = lock(&notes.0);
+            (self.rules.always_on || n.1.on, n.1.kill_switch)
+        };
+        // ausgesetzt ist Sache des Tunnels: Er merkt als Erster, dass das Verbinden gelingt
+        let case = Case { prescribed: self.rules.kill_switch, wished, tunnel: on, suspended: false };
+        // kam die Ablage beiseite, ist nicht bekannt, was vorgeschrieben war
+        let block = if self.moved && !self.set_up { None } else { Some(self.set_up && case.blocks()) };
+        (self.conf.clone().filter(|_| on), block)
+    }
+}
+
 impl<A: Ask, N: Net> Device<A, N> {
     pub fn new(open: Open<A>, net: N, reach: Arc<Reach>, ledger: Arc<Ledger>) -> Self {
         let notes = Arc::new(Notes::default());
         let n = notes.clone();
+        let known = Arc::new(Mutex::new(Known {
+            set_up: false,
+            conf: None,
+            rules: Rules::default(),
+            boot: false,
+            problem: None,
+            moved: false,
+            due: Instant::now(),
+            refused: 0,
+            ended: false,
+        }));
         let d = Device {
             open,
             booted: AtomicBool::new(net.booted()),
             access: Mutex::new(None),
-            known: Mutex::new(Known {
-                set_up: false,
-                conf: None,
-                rules: Rules::default(),
-                boot: false,
-                problem: None,
-                moved: false,
-                due: Instant::now(),
-                refused: 0,
-                ended: false,
-            }),
+            known: known.clone(),
             woken: Condvar::new(),
             notes,
             tunnel: Tunnel::new(
                 net,
                 reach.clone(),
-                Box::new(move |news| {
+                Box::new(move |news, want| {
                     n.change(|m| match news {
                         News::Answered(a) => m.answered = Some(a.clone()),
                         News::Resumed => m.suspended = false,
-                    })
+                        News::Yielded => m.on = false,
+                    });
+                    if let News::Yielded = news {
+                        let k = lock(&known);
+                        let (conf, block) = k.wishes(&n);
+                        want(conf, block);
+                    }
                 }),
             ),
             reach,
@@ -183,15 +206,8 @@ impl<A: Ask, N: Net> Device<A, N> {
     /// → die Nummer des Wunsches
     fn settle(&self) -> u64 {
         let k = lock(&self.known);
-        let (on, wished) = {
-            let n = lock(&self.notes.0);
-            (k.rules.always_on || n.1.on, n.1.kill_switch)
-        };
-        // ausgesetzt ist Sache des Tunnels: Er merkt als Erster, dass das Verbinden gelingt
-        let case = Case { prescribed: k.rules.kill_switch, wished, tunnel: on, suspended: false };
-        // kam die Ablage beiseite, ist nicht bekannt, was vorgeschrieben war
-        let block = if k.moved && !k.set_up { None } else { Some(k.set_up && case.blocks()) };
-        self.tunnel.want(k.conf.clone().filter(|_| on), block)
+        let (conf, block) = k.wishes(&self.notes);
+        self.tunnel.want(conf, block)
     }
 
     /// Hält den Tunnel, bis `end`; kehrt zurück, wenn er weg ist.
@@ -287,6 +303,9 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
         }
         if k.set_up {
             let m = lock(&self.notes.0).1.clone();
+            if t.leads == Some(false) {
+                v["leads"] = "app".into();
+            }
             if let Some(b) = if k.boot { Some("required") } else { m.no_boot.then_some("off") } {
                 v["boot"] = b.into();
             }
@@ -317,12 +336,19 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
         self.of_access(order).map_err(Why::code)
     }
     fn run(&self, order: &Order, ended: &dyn Fn() -> bool) -> Result<(), &'static str> {
+        if *order == Order::HandBack {
+            return self.tunnel.give_back(DOWN);
+        }
         let (set_up, readable) = {
             let k = lock(&self.known);
             (k.set_up, k.conf.is_some())
         };
         if !set_up {
             return Err("not_set_up");
+        }
+        // ein Wunsch, den erst ein späterer Wechsel erfüllte, käme unerwartet
+        if !matches!(order, Order::Disconnect) && !self.tunnel.takes(TAKES) {
+            return Err("app");
         }
         let on = match order {
             Order::Connect => true,
@@ -338,7 +364,11 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
         if on && !readable {
             return Err(Why::Answer.code()); // der Wunsch bleibt: Das nächste Nachsehen holt sie neu
         }
-        self.tunnel.wait(n, if on { PATIENCE } else { DOWN }, ended)
+        let r = self.tunnel.wait(n, if on { PATIENCE } else { DOWN }, ended);
+        if on && self.tunnel.seen().leads == Some(false) {
+            return Err("app"); // dazwischen kam eine ältere App
+        }
+        r
     }
 }
 
@@ -347,7 +377,7 @@ mod tests {
     use super::*;
     use crate::access::{Answer, NoAnswer};
     use crate::block::Block;
-    use crate::store::{Kept, Secret};
+    use crate::store::{Kept, Leads, Secret};
     use crate::wire::Traffic;
     use std::net::{IpAddr, SocketAddr};
     use std::path::PathBuf;
@@ -392,17 +422,25 @@ mod tests {
 
     /// Ein Netz, in dem der Server sofort antwortet, und was damit geschah
     #[derive(Default)]
-    struct Line(Mutex<Vec<String>>, AtomicBool, bool, Arc<AtomicBool>);
+    struct Line(Mutex<Vec<String>>, AtomicBool, bool, Arc<AtomicBool>, AtomicBool);
     impl Line {
         fn silent() -> Line {
-            Line(Mutex::default(), true.into(), false, Arc::default())
+            Line(Mutex::default(), true.into(), false, Arc::default(), false.into())
         }
         /// Der PC ist gerade hochgefahren
         fn booted() -> Line {
-            Line(Mutex::default(), false.into(), true, Arc::default())
+            Line(Mutex::default(), false.into(), true, Arc::default(), false.into())
         }
     }
     impl Net for Line {
+        /// Das Letzte: Die App führt
+        fn lead(&self) -> Option<Leads> {
+            Some(if self.4.load(Ordering::SeqCst) { Leads::App } else { Leads::Service })
+        }
+        fn hand_back(&self) -> bool {
+            self.4.store(true, Ordering::SeqCst);
+            true
+        }
         fn booted(&self) -> bool {
             self.2
         }
@@ -708,7 +746,7 @@ mod tests {
         let stands = Arc::new(AtomicBool::new(false));
         let (_, f, dir) = device();
         let run = |check: &dyn Fn(&Device<Fake, Line>)| {
-            let line = Line(Mutex::default(), false.into(), false, stands.clone());
+            let line = Line(Mutex::default(), false.into(), false, stands.clone(), false.into());
             let d = Arc::new(Device::new(opens(&f, &dir.0), line, Arc::default(), Arc::default()));
             let h = held(&d);
             check(&d);
@@ -847,6 +885,34 @@ mod tests {
                 assert_eq!(d.run(&Order::KillSwitch(false), &|| false), Ok(()));
                 assert!(!blocked(&d) && !s.memory().kill_switch);
             }
+            d.end();
+            h.join().unwrap();
+        }
+    }
+
+    /// Bekommt er das VPN zurück, gilt sofort, was vorgeschrieben ist; wer nur selbst verbunden hatte, verbindet selbst wieder.
+    #[test]
+    fn given_back_and_taken_again() {
+        for (auto, kill, state, blocked) in [("always_on", "required", "connected", true), ("user", "required", "off", true), ("user", "user", "off", false)] {
+            let (d, f, _dir) = device();
+            (lock(&f.server).auto, lock(&f.server).kill) = (auto, kill);
+            d.access(&set_up()).unwrap();
+            let h = held(&d);
+            d.run(&Order::Connect, &|| false).unwrap();
+            until(&d, "connected");
+            d.run(&Order::HandBack, &|| false).unwrap();
+            let said = || {
+                let s = d.status();
+                (s["leads"] == "app", s["state"].as_str().unwrap().to_string(), s["blocked"] == true)
+            };
+            assert_eq!(said(), (true, "off".into(), false));
+            d.tunnel.net().4.store(false, Ordering::SeqCst);
+            let want = (false, state.to_string(), blocked);
+            let end = Instant::now() + Duration::from_secs(20);
+            while said() != want && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(said(), want);
             d.end();
             h.join().unwrap();
         }

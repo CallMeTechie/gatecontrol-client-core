@@ -7,6 +7,7 @@
  *   personDir('GateControl Pro Tresor')  a folder in such a folder that only the person signed in may read (and administrators);
  *                                        { make: false }: null when there is none yet
  *   openedDir('GateControl Pro Dateien', temp)   `temp`, or such a folder when the app runs as another Windows user
+ *   onlyAdmins(dir)                      is that so for a folder somebody else has made?
  *   hold(file)                           → release(): until then nobody can write to the file, replace or delete it
  *
  * In „Program Files“ only administrators can make a folder. The rights are given with the call that makes it, there is no
@@ -70,6 +71,12 @@ function isOurs(sddl) {
     const [type, , rights, , , who] = a.slice(1, -1).split(';');
     return type === 'A' && (who === 'SY' || who === 'BA' || rights === READ);
   });
+}
+
+/** Is this a folder (no link) that only administrators can change? */
+function onlyAdmins(dir, { api = null, io = fs } = {}) {
+  const st = io.lstatSync(dir);
+  return st.isDirectory() && !st.isSymbolicLink() && isOurs((api || loadApi()).rights(dir));
 }
 
 const cache = new Map();
@@ -149,4 +156,4 @@ function hold(file, { platform = process.platform, api = null } = {}) {
   return release;
 }
 
-module.exports = { adminDir, personDir, openedDir, hold, isOurs, RIGHTS };
+module.exports = { adminDir, personDir, openedDir, hold, isOurs, onlyAdmins, RIGHTS };

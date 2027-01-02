@@ -3,6 +3,7 @@
 use crate::block::Block;
 use crate::conf::{self, Conf, Host};
 use crate::reach::Reach;
+use crate::store::Leads;
 use crate::wire::Traffic;
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -26,7 +27,20 @@ pub const PATIENCE: Duration = Duration::from_secs(20);
 pub trait Net: Send + Sync + 'static {
     /// `shut`: Die Sperre steht, die Namensabfrage von Windows kommt dann nicht hinaus
     fn resolve(&self, name: &str, shut: bool) -> Vec<IpAddr>;
-    /// Der Dienst beginnt: wegräumen, was von einem früheren Ende übrig ist
+    /// Wer führt das VPN? Gefragt, solange es nicht der Dienst ist. Mit `Service` gehört ihm die Sperrdatei, bis `hand_back`.
+    /// None: nicht festzustellen, oder gerade wechselt es. Dann bleibt alles, wie es ist.
+    fn lead(&self) -> Option<Leads> {
+        Some(Leads::Service)
+    }
+    /// Steht ein Tunnel der App? Eine ältere kennt die Absprache nicht.
+    fn rival(&self) -> bool {
+        false
+    }
+    /// Die App führt jetzt. Vorher ist alles vom Dienst abgebaut. false: Es ließ sich nicht festhalten, der Dienst führt weiter.
+    fn hand_back(&self) -> bool {
+        true
+    }
+    /// Der Dienst führt jetzt: wegräumen, was von einem früheren Ende übrig ist
     fn begin(&self) {}
     /// Zum ersten Mal gefragt, seit der PC hochgefahren ist? Ein Absturz oder ein Update des Dienstes ist kein Hochfahren.
     fn booted(&self) -> bool {
@@ -71,6 +85,8 @@ pub struct Seen {
     pub blocked: Option<bool>,
     /// Windows hat die letzte Änderung an der Sperre abgelehnt
     pub block_fails: bool,
+    /// Der Dienst führt das VPN. None: noch nicht bekannt.
+    pub leads: Option<bool>,
     /// Zu welchem Wunsch dieser Stand gehört
     wish: u64,
 }
@@ -83,6 +99,10 @@ struct Shut {
     unknown: bool,
     is: Option<Option<Block>>,
     fails: bool,
+    /// Der Dienst führt, und darf überhaupt schalten. None: noch nicht bekannt.
+    led: Option<bool>,
+    /// Das Abgeben gelang noch nicht
+    again: bool,
 }
 
 #[derive(Default)]
@@ -93,7 +113,9 @@ struct Wish {
     suspended: bool,
     n: u64,
     ended: bool,
-    /// Die Sperre soll eine andere Adresse durchlassen
+    /// Der Dienst soll das VPN an die App abgeben
+    yields: bool,
+    /// Gleich nachsehen: Die Sperre soll eine andere Adresse durchlassen, oder der Dienst soll führen
     rung: bool,
     /// Was ein Name ergab, und zu welcher Frage
     found: Option<(u64, Vec<IpAddr>)>,
@@ -158,8 +180,12 @@ pub enum News<'a> {
     Answered(&'a Answered),
     /// Das Verbinden ist wieder einmal gelungen: Eine ausgesetzte Sperre gilt wieder
     Resumed,
+    /// Die App führt jetzt. Gibt sie das VPN dem Dienst noch einmal, gilt sofort wieder, was vorgeschrieben ist; ob sonst verbunden
+    /// wird, sagt sie dann
+    Yielded,
 }
-pub type OnNews = Box<dyn Fn(News) + Send + Sync>;
+/// Das Zweite ist `want`: was von jetzt an gewünscht ist
+pub type OnNews = Box<dyn Fn(News, &dyn Fn(Option<Arc<Conf>>, Option<bool>)) + Send + Sync>;
 
 pub struct Tunnel<N> {
     net: Arc<N>,
@@ -264,6 +290,40 @@ impl<N: Net> Tunnel<N> {
         }
     }
 
+    /// Führt der Dienst? Wenn nicht, sieht er sofort nach, ob er inzwischen darf.
+    pub fn takes(&self, most: Duration) -> bool {
+        self.until_led(true, most)
+    }
+
+    /// Alles abbauen und die App führen lassen
+    pub fn give_back(&self, most: Duration) -> Result<(), &'static str> {
+        lock(&self.wish.0).yields = true;
+        if self.until_led(false, most) {
+            Ok(())
+        } else {
+            lock(&self.wish.0).yields = false;
+            Err("windows")
+        }
+    }
+
+    fn until_led(&self, want: bool, most: Duration) -> bool {
+        let until = Instant::now() + most;
+        let mut s = lock(&self.seen);
+        loop {
+            // noch nicht bekannt: Der Faden hat noch nicht begonnen und entscheidet selbst
+            if s.leads == Some(want) || (want && s.leads.is_none()) {
+                return true;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            lock(&self.wish.0).rung = true;
+            self.wish.1.notify_all();
+            s = self.changed.wait_timeout(s, left.min(Duration::from_millis(200))).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
     pub fn end(&self) {
         lock(&self.wish.0).ended = true;
         self.wish.1.notify_all();
@@ -271,7 +331,6 @@ impl<N: Net> Tunnel<N> {
 
     /// Hält den Tunnel, bis `end`. Danach ist er weg; die Sperre bleibt, wie sie ist.
     pub fn run(&self) {
-        self.net.begin();
         let mut now = Now::new(None, 0, Instant::now());
         let mut shut = Shut::default();
         loop {
@@ -290,8 +349,10 @@ impl<N: Net> Tunnel<N> {
             let w = lock(&self.wish.0);
             if w.n == n && !w.ended && !w.rung && w.found.is_none() {
                 // wer nichts hält und nichts will, muss auch nicht nachsehen
-                if now.conf.is_none() && !shut.wanted && !shut.fails && !shut.unknown {
+                if shut.led == Some(true) && now.conf.is_none() && !shut.wanted && !shut.fails && !shut.again && !shut.unknown {
                     drop(self.wish.1.wait(w));
+                } else if shut.led == Some(false) {
+                    drop(self.wish.1.wait_timeout(w, AGAIN));
                 } else {
                     let tick = if now.conf.is_none() || now.answers(Instant::now()) { TICK } else { TICK_CONNECTING };
                     drop(self.wish.1.wait_timeout(w, tick));
@@ -342,11 +403,14 @@ impl<N: Net> Tunnel<N> {
         };
         let waits = if state == State::Connecting { now.waits } else { None };
         let blocked = shut.is.as_ref().map(Option::is_some);
-        *lock(&self.seen) = Seen { state, waits, sent: t.sent, received: t.received, blocked, block_fails: shut.fails, wish: n };
+        *lock(&self.seen) = Seen { state, waits, sent: t.sent, received: t.received, blocked, block_fails: shut.fails, leads: shut.led, wish: n };
         self.changed.notify_all();
     }
 
     fn step(&self, now: &mut Now, shut: &mut Shut, conf: Option<Arc<Conf>>, found: Option<(u64, Vec<IpAddr>)>, at: Instant) {
+        if !self.leads(now, shut, at) {
+            return;
+        }
         if conf != now.conf {
             if now.up {
                 self.net.down();
@@ -357,6 +421,62 @@ impl<N: Net> Tunnel<N> {
         self.shut(now, shut, None);
         self.go_on(now, shut, found, at);
         self.shut(now, shut, None);
+    }
+
+    /// Nur wer führt, schaltet. Wer abgibt, baut zuerst ab: Bricht es dabei ab, führt weiter der Dienst und beginnt von vorn; sonst
+    /// steht nichts mehr von ihm, auch keine Sperre.
+    fn leads(&self, now: &mut Now, shut: &mut Shut, at: Instant) -> bool {
+        if shut.led != Some(true) {
+            match self.net.lead() {
+                None => return false,
+                Some(Leads::App) => {
+                    lock(&self.wish.0).yields = false;
+                    // eine Sperre von früher wäre von der App aus nicht aufzuheben
+                    if shut.led.is_none() && self.open(shut) {
+                        shut.led = Some(false);
+                    }
+                    return false;
+                }
+                Some(Leads::Service) => {
+                    self.net.begin();
+                    shut.led = Some(true);
+                }
+            }
+        }
+        if !lock(&self.wish.0).yields && !self.net.rival() {
+            return true;
+        }
+        if now.up {
+            self.net.down();
+        }
+        *now = Now::new(None, now.questions, at);
+        shut.again = !self.open(shut) || !self.net.hand_back();
+        if !shut.again {
+            shut.led = Some(false);
+            {
+                let mut w = lock(&self.wish.0);
+                (w.yields, w.conf, w.block) = (false, None, Some(false));
+                w.n += 1;
+            }
+            self.tell_on(News::Yielded);
+        }
+        false
+    }
+
+    fn tell_on(&self, news: News) {
+        (self.on_news)(news, &|c, block| {
+            self.want(c, block);
+        });
+    }
+
+    /// Die Sperre aufheben, ohne dass etwas anderes steht
+    fn open(&self, s: &mut Shut) -> bool {
+        s.fails = self.net.block(None).is_err();
+        if !s.fails {
+            s.is = Some(None);
+            self.reach.is(None);
+        }
+        !s.fails
     }
 
     fn go_on(&self, now: &mut Now, shut: &mut Shut, found: Option<(u64, Vec<IpAddr>)>, at: Instant) {
@@ -401,14 +521,14 @@ impl<N: Net> Tunnel<N> {
         now.handshake = (handshake, at);
         now.waits = None;
         if std::mem::take(&mut lock(&self.wish.0).suspended) {
-            (self.on_news)(News::Resumed);
+            self.tell_on(News::Resumed);
         }
         now.next.clear();
         if let Host::Name(name) = &c.endpoint.0 {
             let good = (name.clone(), to.ip());
             let mut a = lock(&self.answered);
             if a.as_ref() != Some(&good) {
-                (self.on_news)(News::Answered(&good));
+                self.tell_on(News::Answered(&good));
                 *a = Some(good);
             }
         }
@@ -497,6 +617,11 @@ mod tests {
         own: Mutex<Vec<conf::Net>>,
         shut: Mutex<Option<Block>>,
         no_block: Mutex<Option<&'static str>>,
+        /// Wer führt, für alle gemeinsam wie die Datei. None: wie ohne diese Absprache, der Dienst
+        lead: Mutex<Option<Option<Leads>>>,
+        rival: AtomicBool,
+        /// Das Festhalten scheitert
+        no_lead: AtomicBool,
     }
     impl Fake {
         fn said(&self) -> Vec<String> {
@@ -507,6 +632,23 @@ mod tests {
         }
     }
     impl Net for Fake {
+        fn lead(&self) -> Option<Leads> {
+            lock(&self.lead).unwrap_or(Some(Leads::Service))
+        }
+        fn rival(&self) -> bool {
+            self.rival.load(Ordering::SeqCst)
+        }
+        fn hand_back(&self) -> bool {
+            let done = !self.no_lead.load(Ordering::SeqCst);
+            if done {
+                self.note("back".into());
+                *lock(&self.lead) = Some(Some(Leads::App));
+            }
+            done
+        }
+        fn begin(&self) {
+            self.note("begin".into());
+        }
         fn resolve(&self, _: &str, _: bool) -> Vec<IpAddr> {
             while self.hangs.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
@@ -580,13 +722,15 @@ mod tests {
             let t = Tunnel::new(
                 net,
                 Arc::default(),
-                Box::new(move |n| match n {
+                Box::new(move |n, _| match n {
                     News::Answered(a) => lock(&k).push(a.clone()),
                     News::Resumed => lock(&k).push(("resumed".into(), ip("0.0.0.0"))),
+                    News::Yielded => lock(&k).push(("yielded".into(), ip("0.0.0.0"))),
                 }),
             );
             t.recall(answered.map(|a| (NAMED.to_string(), ip(a))), false);
-            T { t, now: Now::new(None, 0, at), shut: Shut::default(), at, kept }
+            let shut = Shut { led: Some(true), ..Shut::default() };
+            T { t, now: Now::new(None, 0, at), shut, at, kept }
         }
         fn names(&self, all: &[&str]) {
             *lock(&self.t.net.names) = all.iter().map(|a| ip(a)).collect();
@@ -604,6 +748,100 @@ mod tests {
         }
         fn asks(&self) -> bool {
             self.now.asked.is_some()
+        }
+    }
+
+    /// Solange die App führt, rührt der Dienst nichts an, außer dass er eine eigene Sperre von früher aufhebt.
+    #[test]
+    fn the_app_leads() {
+        let mut t = T::new(None);
+        (t.shut.led, t.shut.wanted) = (None, true);
+        *lock(&t.t.net.shut) = Some(Block::default());
+        let c = Some(conf("192.0.2.1"));
+        // nicht festzustellen: nichts ändern
+        *lock(&t.t.net.lead) = Some(None);
+        assert!(t.step(&c, 0).is_empty() && lock(&t.t.net.shut).is_some());
+        *lock(&t.t.net.lead) = Some(Some(Leads::App));
+        *lock(&t.t.net.no_block) = Some("windows");
+        assert!(t.step(&c, 1).is_empty() && t.shut.led.is_none(), "noch einmal, bis sie weg ist");
+        *lock(&t.t.net.no_block) = None;
+        assert_eq!(t.step(&c, 1), ["open"]);
+        for _ in 0..3 {
+            assert!(t.step(&c, 5).is_empty());
+        }
+        // sie übergibt: zuerst aufräumen, dann wie immer
+        *lock(&t.t.net.lead) = Some(Some(Leads::Service));
+        let said = t.step(&c, 1);
+        assert_eq!((said[0].as_str(), said.last().unwrap().as_str()), ("begin", "shut Some(7) [192.0.2.1:51820]"), "{said:?}");
+    }
+
+    /// Er gibt ab, von sich aus bei einer älteren App oder auf Wunsch: erst alles weg, dann steht es in der Datei.
+    #[test]
+    fn hands_it_back() {
+        for asked in [false, true] {
+            let mut t = T::new(None);
+            t.shut.wanted = true;
+            let c = Some(conf("192.0.2.1"));
+            lock(&t.t.wish.0).conf = c.clone();
+            t.step(&c, 0);
+            if asked {
+                lock(&t.t.wish.0).yields = true;
+            } else {
+                t.t.net.rival.store(true, Ordering::SeqCst);
+            }
+            // Windows lehnt ab, oder es ist nicht festzuhalten: Er führt weiter und versucht es wieder
+            *lock(&t.t.net.no_block) = Some("windows");
+            assert_eq!(t.step(&c, 1), ["down"]);
+            assert_eq!((t.shut.led, t.shut.again), (Some(true), true));
+            *lock(&t.t.net.no_block) = None;
+            t.t.net.no_lead.store(true, Ordering::SeqCst);
+            assert_eq!(t.step(&c, 1), ["open"]);
+            assert_eq!((t.shut.led, t.shut.again), (Some(true), true));
+            t.t.net.no_lead.store(false, Ordering::SeqCst);
+            assert_eq!(t.step(&c, 1), ["back"]);
+            assert_eq!((t.shut.led, t.shut.again, lock(&t.kept).pop().unwrap().0.as_str()), (Some(false), false, "yielded"));
+            let w = lock(&t.t.wish.0);
+            assert!(!w.yields && w.conf.is_none(), "kommt er wieder dran, verbindet er nicht von selbst");
+        }
+    }
+
+    /// Der Dienst endet an irgendeiner Stelle, und die App auch: Es gibt danach immer genau einen, der führt, und nie eine Sperre von
+    /// einem, der nicht führt.
+    #[test]
+    fn a_crash_anywhere_leaves_exactly_one() {
+        for dies in 0..12 {
+            let mut t = T::new(None);
+            t.shut.wanted = true;
+            let c = Some(conf("192.0.2.1"));
+            for i in 0..12 {
+                if i == dies {
+                    // Der Adapter endet mit dem Prozess, die Sperre und die Datei bleiben
+                    *lock(&t.t.net.to) = None;
+                    (t.now, t.shut) = (Now::new(None, 0, t.at), Shut { wanted: true, ..Shut::default() });
+                    lock(&t.t.wish.0).yields = false;
+                }
+                if i == 3 {
+                    *lock(&t.t.net.no_block) = Some("windows");
+                    lock(&t.t.wish.0).yields = true;
+                }
+                if i == 5 {
+                    *lock(&t.t.net.no_block) = None;
+                    t.t.net.no_lead.store(true, Ordering::SeqCst);
+                }
+                if i == 7 {
+                    t.t.net.no_lead.store(false, Ordering::SeqCst);
+                }
+                t.step(&c, 1);
+                let app = *lock(&t.t.net.lead) == Some(Some(Leads::App));
+                let stands = (lock(&t.t.net.to).is_some(), lock(&t.t.net.shut).is_some());
+                if app {
+                    assert_eq!(stands, (false, false), "{dies} {i}");
+                }
+            }
+            // nicht abgegeben heißt: Er führt und verbindet wieder
+            if *lock(&t.t.net.lead) != Some(Some(Leads::App)) {
+                assert!(lock(&t.t.net.to).is_some() && lock(&t.t.net.shut).is_some(), "{dies}");
+            }
         }
     }
 

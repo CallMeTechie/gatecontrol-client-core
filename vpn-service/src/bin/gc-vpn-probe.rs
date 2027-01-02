@@ -15,6 +15,7 @@
 //!   occupy <ms>        den Namen belegen, solange der Dienst nicht läuft
 //!   plant <ordner>     einen Ordner mit einer Datei anlegen → Fehlercode
 //!   rescue             die Sperre aufheben, wie der Notausgang → läuft der Dienst wieder?
+//!   adapter            ein Adapter wie der einer älteren App, bis stdin endet → "up" oder ein Fehlercode
 //!   meddle <ordner>    hineinsehen, hineinschreiben, umbenennen, löschen → Fehlercodes
 
 #[cfg(not(windows))]
@@ -41,6 +42,7 @@ fn main() {
         "plant" => win::plant(&rest[0]),
         "meddle" => win::meddle(&rest[0]),
         "rescue" => win::rescue(),
+        "adapter" => win::adapter(),
         _ => std::process::exit(2),
     }
 }
@@ -79,6 +81,16 @@ mod win {
         match gc_vpn::win::rescue::run() {
             Ok(runs) => println!("{}", json!({ "open": true, "runs": runs })),
             Err(f) => println!("{}", json!({ "open": false, "step": f.0, "code": f.1 })),
+        }
+    }
+
+    pub fn adapter() {
+        let r = gc_vpn::win::tunnel::like_the_app(|| {
+            println!("\"up\"");
+            let _ = io::stdin().read_to_end(&mut Vec::new());
+        });
+        if let Err(code) = r {
+            println!("{code}");
         }
     }
 

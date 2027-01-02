@@ -16,10 +16,10 @@ mod service {
     use gc_vpn::hub::Hub;
     use gc_vpn::reach::Reach;
     use gc_vpn::route::Ledger;
-    use gc_vpn::store::{Kept, Store};
+    use gc_vpn::store::{Kept, Leads, Store};
     use gc_vpn::win::http::Web;
     use gc_vpn::win::tunnel::Wg;
-    use gc_vpn::win::{folder, log, pipe, wide, Failed, Owned, SERVICE};
+    use gc_vpn::win::{block, folder, log, pipe, wide, Failed, Owned, SERVICE};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicPtr, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -77,6 +77,10 @@ mod service {
         let store = Store::new(&dir);
         if moved {
             log::info("An der Stelle des geschützten Ordners lag etwas mit anderen Rechten. Es liegt jetzt daneben.");
+            // Steht eine Sperre des Dienstes, hat er das VPN geführt. Das bleibt so, sonst ginge sie jetzt auf.
+            if block::is_on() == Ok(true) {
+                store.set_lead(Leads::Service).map_err(|_| "store")?;
+            }
             store.save(&Kept { moved, ..Kept::default() }).map_err(|_| "store")?;
         }
         let kept = match store.load() {

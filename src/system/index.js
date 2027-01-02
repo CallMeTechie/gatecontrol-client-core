@@ -44,6 +44,14 @@
  *     One after the other; disconnect() ends a connect() that runs or waits: aborted.
  *     The app uses it through services/tunnel-control.js.
  *
+ *   system.lead         who runs the VPN: this app, or the service for it (vpn-service/); vpn-lead.js
+ *     state()                       → { ok, leads: 'app' | 'service' | null }   null: not known
+ *     handOver()                    → { ok }   tunnel and kill switch off, what the app left behind away, then the service leads.
+ *                                     When it fails or breaks off, the app leads on
+ *     codes: service (it does already) · other (another app of this PC is at it) · unknown · left (something of ours is still there)
+ *     tunnel.connect and killSwitch.enable answer service, other, unknown as well: nothing
+ *     has been changed then.
+ *
  *   system.remoteDesktop   Remote Desktop of this PC; rdp-allow.js, rdp-session-firewall.js, windows-rdp-info.js
  *     windows()                     → { ok, edition, editionId, rdpAvailable, rdpEnabled }   null where it is not known
  *     turnOn()                      → { ok }   switches it on in Windows; opens nothing
@@ -87,6 +95,7 @@ const DnsPolicy = require('./dns-policy');
 const GateDropFirewall = require('./gatedrop-firewall');
 const LanRoute = require('./lan-route');
 const ServerAddress = require('./server-address');
+const VpnLead = require('./vpn-lead');
 
 /**
  * What the source says; null when it has nothing. An error of it gets a code of its own; its text (it may name a path) goes
@@ -151,6 +160,8 @@ function names(log, source, parts) {
 
 const HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
 
+const NOT_OURS = ['service', 'other', 'unknown'];
+
 const quiet = { info() {}, warn() {}, error() {}, debug() {} };
 
 /** Made when it is first needed: most of who asks for an area does not ask for these. */
@@ -159,10 +170,10 @@ function later(make) {
   return () => { made = made || make(); return made; };
 }
 
-function killSwitch(log, edition, exePath, source, addresses, parts) {
+function killSwitch(log, edition, exePath, source, addresses, lead, parts) {
   const service = later(() => new (require('./killswitch'))(log || quiet, { edition, exePath, ...(parts && parts.dnsLookup ? {} : { addresses }), ...parts }));
   addresses.onAnswered = (ip) => { service().narrow(ip).catch((err) => (log || quiet).warn(`Kill-switch: the other addresses of the server stay open: ${err.message}`)); };
-  const codes = ['off', 'source', 'bad_config', 'endpoint', 'firewall'];
+  const codes = ['off', 'source', 'bad_config', 'endpoint', 'firewall', ...NOT_OURS];
   const answer = (run) => async (order) => {
     const ks = service();
     try {
@@ -170,15 +181,32 @@ function killSwitch(log, edition, exePath, source, addresses, parts) {
       return { ok: true, enabled: ks.enabled, ...more };
     } catch (err) {
       return { ok: false, code: err.reason || 'firewall', detail: err.message, enabled: ks.enabled };
+    } finally {
+      if (waiting === 0 && !ks.enabled) lead.leave('killSwitch');
     }
+  };
+  let waiting = 0;
+  /** Only whoever leads may block */
+  const mine = (run) => async (ks, order) => {
+    waiting += 1;
+    try {
+      const who = await lead.take('killSwitch');
+      if (who !== 'app') throw Object.assign(new Error(`Kill-Switch: ${who}`), { reason: who });
+      return await run(ks, order);
+    } finally { waiting -= 1; }
   };
   return area({
     log,
     name: 'killSwitch',
     orders: {
-      enable: { codes, run: answer((ks) => ks.enable(() => ask(source, 'config', log), async () => (await ask(source, 'server', log))?.url)) },
+      enable: { codes, run: answer(mine((ks) => ks.enable(() => ask(source, 'config', log), async () => (await ask(source, 'server', log))?.url))) },
       disable: { codes, run: answer((ks) => ks.disable()) },
-      recover: { takes: { keep: 'flag' }, codes, run: answer(async (ks, { keep }) => ({ result: await ks.recoverStaleState({ keepActive: keep }) })) },
+      recover: { takes: { keep: 'flag' }, codes, run: (order) => {
+        const recover = async (ks, { keep }) => ({ result: await ks.recoverStaleState({ keepActive: keep }) });
+        // nothing of ours is kept next to the service
+        const kept = async (ks) => { try { return await mine(recover)(ks, order); } catch (err) { if (err.reason !== 'service') throw err; return recover(ks, { keep: false }); } };
+        return answer(order.keep ? kept : recover)(order);
+      } },
       state: { codes, run: answer(async (ks) => ({ active: await ks.isActive() })) },
       // a server this PC is being set up at; HOST_RE: a name or an IPv4 address, nothing netsh could read as more
       letTry: { takes: { host: 'text', port: 'number' }, codes: [...codes, 'invalid'], run: async (o) => (HOST_RE.test(o.host) ? answer(async (ks) => ({ open: await ks.letTry(o.host, String(o.port)) }))(o) : { ok: false, code: 'invalid' }) },
@@ -187,9 +215,13 @@ function killSwitch(log, edition, exePath, source, addresses, parts) {
   });
 }
 
-function tunnel(log, resourcesPath, source, addresses) {
-  const service = later(() => new (require('./wireguard-native'))(log || quiet, { resourcesPath, addresses }));
-  const codes = ['off', 'source', 'bad_config', 'dll', 'adapter', 'aborted'];
+function tunnel(log, resourcesPath, source, addresses, lead, parts) {
+  const service = later(() => parts?.service || new (require('./wireguard-native'))(log || quiet, { resourcesPath, addresses }));
+  const codes = ['off', 'source', 'bad_config', 'dll', 'adapter', 'aborted', ...NOT_OURS];
+  let waiting = 0;
+  let ended = 0;
+  /** Nothing stands and nothing is on its way: another one may have it */
+  const leave = async (wg) => { if (waiting === 0 && !(await wg.isConnected()) && waiting === 0) lead.leave('tunnel'); };
   const answer = (run) => async () => {
     try {
       return { ok: true, ...(await run(service())) };
@@ -201,8 +233,17 @@ function tunnel(log, resourcesPath, source, addresses) {
     log,
     name: 'tunnel',
     orders: {
-      connect: { codes, run: answer(async (wg) => { await wg.connect(() => ask(source, 'config', log), () => ask(source, 'split', log)); }) },
-      disconnect: { codes, run: answer(async (wg) => { await wg.disconnect(); }) },
+      connect: { codes, run: answer(async (wg) => {
+        waiting += 1;
+        try {
+          const at = ended;
+          const who = await lead.take('tunnel');
+          if (at !== ended) throw Object.assign(new Error('Tunnel: aborted'), { reason: 'aborted' });
+          if (who !== 'app') throw Object.assign(new Error(`Tunnel: ${who}`), { reason: who });
+          await wg.connect(() => ask(source, 'config', log), () => ask(source, 'split', log));
+        } finally { waiting -= 1; await leave(wg); }
+      }) },
+      disconnect: { codes, run: answer(async (wg) => { ended += 1; await wg.disconnect(); await leave(wg); }) },
       state: { codes, run: answer(async (wg) => ({ up: await wg.isConnected(), onlyOldAddress: addresses.onlyOld })) },
       stats: {
         codes,
@@ -212,6 +253,39 @@ function tunnel(log, resourcesPath, source, addresses) {
           const { endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } = s;
           return { stats: { connected: !!s.connected, endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } };
         }),
+      },
+    },
+  });
+}
+
+/** `areas`: tunnel, killSwitch and names, which have to be empty before the service begins */
+function leading(log, source, addresses, lead, areas, parts) {
+  const codes = [...NOT_OURS, 'left'];
+  return area({
+    log,
+    name: 'lead',
+    orders: {
+      state: { run: async () => ({ ok: true, leads: lead.value() }) },
+      handOver: {
+        codes,
+        async run() {
+          const left = (what) => Object.assign(new Error(`${what} is still there`), { reason: 'left' });
+          try {
+            const who = await lead.handOver(async () => {
+              await areas.tunnel.disconnect();
+              if ((await areas.tunnel.state()).up !== false) throw left('the tunnel');
+              // enabled by this run, or left by an earlier one or by the other edition
+              await areas.killSwitch.disable();
+              await areas.killSwitch.recover({ keep: false });
+              if ((await areas.killSwitch.state()).active !== false) throw left('the kill switch');
+              if (!(await areas.names.clear()).ok) throw left('a rule for names');
+              await (parts?.clearOldRoutes || require('./old-routes').clear)(log || quiet, await ask(source, 'config', log), addresses);
+            });
+            return who === 'app' ? { ok: true } : { ok: false, code: who };
+          } catch (err) {
+            return { ok: false, code: err.reason === 'left' ? 'left' : 'failed', detail: err.message };
+          }
+        },
       },
     },
   });
@@ -343,12 +417,17 @@ function update(log, edition, source, publicKey, parts) {
 function createSystem({ log = null, edition, exePath = process.execPath, resourcesPath, publicKey, source = {}, parts = {} } = {}) {
   editions.getEdition(edition);
   const addresses = new ServerAddress({ log: log || quiet });
+  const lead = parts.lead || new VpnLead({ log: log || quiet });
+  const areas = {
+    names: names(log, source, parts.names),
+    killSwitch: killSwitch(log, edition, exePath, source, addresses, lead, parts.killSwitch),
+    tunnel: tunnel(log, resourcesPath, source, addresses, lead, parts.tunnel),
+  };
   return Object.freeze({
     lanRoute: lanRoute(log, parts.lanRoute),
     gatedrop: gatedrop(log, edition, exePath, parts.gatedrop),
-    names: names(log, source, parts.names),
-    killSwitch: killSwitch(log, edition, exePath, source, addresses, parts.killSwitch),
-    tunnel: tunnel(log, resourcesPath, source, addresses),
+    ...areas,
+    lead: leading(log, source, addresses, lead, areas, parts.leading),
     remoteDesktop: remoteDesktop(log, edition, source, parts.remoteDesktop),
     update: update(log, edition, source, publicKey, parts.update),
   });
