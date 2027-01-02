@@ -425,7 +425,9 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       // one page for a while (plugin 1.3.0): what was last blocked here, an address, opening / ending / asking / answering
       recentPages: () => ipcRenderer.invoke('dnsprotect:pages-recent'),
       checkPage:   (q) => ipcRenderer.invoke('dnsprotect:pages-check', q && typeof q === 'object' ? { domain: q.domain, peerId: q.peerId } : {}),
-      changePage:  (op, q) => ipcRenderer.invoke('dnsprotect:pages-change', { ...(q && typeof q === 'object' ? { id: q.id, domain: q.domain, peerId: q.peerId, for: q.for, danger: q.danger, allow: q.allow } : {}), op }),
+      changePage:  (op, q) => ipcRenderer.invoke('dnsprotect:pages-change', { ...(q && typeof q === 'object' ? { id: q.id, domain: q.domain, peerId: q.peerId, for: q.for, danger: q.danger, allow: q.allow, home: q.home } : {}), op }),
+      // at home without the VPN (plugin 1.4.0): ask the gateway again which PC this is
+      prove:       () => ipcRenderer.invoke('dnsprotect:prove'),
       // the card is on screen: the status is asked more often
       watch:     (on) => ipcRenderer.invoke('dnsprotect:watch', { on: on === true }),
       onChange:  (cb) => subscribe('dnsprotect:change', cb),

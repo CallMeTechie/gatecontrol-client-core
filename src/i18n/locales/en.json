@@ -2108,6 +2108,28 @@
       "outageBody": "Your internet keeps working, but unfiltered. Protection switches itself back on.",
       "failed": "DNS protection: {{error}}"
     },
+    "home": {
+      "filter": "VPN not connected: at home the filter of the home network applies to this PC.",
+      "need": "At home you can allow pages once this PC is assigned to you. An administrator does that once.",
+      "this_pc": "This PC",
+      "not_yours": "Not assigned to you yet",
+      "request": "Ask for assignment",
+      "sent_title": "Your request has been sent",
+      "sent": "As soon as an administrator agrees, you can allow pages here. You will get a notice.",
+      "withdraw": "Withdraw the request",
+      "vpn": "In a hurry? With the VPN it works without the assignment.",
+      "not_now": "At home this does not work with this PC right now.",
+      "router_title": "There is a second router in between",
+      "router": "GateControl only sees the router here, not your PC. Connect to the Wi-Fi of the main router or switch on the VPN.",
+      "old_title": "The gateway needs an update",
+      "old": "After that it works without the VPN, too. With the VPN it already does.",
+      "off_title": "Nothing filters in the home network",
+      "off": "The DNS filter in the home network is off. With the VPN GateControl protects you at home as well.",
+      "checking": "The gateway is checking which PC this is …",
+      "unsure_title": "The gateway is not sure",
+      "unsure": "It could not clearly recognise this PC just now. Try again in a moment or switch on the VPN.",
+      "retry": "Try again"
+    },
     "pages": {
       "title": "A page does not work?",
       "hint": "Last blocked on this device. Only you see this, and after 10 minutes it is gone.",
