@@ -128,7 +128,9 @@ Einschalten für den Dienst wie Standby, er läuft danach einfach weiter.
   Dieser PC selbst, `0.0.0.0`, Rundruf und Multicast sind nie ein Server.
 - **Nur ausgewählte Ziele** (`targets`), je Zeile ein Netz, eine Adresse oder ein Name. Ist eine Zeile nicht zu lesen, wird alles abgelehnt. Das
   Netz des VPN (/24) und seine Namensserver kommen dazu. Namen löst der Dienst auf, sobald der Tunnel steht, und dann etwa alle 2 Minuten
-  wieder; eine Adresse, die ein Name nicht mehr nennt, bleibt bis zum nächsten Verbinden. Lässt der Server keine Auswahl zu
+  wieder; eine Adresse, die ein Name nicht mehr nennt, bleibt bis zum nächsten Verbinden. Unter welcher Adresse es den Server gibt, dorthin
+  führt nie ein Ziel, auch wenn es denselben Namen hat. Hat das VPN kein IPv6, sind IPv6-Ziele verbunden nicht zu erreichen, statt still am
+  Tunnel vorbeizugehen (umgekehrt ebenso); Programme nehmen dann IPv4. Lässt der Server keine Auswahl zu
   (`splitTunnelModes`), geht alles hindurch.
 - **Windows** (`src/win/tunnel.rs`): wireguard.dll neben der exe, Adapter `gatecontrol0`; Adressen, Namensserver, MTU und Routen ohne andere
   Programme. Führt eine Route den Weg zum Server in den Tunnel, bekommt er eine eigene daran vorbei, und sie folgt dem Netz des PCs. Mit dem

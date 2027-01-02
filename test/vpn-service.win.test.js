@@ -26,6 +26,7 @@ const GUEST = 'gcvpnguest';
 const HOST = 'gcvpn.test';
 const VPN = 'vpn.gcvpn.test';
 const FAR = 'far.gcvpn.test';
+const TWO = 'two.gcvpn.test'; // nobody answers at its first address
 const password = `${crypto.randomBytes(12).toString('hex')}aA1!`;
 const probe = BIN && path.join(BIN, 'gc-vpn-probe.exe');
 const FOLDER = path.join(process.env.ProgramData || '', 'GateControlVpnService');
@@ -117,7 +118,7 @@ async function withServer(body) {
     }
     Remove-Item "Cert:\\LocalMachine\\My\\$($c.Thumbprint)"
   }`, { GC_DIR: made });
-  fs.writeFileSync(hosts, `${before}\r\n127.0.0.1 ${HOST}\r\n${ownAddress()} ${VPN}\r\n198.51.100.77 ${FAR}\r\n`);
+  fs.writeFileSync(hosts, `${before}\r\n127.0.0.1 ${HOST}\r\n${ownAddress()} ${VPN}\r\n198.51.100.77 ${FAR}\r\n2001:db8:77::7 ${FAR}\r\n192.0.2.78 ${TWO}\r\n${ownAddress()} ${TWO}\r\n`);
 
   const srv = { asked: [], policy: { killSwitch: 'required', autoConnect: 'user' }, answer: null, config: null };
   const serve = (pfx) => new Promise((resolve) => {
@@ -169,7 +170,7 @@ async function otherEnd() {
     peer.stdout.once('data', (d) => resolve(JSON.parse(String(d)).port));
     peer.stdin.write(`${JSON.stringify({ privateKey: far.secret.toString('hex'), clientPublicKey: mine.open.toString('hex'), presharedKey: psk.toString('hex'), address: '10.98.7.1', clientAddress: '10.98.7.2' })}\n`);
   });
-  const wg = ({ allowed = '10.98.7.0/24', endpoint = `${VPN}:${port}` } = {}) => ['[Interface]', `PrivateKey = ${mine.secret.toString('base64')}`, 'Address = 10.98.7.2/32', 'DNS = 10.98.7.1', 'MTU = 1380', '',
+  const wg = ({ allowed = '10.98.7.0/24', name = VPN, endpoint = `${name}:${port}` } = {}) => ['[Interface]', `PrivateKey = ${mine.secret.toString('base64')}`, 'Address = 10.98.7.2/32', 'DNS = 10.98.7.1', 'MTU = 1380', '',
     '[Peer]', `PublicKey = ${far.open.toString('base64')}`, `PresharedKey = ${psk.toString('base64')}`, `AllowedIPs = ${allowed}`, `Endpoint = ${endpoint}`, ''].join('\n');
   return { peer, peerExe, wg };
 }
@@ -413,6 +414,21 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       await wait('connected');
       for (let i = 0; i < 30 && !through().includes('198.51.100.77/32'); i++) await sleep(300);
       assert.equal(through(), '10.98.7.0/24 10.98.7.1/32 192.0.2.0/28 198.51.100.77/32');
+      assert.equal(await echo(), true);
+      // this VPN has no IPv6: such an address of a target ends in the tunnel, it does not go out beside it
+      const six = () => powershell("(Get-NetRoute -InterfaceAlias gatecontrol0 -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.Protocol -eq 'NetMgmt' } | ForEach-Object { $_.DestinationPrefix }) -join ' '");
+      for (let i = 0; i < 20 && !six(); i++) await sleep(300);
+      assert.equal(six(), '2001:db8:77::7/128');
+
+      // the server moves to the address of a target: the route that was there for it goes
+      await switches({ targets: `192.0.2.0/28\n${ownAddress()}` });
+      srv.config = () => wg({ allowed: '0.0.0.0/0', name: TWO });
+      assert.equal((await one('look')).ok, true);
+      const before = [];
+      for (let i = 0; i < 100 && (before.length === 0 || (await vpn()).state !== 'connected'); i++) { const r = through(); if (r && r !== before.at(-1)) before.push(r); await sleep(200); }
+      console.log(`routes while the server moves: ${JSON.stringify(before)}`);
+      assert.ok(before.some((r) => r.includes(`${ownAddress()}/32`)), 'there was one');
+      assert.equal(through(), '10.98.7.0/24 10.98.7.1/32 192.0.2.0/28');
       assert.equal(await echo(), true);
       srv.config = () => wg();
       assert.equal((await one('look')).ok, true);
