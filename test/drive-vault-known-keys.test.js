@@ -46,6 +46,41 @@ for (const [name, Class, F] of [['Drive', DriveVault, V], ['Notizen', NotesVault
       assert.equal(x.s.checkOf(x.id), null);
     });
 
+    it('another login while an answer is on its way: what that one knows stays as it is', async () => {
+      const mem = new Map();
+      const store = { get: (k) => mem.get(k), set: (k, v) => mem.set(k, structuredClone(v)) };
+      const xor = (b) => Buffer.from(b.map((x) => x ^ 0x5a));
+      let scope = 'B';
+      let onAnswer = () => {};
+      const vaults = new Map(); // id → { keys, recoveryPub }
+      const view = (id) => ({ id, keyVersion: 1, recoveryPub: vaults.get(id).recoveryPub, state: 'approved', myDevices: [] });
+      const api = {
+        createVault: async (b) => { vaults.set(b.id, { keys: [{ keyVersion: 1, wrap: b.wrap }], recoveryPub: b.recoveryPub, recovery: [{ keyVersion: 1, wrap: b.recoveryWrap }] }); onAnswer(); return { vault: view(b.id), node: { id: 1 }, notebook: { id: 1 } }; },
+        vaultKeys: async (id, deviceId) => ({ deviceId, state: 'approved', keyVersion: 1, keys: vaults.get(id).keys }),
+        vaultRecovery: async (id) => ({ keyVersion: 1, recoveryPub: vaults.get(id).recoveryPub, keys: vaults.get(id).recovery }),
+        askVault: async () => { onAnswer(); return { state: 'approved' }; },
+      };
+      const s = new Class({ api, store, protect: { available: () => true, encrypt: xor, decrypt: xor }, scope: () => scope });
+      await s.create(1, 'von B');
+      const known = () => mem.get(s._knownKey).servers;
+      const ofB = structuredClone(known());
+      assert.equal(Object.keys(ofB).length, 1);
+      scope = 'A';
+      const made = await s.create(1, 'von A');
+      const idOfA = [...vaults.keys()].pop();
+      const key = Object.keys(ofB)[0];
+      for (const job of [() => s.create(1, 'noch einer von A'), () => s.recover(idOfA, made.recoveryKey)]) {
+        scope = 'A';
+        s._ensureScope();
+        onAnswer = () => { scope = 'B'; };
+        await job().catch((e) => assert.equal(e.code, 'vault_locked'));
+        onAnswer = () => {};
+        assert.equal(scope, 'B');
+        assert.equal(known()[key], ofB[key]);
+        assert.deepEqual([...s._loadKnown().keys()], [[...vaults.keys()][0]]);
+      }
+    });
+
     it('another one: older names stay readable, nothing new is encrypted until a person confirms it', async () => {
       const x = await pc(Class, F);
       await x.s.open(x.id);
@@ -100,8 +135,27 @@ for (const [name, Class, F] of [['Drive', DriveVault, V], ['Notizen', NotesVault
       await x.s.open(x.id);
       await assert.rejects(x.s.rotate(x.id, { devices: [{ deviceId: d.deviceId, safetyNumber: F.safetyNumber(peer.publicRaw) }], newRecovery: true }), code('vault_locked'));
       assert.deepEqual(sent, []);
-      assert.throws(() => F.wrapKey(Buffer.alloc(32), peer.publicRaw, x.id, 1), code('invalid'));
-      assert.throws(() => F.encryptName(Buffer.alloc(32), x.id, 1, 'Name'), code('invalid'));
+      assert.throws(() => F.wrapKey(Buffer.alloc(32), peer.publicRaw, x.id, 1), code('vault_locked'));
+      assert.throws(() => F.encryptName(Buffer.alloc(32), x.id, 1, 'Name'), code('vault_locked'));
+    });
+
+    it('locked while a vault is made: it is made and its recovery key comes, but it stays closed', async () => {
+      for (const locked of [false, true]) {
+        const x = await pc(Class, F);
+        let sent;
+        x.s.api.createVault = async (b) => {
+          sent = b;
+          if (locked) x.s.forget();
+          return { vault: { id: b.id, keyVersion: 1, nameCipher: b.nameCipher, myDevices: [] }, node: { id: 7 }, notebook: { id: 7 } };
+        };
+        const r = await x.s.create(Class === DriveVault ? 7 : 'private', 'Steuer');
+        assert.equal(x.s.isOpen(sent.id), !locked);
+        assert.equal(x.s.keysOf(sent.id) === null, locked);
+        const rk = F.recoveryKeyPair(await F.parseRecoveryKey(r.recoveryKey));
+        assert.equal(F.b64u(rk.publicRaw), sent.recoveryPub);
+        const tk = F.unwrapKey(sent.recoveryWrap, rk.privateRaw, rk.publicRaw, sent.id, 1);
+        assert.equal(F.decryptName(new Map([[1, tk]]), sent.id, sent.nameCipher), 'Steuer');
+      }
     });
 
     it('a backup from before a key change, then another change: no question', async () => {

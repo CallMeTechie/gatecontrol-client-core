@@ -805,6 +805,7 @@ class DriveService extends EventEmitter {
   async vaultCreate(parentId, name, { areaId = null } = {}) {
     const n = this._name(name);
     return this._run(async () => {
+      const { locks } = this.vault;
       await this._feature('vault');
       const { areas } = await this.api.areas();
       let area = areaId ? areas.find((a) => a.id === areaId) : null;
@@ -814,7 +815,7 @@ class DriveService extends EventEmitter {
       }
       if (!area) throw new DriveError('no such area', { code: 'not_found' });
       if (!area.writable) throw new DriveError('read only', { code: 'forbidden' });
-      const r = await this.vault.create(area.rootId, n);
+      const r = await this.vault.create(area.rootId, n, { locks });
       // its key stays until the next lock (time without use, window hidden, Windows locked)
       this.vaultLock.touch();
       this._vaultRoots.set(r.vault.id, r.node.id);
@@ -926,8 +927,9 @@ class DriveService extends EventEmitter {
   /** Opens the vault with its recovery key → { ok, state: 'open' } */
   async vaultRecover(vaultId, text) {
     return this._run(async () => {
+      const { locks } = this.vault;
       await this._feature('vault');
-      const r = await this.vault.recover(vaultId, text);
+      const r = await this.vault.recover(vaultId, text, { locks });
       this.vaultLock.touch();
       return { ok: true, ...r };
     });
@@ -2818,7 +2820,7 @@ class DriveService extends EventEmitter {
           enc = await V.encryptFile(cur.tk, vaultId, cur.keyVersion, job.path, tmp, { sha256: !!job.batch });
           sent = enc;
         } catch (err) {
-          if (err instanceof V.DriveVaultError) throw new DriveError(err.message, { code: err.code === 'changed' ? 'missing' : 'invalid' });
+          if (err instanceof V.DriveVaultError) throw new DriveError(err.message, { code: err.code === 'changed' ? 'missing' : err.code === 'vault_locked' ? 'vault_locked' : 'invalid' });
           throw err;
         }
         this._live(job);

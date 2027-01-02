@@ -50,8 +50,8 @@ class NotesVault extends DriveVault {
    * A new Tresor notebook `name` in `area` → { vault, notebook, recoveryKey } — recoveryKey (text) is shown once; the
    * plugin keeps only its public key and the SHA-256 of its proof.
    */
-  async create(area, name) {
-    this._ensureScope();
+  async create(area, name, { locks = this.locks } = {}) {
+    const scope = this.scope();
     const dev = await this.device();
     const id = NV.newVaultId();
     const tk = NV.newVaultKey();
@@ -69,10 +69,15 @@ class NotesVault extends DriveVault {
         wrap: NV.wrapKey(tk, this._device.publicRaw, id, 1),
       };
       const r = await this.api.createVault(body);
-      this._learn(id, { keyVersion: 1, tk, deviceId: dev.id, recoveryPub: body.recoveryPub });
-      this._keys.set(id, new Map([[1, Buffer.from(tk)]]));
-      this._current.set(id, 1);
-      this._states.set(id, { state: 'open', at: this.now() });
+      if (this._still(scope)) {
+        this._learn(id, { keyVersion: 1, tk, deviceId: dev.id, recoveryPub: body.recoveryPub });
+        this._current.set(id, 1);
+      }
+      // locked meanwhile: it is made and its recovery key is shown, but it stays closed
+      if (this._locks === locks) {
+        this._keys.set(id, new Map([[1, Buffer.from(tk)]]));
+        this._states.set(id, { state: 'open', at: this.now() });
+      }
       return { vault: this.view(r.vault), notebook: { ...r.notebook, name }, recoveryKey: rec.text };
     } finally {
       NV.wipe(tk);

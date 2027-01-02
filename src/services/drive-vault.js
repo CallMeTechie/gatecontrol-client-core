@@ -95,6 +95,9 @@ class DriveVault {
 
   // ── scope, device ─────────────────────────────────────────
 
+  /** How often the vaults were locked: create() compares with the count of when the person asked. */
+  get locks() { this._ensureScope(); return this._locks; }
+
   /** Drive 1.11: the vaults lock — every vault key wiped, the decrypted names forgotten (the device stays). */
   forget() {
     this._locks++;
@@ -125,6 +128,12 @@ class DriveVault {
       this.clear();
       this._scope = s;
     }
+  }
+
+  /** Whether it is still the login of `scope`: an answer that comes later teaches nothing to another one. */
+  _still(scope) {
+    this._ensureScope();
+    return this._scope === scope;
   }
 
   _scopeKey() {
@@ -207,6 +216,7 @@ class DriveVault {
 
   /** What this PC knows of the vaults of this server: { [vaultId]: { keys: { [version]: [print] }, devices: [id], recovery: [public key], denied: [code] } } */
   _loadKnown() {
+    this._ensureScope(); // (the list of this login, never the one before's)
     if (this._known) return this._known;
     let o = null;
     try {
@@ -514,8 +524,8 @@ class DriveVault {
    * A new vault folder `name` in `parentId` → { vault, node, recoveryKey } — recoveryKey (text) is shown once; Drive
    * keeps only its public key and the SHA-256 of its proof.
    */
-  async create(parentId, name) {
-    this._ensureScope();
+  async create(parentId, name, { locks = this.locks } = {}) {
+    const scope = this.scope();
     const dev = await this.device();
     const id = this.V.newVaultId();
     const tk = this.V.newVaultKey();
@@ -533,11 +543,16 @@ class DriveVault {
         wrap: this.V.wrapKey(tk, this._device.publicRaw, id, 1),
       };
       const r = await this.api.createVault(body);
-      this._learn(id, { keyVersion: 1, tk, deviceId: dev.id, recoveryPub: body.recoveryPub });
-      this._keys.set(id, new Map([[1, Buffer.from(tk)]]));
-      this._current.set(id, 1);
-      this._states.set(id, { state: 'open', at: this.now() });
-      this._remember(r.node.id, name, id);
+      if (this._still(scope)) {
+        this._learn(id, { keyVersion: 1, tk, deviceId: dev.id, recoveryPub: body.recoveryPub });
+        this._current.set(id, 1);
+      }
+      // locked meanwhile: it is made and its recovery key is shown, but it stays closed
+      if (this._locks === locks) {
+        this._keys.set(id, new Map([[1, Buffer.from(tk)]]));
+        this._states.set(id, { state: 'open', at: this.now() });
+        this._remember(r.node.id, name, id);
+      }
       return { vault: this.view(r.vault), node: { ...r.node, name, vaultRoot: true }, recoveryKey: rec.text };
     } finally {
       this.V.wipe(tk);
@@ -576,6 +591,7 @@ class DriveVault {
    * the one shown) — every key version wrapped for its public key → device.
    */
   async approve(vaultId, deviceId, safetyNumber) {
+    const scope = this.scope();
     const h = this._hold(vaultId);
     try {
       const d = (await this.devices(vaultId)).find((x) => x.deviceId === deviceId);
@@ -585,7 +601,7 @@ class DriveVault {
       const pub = this.V.unb64u(d.publicKey, 32, 'public key');
       if (this.V.deviceId(pub) !== d.deviceId) throw new DriveError('device id does not match its key', { code: 'safety' });
       const done = await this.api.approveVaultDevice(vaultId, deviceId, { wraps: this._wrapsFor(vaultId, pub, h.keys) });
-      this._learn(vaultId, { deviceId });
+      if (this._still(scope)) this._learn(vaultId, { deviceId });
       return done;
     } finally {
       h.done();
@@ -613,12 +629,12 @@ class DriveVault {
    * Opens the vault with its recovery key (the 56 characters written down): the recovery key pair is checked against
    * recoveryPub, its wraps unwrapped, this device asks and approves itself with the key's proof → { state: 'open' }.
    */
-  async recover(vaultId, text) {
+  async recover(vaultId, text, { locks = this.locks } = {}) {
+    const scope = this.scope();
     const key = await this.V.parseRecoveryKey(text);
     const rk = this.V.recoveryKeyPair(key);
     try {
       const dev = await this.device();
-      const locks = this._locks;
       const r = await this.api.vaultRecovery(vaultId);
       if (this.V.b64u(rk.publicRaw) !== r.recoveryPub) throw new DriveError('not this vault\'s recovery key', { code: 'recovery_key' });
       const keys = new Map();
@@ -631,7 +647,7 @@ class DriveVault {
       if (asked.state !== 'approved') {
         await this.api.approveVaultDevice(vaultId, dev.id, { wraps: this._wrapsFor(vaultId, this._device.publicRaw, keys), via: 'recovery', recoveryAuth: this.V.recoveryAuth(key) });
       }
-      this._learn(vaultId, { recoveryPub: r.recoveryPub });
+      if (this._still(scope)) this._learn(vaultId, { recoveryPub: r.recoveryPub });
       // locked meanwhile: this PC is approved, the vault stays closed
       if (this._locks !== locks) throw new DriveError('vault is locked', { code: 'vault_locked' });
       const m = this._keys.get(vaultId) || new Map();
@@ -657,6 +673,7 @@ class DriveVault {
    * `recovery`, after recover() with the key's text or with `newRecovery: true`.
    */
   async rotate(vaultId, { devices: shown = [], newRecovery = false } = {}) {
+    const scope = this.scope();
     const h = this._hold(vaultId);
     const { keys } = h;
     const before = keys.get(h.keyVersion);
@@ -716,6 +733,7 @@ class DriveVault {
         try {
           const b = await body(forceRecovery);
           out = await this.api.rotateVault(vaultId, b);
+          if (!this._still(scope)) break;
           this._learn(vaultId, { keyVersion: next, tk });
           for (const w of b.wraps) this._learn(vaultId, { deviceId: w.deviceId });
           if (b.recovery) this._learn(vaultId, { recoveryPub: b.recovery.pub });
@@ -730,7 +748,7 @@ class DriveVault {
       // locked meanwhile: the new key is known, it stays closed
       const m = this._keys.get(vaultId);
       if (m && m.size) m.set(next, Buffer.from(tk));
-      this._current.set(vaultId, next);
+      if (this._still(scope)) this._current.set(vaultId, next);
       return { vault: this.view(out), recoveryKey: rec ? rec.text : null };
     } finally {
       h.done();

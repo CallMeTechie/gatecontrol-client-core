@@ -25,6 +25,12 @@
  *   vault:lock             () → { ok, status }
  *   vault:recover          ({ recoveryKey }) → { ok, status }                   (then completeRecovery)
  *   vault:completeRecovery ({ password }) → { ok, recoveryKey }
+ *   vault:repairPassword   ({ password }) → { ok, status }                      (user_key_damaged, the vault open)
+ *   vault:newRecoveryKey   ({ password }) → { ok, recoveryKey }                 (shown; nothing changed yet)
+ *   vault:prepareRecovery  ({ password }) → { ok, recoveryKey }                 (after recover; confirmRecoveryKey sends both)
+ *   vault:recoverySeen     () → { ok, status }                                  (status.recoverySent read)
+ *   vault:confirmRecoveryKey () → { ok, status }                                (kept: from now on the new one)
+ *   vault:cancelRecoveryKey () → { ok, unsure }
  *   vault:changePassword   ({ current, password }) → { ok, status }
  *   vault:deleteAccount    ({ confirm: 'DELETE' }) → { ok, status }
  *   vault:sync             () → { ok, sync: { state, code } } | { ok: false, code } (offline / error)
@@ -50,7 +56,8 @@
  *   vault:lost:take        ({ vaultId }) → { ok, vaultId }   a vault the server does not list any more (vaults()[].lost): its entries into a new one
  *   vault:lost:remove      ({ vaultId, confirmed: true }) → { ok }   its copy here goes
  *   vault:confirmKeys      ({ vaultId, code, deny? } | { vaultId, members: [{ userId, safetyNumber }] }) → like keyCheck ('safety': not what was shown)
- *   vault:emergency        () → { ok, granted, received }
+ *   vault:emergency        () → { ok, granted, received }                       (granted: `check` — to be asked once)
+ *   vault:emergencyChecked ({ id }) → { ok }                                    (not asked again)
  *   vault:emergencyAdd     ({ userId, waitHours, safetyNumber }) → { ok, emergency }
  *   vault:emergencyRemove  ({ id }) → { ok }
  *   vault:emergencyStep    ({ id, step: 'request'|'deny'|'approve' }) → { ok, emergency }
@@ -197,6 +204,12 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
   handle('vault:lock', withStatus(async () => s.lock('manual')));
   handle('vault:recover', withStatus(async (a) => (typeof a.recoveryKey === 'string' && a.recoveryKey.length <= 200 ? s.recover({ recoveryKey: a.recoveryKey }) : invalid())));
   handle('vault:completeRecovery', wrap(async (a) => (secret(a.password) ? s.completeRecovery({ password: a.password }) : invalid())));
+  handle('vault:repairPassword', withStatus(async (a) => (secret(a.password) ? s.repairPassword({ password: a.password }) : invalid())));
+  handle('vault:newRecoveryKey', wrap(async (a) => (secret(a.password) ? s.newRecoveryKey({ password: a.password }) : invalid())));
+  handle('vault:prepareRecovery', wrap(async (a) => (secret(a.password) ? s.prepareRecovery({ password: a.password }) : invalid())));
+  handle('vault:recoverySeen', withStatus(() => s.recoverySeen()));
+  handle('vault:confirmRecoveryKey', withStatus(() => s.confirmRecoveryKey()));
+  handle('vault:cancelRecoveryKey', wrap(() => s.cancelRecoveryKey()));
   handle('vault:changePassword', withStatus(async (a) => (secret(a.current) && secret(a.password) ? s.changePassword({ current: a.current, password: a.password }) : invalid())));
   handle('vault:deleteAccount', withStatus(async (a) => (a.confirm === 'DELETE' ? s.deleteAccount({ confirm: 'DELETE' }) : invalid())));
   handle('vault:sync', wrap(async () => {
@@ -262,6 +275,7 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
   handle('vault:emergencyAdd', wrap(async (a) => (userId(a.userId) && Number.isSafeInteger(a.waitHours) && a.waitHours >= 1 && a.waitHours <= 720 && safety(a.safetyNumber)
     ? { emergency: await s.emergencyAdd(a.userId, a.waitHours, a.safetyNumber) } : invalid())));
   handle('vault:emergencyRemove', wrap(async (a) => (emergencyId(a.id) ? s.emergencyRemove(a.id) : invalid())));
+  handle('vault:emergencyChecked', wrap(async (a) => (emergencyId(a.id) ? s.emergencyChecked(a.id) : invalid())));
   handle('vault:emergencyStep', wrap(async (a) => (emergencyId(a.id) && vault.EMERGENCY_STEPS.includes(a.step)
     ? { emergency: await s.emergencyStep(a.id, a.step) } : invalid())));
   handle('vault:emergencyOpen', wrap(async (a) => (emergencyId(a.id) ? s.emergencyOpen(a.id) : invalid())));

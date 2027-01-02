@@ -196,6 +196,7 @@ function parseEmergency(o) {
     grantee: { id: o.grantee.id, name: (str(o.grantee, 'name') || '').slice(0, 120) },
     waitHours: o.waitHours, status: o.status,
     requestedAt: optStr(o, 'requestedAt'), releaseAt: optStr(o, 'releaseAt'), grantedAt: optStr(o, 'grantedAt'),
+    createdAt: optStr(o, 'createdAt'), // when the person was named (null: a plugin that does not say)
   };
 }
 

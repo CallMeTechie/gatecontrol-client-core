@@ -89,7 +89,7 @@ function key32(v, what = 'key') {
 /** A vault key to encrypt with or to hand on: never one that was overwritten by a lock meanwhile. */
 function liveKey(tk) {
   const k = key32(tk, 'vault key');
-  if (k.every((x) => x === 0)) throw new DriveVaultError('invalid', 'key gone');
+  if (k.every((x) => x === 0)) throw new DriveVaultError('vault_locked', 'key gone');
   return k;
 }
 
@@ -452,11 +452,12 @@ function suite(PREFIX) {
     const cs = o.chunkSize || CHUNK;
     const salt = o.salt ? buf(o.salt) : crypto.randomBytes(16);
     const head = header(keyVersion, cs, salt);
-    const inp = await fs.promises.open(src, 'r');
+    const key = fileKey(tk, vaultId, salt); // (throws when the vault was locked: before a file is open)
+    let inp = null;
     let out = null;
-    const key = fileKey(tk, vaultId, salt);
     const hash = o.sha256 ? crypto.createHash('sha256') : null;
     try {
+      inp = await fs.promises.open(src, 'r');
       const st = await inp.stat();
       const size = st.size;
       out = await fs.promises.open(dest, 'w');
@@ -481,7 +482,7 @@ function suite(PREFIX) {
       return { size, cipherSize: cipherSize(size, cs), keyVersion, mtimeMs: st.mtimeMs, sha256: hash ? hash.digest('hex') : null };
     } finally {
       wipe(key);
-      await inp.close().catch(() => {});
+      if (inp) await inp.close().catch(() => {});
       if (out) await out.close().catch(() => {});
     }
   }
