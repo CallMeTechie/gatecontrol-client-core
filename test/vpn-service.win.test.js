@@ -421,6 +421,20 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       const six = () => powershell("(Get-NetRoute -InterfaceAlias gatecontrol0 -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.Protocol -eq 'NetMgmt' } | ForEach-Object { $_.DestinationPrefix }) -join ' '");
       for (let i = 0; i < 20 && !six(); i++) await sleep(300);
       assert.equal(six(), '2001:db8:77::7/128');
+      // also on a PC that has IPv6: such an address on the adapter of this machine, and a way out for everything
+      const way = powershell(`$i = (Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).ifIndex
+        New-NetIPAddress -InterfaceIndex $i -IPAddress 2001:db8:1::5 -PrefixLength 64 -PolicyStore ActiveStore | Out-Null
+        try {
+          New-NetRoute -InterfaceIndex $i -DestinationPrefix ::/0 -NextHop 2001:db8:1::1 -PolicyStore ActiveStore | Out-Null
+          for ($n = 0; $n -lt 50 -and (Get-NetIPAddress -IPAddress 2001:db8:1::5).AddressState -ne 'Preferred'; $n++) { Start-Sleep -Milliseconds 200 }
+          $of = { param($to) (Find-NetRoute -RemoteIPAddress $to | Select-Object -Last 1).InterfaceIndex }
+          $mine = (Get-NetAdapter -Name gatecontrol0).ifIndex
+          '{0} {1}' -f ((& $of '2001:db8:99::1') -eq $i), ((& $of '2001:db8:77::7') -eq $mine)
+        } finally {
+          Get-NetRoute -InterfaceIndex $i -DestinationPrefix ::/0 -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -eq '2001:db8:1::1' } | Remove-NetRoute -Confirm:$false
+          Remove-NetIPAddress -IPAddress 2001:db8:1::5 -Confirm:$false
+        }`);
+      assert.equal(way, 'True True', 'anything else out of this machine, the target into the tunnel');
 
       // the server moves to the address of a target: the route that was there for it goes
       await switches({ targets: `192.0.2.0/28\n${ownAddress()}` });
