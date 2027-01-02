@@ -2186,6 +2186,7 @@
       "open": "offen",
       "deny": "Ablehnen",
       "inbox_row": "um {{time}} Uhr, {{device}}",
+      "inbox_only": "Du siehst nur diese eine Adresse, nicht was {{name}} sonst aufruft.",
       "inbox_hint": "Zeiten und „Internet pausiert“ gelten weiter, auch für diese Seite. Du siehst nur diese eine Adresse, nicht was {{name}} sonst aufruft.",
       "children": "Seiten für deine Kinder",
       "children_hint": "Gib eine Adresse ein, um sie für ein Gerät zu erlauben. Was dort zuletzt gesperrt wurde, zeigt GateControl dir nicht.",

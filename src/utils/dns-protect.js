@@ -213,9 +213,9 @@ function normalizePages(raw) {
 }
 
 /**
- * `status.home` (plugin 1.4.0) → { pages, home: { state, device, mode } | null }. While this PC is at home without the VPN, what
- * somebody may do on it is what holds there; the questions and devices of the children stay as they are. `home.mode` as in
- * `pages`, also before it is ready: what it will be.
+ * `status.home` (plugin 1.4.0) → { pages, home: { state, device, mode, reason } | null }. While this PC is at home without the VPN, what
+ * somebody may do on it is what holds there; the questions and devices of the children stay as they are. `home.mode`
+ * and `home.reason` as in `pages`, also before it is ready: what it will be.
  */
 function withHome(pages, raw) {
   const h = raw && typeof raw === 'object' && HOME_STATES.includes(raw.state) ? raw : null;
@@ -224,7 +224,7 @@ function withHome(pages, raw) {
   const ready = h.state === 'ready';
   const mine = ready ? { mode: own.mode, reason: own.reason, recent: own.recent, danger: own.danger, choices: own.choices, running: own.running.map((g) => ({ ...g, home: true })), asks: own.asks }
     : { mode: null, reason: null, recent: false, danger: false, running: [], asks: [] };
-  return { pages: { ...(pages || own), ...mine }, home: { state: h.state, device: ready && h.device ? clean(h.device.name, 80) : null, mode: own.mode } };
+  return { pages: { ...(pages || own), ...mine }, home: { state: h.state, device: ready && h.device ? clean(h.device.name, 80) : null, mode: own.mode, reason: own.reason } };
 }
 
 /** GET pages/recent → [{ domain, agoSeconds, list, can, asked }]. An unknown `can` allows nothing. */

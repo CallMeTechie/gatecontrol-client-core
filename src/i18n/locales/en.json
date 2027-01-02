@@ -2186,6 +2186,7 @@
       "open": "open",
       "deny": "Refuse",
       "inbox_row": "at {{time}}, {{device}}",
+      "inbox_only": "You only see this one address, not what else {{name}} opens.",
       "inbox_hint": "Times and “internet paused” go on, for this page too. You only see this one address, not what else {{name}} opens.",
       "children": "Pages for your children",
       "children_hint": "Enter an address to allow it for a device. GateControl does not show you what was last blocked there.",
