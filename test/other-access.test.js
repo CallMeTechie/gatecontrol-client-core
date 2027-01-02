@@ -155,7 +155,7 @@ describe('Notizen & Aufgaben', () => {
     }
   });
 
-  it('a change of the shopping list: not among the refused, not sent again — it waits with the account it belongs to', async () => {
+  it('a change of the shopping list: the server of before has done it: it does not wait, and nobody is told it was not sent', async () => {
     const { srv, svc, apiClient } = await setup();
     const id = '6f1c2a90-1111-4c1d-9a00-000000000001';
     const list = srv.addShopList({ id, name: 'Einkauf', items: [{ text: 'Milch' }] });
@@ -164,7 +164,7 @@ describe('Notizen & Aufgaben', () => {
     await svc.shoppingOps([{ op: 'item_check', id: list.items[0], checked: true }]).catch((e) => { if (!changed(e)) throw e; });
     assert.equal(seen.n, 1);
     assert.equal(svc.refused().count, 0);
-    assert.equal(svc.unsent(), 1, 'it waits, with its id: the server of before does it once, whatever is sent again');
+    assert.equal(svc.unsent(), 0);
     // another person is there now: nothing of it goes out, and that is told
     const dropped = [];
     svc.on('dropped', (d) => dropped.push(d.count));
@@ -172,7 +172,60 @@ describe('Notizen & Aufgaben', () => {
     await svc.check();
     await svc.shopping().catch(() => {});
     assert.equal(srv.state.requests.filter((r) => r.path.endsWith('/shopping/ops')).length, 1);
-    assert.deepEqual([svc.refused().count, svc.unsent(), dropped], [0, 0, [1]]);
+    assert.deepEqual([svc.refused().count, svc.unsent(), dropped], [0, 0, []]);
+  });
+
+  it('only what was sent goes: not the same done again after it, and not the same of somebody else', async () => {
+    const { srv, svc, apiClient } = await setup();
+    const list = srv.addShopList({ id: '6f1c2a90-1111-4c1d-9a00-000000000001', name: 'Einkauf', items: [{ text: 'Milch' }] });
+    await svc.shopping();
+    const tick = (checked) => ({ op: 'item_check', id: list.items[0], checked });
+    const other = { scope: 'somebody', owner: { server: 'https://x', installation: null, user: 7, name: 'Anna Muster' }, shop: [tick(true)], events: [] };
+    svc._saveLeft([other]);
+    for (const late of [false, true]) { // … already put aside when the answer comes
+      apiClient.apiKey = 'gc_token';
+      svc._ensureScope();
+      svc._queue().splice(0, Infinity, tick(true), tick(false), tick(true));
+      svc._saveQueue();
+      const send = svc.api.shoppingOps;
+      svc.api.shoppingOps = async (ops) => { svc.api.shoppingOps = send; apiClient.apiKey = 'gc_other'; if (late) svc._ensureScope(); return { applied: ops.length - 2, rejected: [{ index: 1, code: 'x' }, { index: 2, code: 'x' }], completed: [] }; };
+      await svc._shopFlush().catch((e) => { if (!changed(e)) throw e; });
+      svc._ensureScope();
+      assert.deepEqual(svc._left().map((g) => g.shop.map((o) => o.checked)), [[true], [false, true]], String(late));
+      svc._saveLeft([other]);
+    }
+  });
+
+  it('the key of an access stands in nothing that is kept, also not in what an earlier version has kept', async () => {
+    const { svc, apiClient } = await setup();
+    const op = { op: 'item_check', id: 'item-00001', checked: true };
+    const scope = svc._scopeNow();
+    assert.ok(scope.includes('gc_token'));
+    svc._queue().push(op);
+    svc._saveQueue();
+    svc._keepRefused({ shop: [op], code: 'invalid' });
+    svc.store.set('notesRefused', svc.store.get('notesRefused').map((g) => ({ ...g, scope, owner: null })));
+    svc.stop();
+    svc.start();
+    assert.equal(svc.refused().count, 1, 'still of this access');
+    apiClient.apiKey = 'gc_other';
+    svc._ensureScope();
+    assert.equal(svc._left().length, 1);
+    for (const key of ['notesRefused', 'notesLeftQueues']) assert.ok(svc.store.get(key).length === 1 && !JSON.stringify(svc.store.get(key)).includes('gc_token'), key);
+  });
+
+  it('… but what it refused, and what came after, still waits with that account', async () => {
+    const { srv, svc, apiClient } = await setup();
+    const id = '6f1c2a90-1111-4c1d-9a00-000000000001';
+    srv.addShopList({ id, name: 'Einkauf', items: [{ text: 'Milch' }] });
+    await svc.shopping();
+    switchAt(apiClient, /shopping\/ops$/);
+    await svc.shoppingOps([
+      { op: 'item_add', id: 'sent-00001', listId: id, text: 'Brot' },
+      { op: 'item_add', id: 'sent-00002', listId: '6f1c2a90-1111-4c1d-9a00-0000000000ff', text: 'Salz' },
+    ]).catch((e) => { if (!changed(e)) throw e; });
+    assert.equal(svc.unsent(), 1);
+    assert.ok([...srv.state.shopItems.values()].some((i) => i.text === 'Brot'));
   });
 });
 
