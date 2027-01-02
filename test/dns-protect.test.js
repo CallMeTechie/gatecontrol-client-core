@@ -538,7 +538,7 @@ describe('at home without the VPN (plugin 1.4.0)', () => {
     const { s, api } = at(HOME(), { 'GET pages/home-recent': { ok: true, entries: [{ domain: 'shop.example', can: 'allow' }] }, 'POST pages/home-check': { ok: true, page: { domain: 'shop.example', can: 'allow', device: { id: 71 } } },
       'POST pages/home-allow': back, 'POST pages/home-end': back, 'POST pages/end': back, 'POST pages/allow': back, 'POST pages/answer': back });
     const { data } = await s.check();
-    assert.deepEqual(data.home, { state: 'ready', device: 'Annas PC', problem: null });
+    assert.deepEqual(data.home, { state: 'ready', device: 'Annas PC', mode: 'allow', problem: null });
     assert.deepEqual([data.pages.choices.map((c) => c.for), data.pages.running.map((g) => [g.domain, g.home]), data.pages.inbox.map((a) => a.device)], [[15], [['shop.example', true]], [{ peerId: null, name: 'Mias Tablet' }]]);
     assert.equal((await s.recentPages()).entries.length, 1);
     assert.equal((await s.checkPage({ domain: 'shop.example' })).page.can, 'allow');
@@ -556,8 +556,11 @@ describe('at home without the VPN (plugin 1.4.0)', () => {
       const d = dns.normalizeStatus(status({ pages: VPN, home }));
       assert.deepEqual([d.home, d.pages.running[0].domain, d.pages.running[0].home], [null, 'vpn.example', undefined]);
     }
-    const d = dns.normalizeStatus(status({ home: HOME({ state: 'unassigned' }) }));
-    assert.deepEqual([d.home, d.pages.mode, d.pages.running], [{ state: 'unassigned', device: null }, null, []]);
+    // not ready yet: nothing can be done, but the app knows what it will be (a child asks the parents)
+    for (const mode of ['allow', 'ask', null]) {
+      const d = dns.normalizeStatus(status({ home: HOME({ state: 'unassigned', mode }) }));
+      assert.deepEqual([d.home, d.pages.mode, d.pages.running], [{ state: 'unassigned', device: null, mode }, null, []]);
+    }
   });
 
   it('proves which PC it is: only while the card is shown, once a minute, then the status again', async () => {

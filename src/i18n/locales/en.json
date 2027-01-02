@@ -2111,11 +2111,13 @@
     "home": {
       "filter": "VPN not connected: at home the filter of the home network applies to this PC.",
       "need": "At home you can allow pages once this PC is assigned to you. An administrator does that once.",
+      "need_ask": "At home you can ask your parents for pages once this PC is assigned to you. An administrator does that once.",
       "this_pc": "This PC",
       "not_yours": "Not assigned to you yet",
       "request": "Ask for assignment",
       "sent_title": "Your request has been sent",
       "sent": "As soon as an administrator agrees, you can allow pages here. You will get a notice.",
+      "sent_ask": "As soon as an administrator agrees, you can ask your parents for pages here. You will get a notice.",
       "withdraw": "Withdraw the request",
       "vpn": "In a hurry? With the VPN it works without the assignment.",
       "not_now": "At home this does not work with this PC right now.",
