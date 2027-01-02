@@ -29,6 +29,9 @@ No new runtime dependency (libsodium-wrappers-sumo is already there for `vaultCr
 - **Offline copy**: the server's encrypted records (account, vaults, entries)
   and the outbox of unsent saves in `<dir>/vault-<owner>.json` (owner: a hash of
   server URL + device token), written atomically. Never plaintext, never a key.
+  Held by another program (a virus scanner): waited for. Not readable for
+  longer: `copy_held`, nothing is begun anew over it; not writable: tried
+  again until it works.
   A save leaves the outbox only when the server has it or a copy "(Konflikt)"
   took its place: the entry deleted for good elsewhere → a copy in the same
   vault; writing not allowed any more → one in the personal vault. The notice

@@ -428,6 +428,137 @@ describe('VaultService: shared vaults and key changes', () => {
     }
   }
 
+  describe('locked, loading or cut off in between', () => {
+    /** Runs `job` with the n-th request held while `act` happens; → how many requests there were */
+    async function at(s, n, act, job) {
+      const call = s.api._call;
+      let i = 0;
+      s.api._call = async (...a) => {
+        if (i++ === n) { await act(); await new Promise((r) => { setImmediate(r); }); }
+        return call.apply(s.api, a);
+      };
+      try { await job().catch(() => {}); } finally { s.api._call = call; }
+      return i;
+    }
+
+    it('locked at any point of a sync: nothing decrypted stays in memory', async () => {
+      for (let n = 0; n < 8; n++) {
+        const { anna, marc, fam } = await family();
+        await marc.sync();
+        const { id } = await marc.save({ vaultId: fam.id, data: login('Geheim-Marc') });
+        await marc.sync();
+        await marc.entry(id);
+        await anna.save({ vaultId: fam.id, data: login('Geheim-Anna') });
+        await anna.sync();
+        await marc.save({ vaultId: fam.id, data: login('Geheim-Wartet') });
+        const count = await at(marc, n, () => marc.lock(), () => marc.sync());
+        marc.lock();
+        await new Promise((r) => { setTimeout(r, 5); });
+        assert.deepEqual([marc._keys, marc._trust, marc._entries.length, marc._views.length, marc._decrypted.size, marc._sealed.size], [null, null, 0, 0, 0, 0], `request ${n} of ${count}`);
+        const plain = JSON.stringify([...Object.entries(marc)].filter(([k]) => !['api', 'log'].includes(k)).map(([, v]) => (v instanceof Map ? [...v] : v && v.constructor === Object ? { ...v, items: v.items ? [...v.items] : undefined } : Array.isArray(v) ? v : null)));
+        assert.ok(!plain.includes('Geheim-'), `request ${n} of ${count}`);
+      }
+    });
+
+    it('several questions while the copy is being read: all see the copy, never an empty one, and it is not overwritten', async () => {
+      const { srv, marc, fam } = await family();
+      await marc.sync();
+      await marc.save({ vaultId: fam.id, data: login('Router') });
+      await marc.sync();
+      srv.offline = true;
+      await marc.save({ vaultId: fam.id, data: login('Wartet') });
+      await marc.flush();
+      const again = device(srv, 3, 'marc', { dir: marc.dir });
+      const seen = [];
+      again.onChange = () => { seen.push([again.status().loaded, again.status().account]); };
+      const r = await Promise.all([again.check(), again.sync(), again.unlock({ password: PW }), again._ensureLoaded(), again.sync()].map((p) => Promise.resolve(p).catch((err) => err)));
+      assert.equal(r.length, 5);
+      await again.flush();
+      assert.deepEqual([await titles(again), again.status().pending], [['Router', 'Wartet'], 1]);
+      const third = device(srv, 3, 'marc', { dir: marc.dir });
+      await third._ensureLoaded();
+      assert.deepEqual([third._state.items.size, third._state.outbox.length], [again._state.items.size, 1]);
+    });
+
+    it('another program holds the copy when the app starts: waited for, never begun anew over it', async (tt) => {
+      const { srv, marc, fam } = await family();
+      await marc.sync();
+      srv.offline = true;
+      await marc.save({ vaultId: fam.id, data: login('Wartet') });
+      await marc.flush();
+      srv.offline = false;
+      const real = fs.promises.readFile;
+      let held = 2;
+      tt.mock.method(fs.promises, 'readFile', (f, ...a) => (/vault-[0-9a-f]+\.json$/.test(String(f)) && held-- > 0
+        ? Promise.reject(Object.assign(new Error('busy'), { code: 'EBUSY' })) : real.call(fs.promises, f, ...a)));
+      const again = device(srv, 3, 'marc', { dir: marc.dir });
+      await again.check();
+      await again.unlock({ password: PW });
+      assert.ok((await titles(again)).includes('Wartet'));
+      await again.flush();
+      const before = fs.readFileSync(again._stateFile(again._owner), 'utf8');
+      // held for long: an answer, and nothing is written over it
+      held = 1000;
+      const third = device(srv, 3, 'marc', { dir: marc.dir, timing: { loadRetryMs: [1, 1] } });
+      await third.check().catch(() => {});
+      await assert.rejects(third.entries(), code('copy_held'));
+      await third.sync().catch(() => {});
+      await third.flush();
+      held = 0;
+      assert.equal(fs.readFileSync(again._stateFile(again._owner), 'utf8'), before);
+      await third.unlock({ password: PW });
+      assert.ok((await titles(third)).includes('Wartet'));
+    });
+
+    it('another program holds the copy while it is written: written later, without another change; a removed copy stays removed', async (tt) => {
+      const srv = vaultServer();
+      const a = device(srv, 2, 'pc', { timing: { writeRetryMs: [1, 1], writeAgainMs: 30 } });
+      await setUp(a);
+      await a.sync();
+      await a.flush();
+      const real = fs.promises.rename;
+      let held = 1000;
+      tt.mock.method(fs.promises, 'rename', (x, to) => (held-- > 0 && /vault-[0-9a-f]+\.json$/.test(String(to)) ? Promise.reject(Object.assign(new Error('held'), { code: 'EPERM' })) : real.call(fs.promises, x, to)));
+      const onDisk = () => JSON.parse(fs.readFileSync(a._stateFile(a._owner), 'utf8')).outbox.length;
+      srv.offline = true;
+      await a.save({ vaultId: personal(a), data: login('Wartet') });
+      await a.flush();
+      assert.equal(onDisk(), 0);
+      held = 0;
+      for (let i = 0; i < 100 && !onDisk(); i++) await new Promise((r) => { setTimeout(r, 5); });
+      assert.equal(onDisk(), 1);
+      held = 1000;
+      const file = a._stateFile(a._owner);
+      await a._wipeCopy();
+      held = 0;
+      await new Promise((r) => { setTimeout(r, 60); });
+      assert.equal(fs.existsSync(file), false);
+    });
+
+    it('a newly shared vault, the connection cut at any request, also with a restart: its older entries come later', async () => {
+      for (const restart of [false, true]) {
+        for (let n = 0; n < 5; n++) {
+          const { srv, anna, marc } = await family();
+          await marc.sync();
+          const b = await anna.createVault('Werkstatt');
+          for (const x of ['Alt 1', 'Alt 2']) await anna.save({ vaultId: b.id, data: login(x) });
+          await anna.sync();
+          const own = await anna.save({ vaultId: personal(anna), data: login('Andere') });
+          assert.ok(own.id);
+          await anna.sync();
+          await anna.addMember(b.id, 3, 'write', (await anna.people()).find((p) => p.id === 3).safetyNumber);
+          await at(marc, n, async () => { srv.offline = true; }, () => marc.sync());
+          srv.offline = false;
+          await marc.flush();
+          let s = marc;
+          if (restart) { s = device(srv, 3, 'marc', { dir: marc.dir }); await s.check(); await s.unlock({ password: PW }); }
+          await s.sync();
+          assert.deepEqual([await titles(s, { vaultId: b.id }), s._state.fresh], [['Alt 1', 'Alt 2'], []], `cut at request ${n}`);
+        }
+      }
+    });
+  });
+
   describe('renaming a tag and changes that are not sent yet', () => {
     const tagged = (title, tags) => ({ ...login(title), tags });
     /** Marc, with a tagged entry on the server; `stop(match)`: the next such request waits → { at (it came), go(err) } */
