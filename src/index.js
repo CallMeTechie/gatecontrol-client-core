@@ -73,7 +73,7 @@ const validation = require('./utils/validation');
 const { getMachineFingerprint } = require('./utils/machine-id');
 const { createLogger } = require('./utils/logger');
 const { createStores } = require('./utils/store');
-const { steadyStore, sure } = require('./utils/steady-store');
+const { steadyStore, sure, patiently } = require('./utils/steady-store');
 const notifySchema = require('./utils/notify-schema');
 const { checkPushPath, isTunnelOnly } = require('./utils/push-path');
 const { notifyMenuItems } = require('./utils/notify-menu');
@@ -211,6 +211,7 @@ module.exports = {
   createStores,
   steadyStore, // around an app's own electron-store (Pro)
   sure,
+  patiently,
   notificationsSchema: notifySchema.notificationsSchema,
   NOTIFICATION_DEFAULTS: notifySchema.NOTIFICATION_DEFAULTS,
   NOTIFICATION_WRITABLE_KEYS: notifySchema.NOTIFICATION_WRITABLE_KEYS,
