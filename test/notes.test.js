@@ -30,7 +30,7 @@ const NotesService = require('../src/services/notes');
 const NotesApi = require('../src/services/notes-api');
 const NotesVault = require('../src/services/notes-vault');
 const ApiClient = require('../src/services/api-client');
-const { openNsx } = require('../src/services/notes-import');
+const { openNsx, NSX } = require('../src/services/notes-import');
 const { registerNotesHandlers, NOTES_EVENTS } = require('../src/ipc/notes-handlers');
 const { createMemoryStore } = require('./fixtures/memory-store');
 const { notesServer, FEATURES, STAGE1 } = require('./fixtures/notes-server');
@@ -763,6 +763,42 @@ describe('NotesService: moving over', () => {
     const again = await until(() => events.find((e) => e.state !== 'running'));
     assert.deepEqual([again.notes, again.protectedSkipped], [0, 1]);
   });
+
+  for (const when of ['while a note is made ready', 'right before the notes arrive']) {
+    it(`DS Note: the Tresor gets a new key ${when}: made again with it, every note once`, async () => {
+      const { srv, svc } = await setup();
+      await svc.dsPick({ path: NSX_FILE });
+      await svc.vaultUnlock();
+      const rotate = async () => { assert.equal((await svc.vaultRotate([...srv.state.vaults.keys()].at(-1))).ok, true); };
+      const { decrypt } = NSX;
+      const sent = [];
+      const send = svc.api.dsNotes;
+      let calls = 0;
+      let turned = false;
+      cleanup.push(() => { NSX.decrypt = decrypt; });
+      // (the first call only tries the password)
+      NSX.decrypt = async (...a) => { const r = await decrypt(...a); if (++calls === 2 && when.startsWith('while')) { turned = true; await rotate(); } return r; };
+      svc.api.dsNotes = async (job, book, list) => {
+        if (list[0].cipher) {
+          if (!turned) { turned = true; await rotate(); }
+          sent.push(list.map((n) => n.keyVersion));
+        }
+        return send.call(svc.api, job, book, list);
+      };
+      const events = [];
+      svc.on('import', (e) => events.push(e));
+      await svc.dsImport({ password: 'geheim', area: 'private' });
+      const end = await until(() => events.find((e) => e.state !== 'running'));
+      assert.deepEqual([end.state, end.notes, end.skipped, end.protectedSkipped], ['done', 4, 0, 0]);
+      // with the key from before nothing goes out once this PC knows the new one; what was under way is refused and made again
+      assert.deepEqual(sent, when.startsWith('while') ? [[2]] : [[1], [2]]);
+      assert.equal(Math.max(...events.map((e) => e.done || 0)), 4, 'counted once');
+      const { notebookId } = events.find((e) => e.vault).vault;
+      const secret = [...srv.state.notes.values()].filter((n) => n.notebookId === notebookId);
+      assert.deepEqual(secret.map((n) => n.keyVersion), [2]);
+      assert.equal((await svc.note(secret[0].id)).note.body, 'Police **4711**');
+    });
+  }
 
   it('DS Note: a wrong password skips the protected notes; a broken file is refused', async () => {
     const { svc } = await setup();
