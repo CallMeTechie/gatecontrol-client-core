@@ -29,15 +29,18 @@
  *     disable()                     → { ok, enabled }   the firewall as it was before
  *     recover({ keep })             → { ok, enabled, result: 'none' | 'kept' | 'cleaned' }   what an earlier run left behind;
  *                                     keep: take it over instead (the setting is on and the tunnel is up)
+ *     want({ on })                  → { ok, enabled }   the switch of the person. Only the service keeps it; else nothing happens here
  *     state()                       → { ok, enabled, active }   active: also left from an earlier run
  *     codes: off (no configuration) · source · bad_config · endpoint (its name cannot be resolved) · firewall; with `detail`, a text
- *     enabled: the firewall blocks because of it, also after an order that failed.
+ *     enabled: the firewall blocks because of it, also after an order that failed. Only from the service: why, when it is wanted and
+ *     does not block: 'with_tunnel' | 'suspended' | 'windows' (vpn-by-service.js).
  *     The app uses it through services/killswitch-control.js.
  *
  *   system.tunnel       the WireGuard tunnel: adapter, address, DNS, routes; wireguard-native.js
  *     connect()                     → { ok }   the configuration and the networks for the tunnel: from the source
  *     disconnect()                  → { ok }
- *     state()                       → { ok, up, onlyOldAddress }   the name of the server could not be resolved for the last connect
+ *     state()                       → { ok, up, onlyOldAddress, keeps }   the name of the server could not be resolved for the last connect;
+ *                                     keeps: the service holds it and goes on trying by itself
  *     stats()                       → { ok, stats: { connected, endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } | null }
  *                                     no keys
  *     codes: off (no configuration) · source · bad_config · dll (not there) · adapter · aborted; with `detail`, a text
@@ -49,6 +52,8 @@
  *     handOver()                    → { ok }   tunnel and kill switch off, what the app left behind away, then the service leads.
  *                                     When it fails or breaks off, the app leads on
  *     codes: service (it does already) · other (another app of this PC is at it) · unknown · left (something of ours is still there)
+ *     As long as the service runs it, the orders of tunnel and killSwitch go to it (vpn-by-service.js), with more codes:
+ *     policy · admin_needed · session · waiting · too_many · suspended · gone (the service does not answer).
  *     tunnel.connect and killSwitch.enable answer service, other, unknown as well: nothing
  *     has been changed then.
  *
@@ -96,6 +101,7 @@ const GateDropFirewall = require('./gatedrop-firewall');
 const LanRoute = require('./lan-route');
 const ServerAddress = require('./server-address');
 const VpnLead = require('./vpn-lead');
+const { createByService, CODES: SERVICE_CODES } = require('./vpn-by-service');
 
 /**
  * What the source says; null when it has nothing. An error of it gets a code of its own; its text (it may name a path) goes
@@ -170,7 +176,16 @@ function later(make) {
   return () => { made = made || make(); return made; };
 }
 
-function killSwitch(log, edition, exePath, source, addresses, lead, parts) {
+/** The same orders, done by the service as long as it runs the VPN (vpn-by-service.js) */
+function unlessService(byService, orders) {
+  return Object.fromEntries(Object.entries(orders).map(([name, o]) => [name, {
+    ...o,
+    codes: [...new Set([...(o.codes || []), ...SERVICE_CODES])],
+    run: async (order) => { const s = byService(); return s ? s[name](order) : o.run(order); },
+  }]));
+}
+
+function killSwitch(log, edition, exePath, source, addresses, lead, byService, parts) {
   const service = later(() => new (require('./killswitch'))(log || quiet, { edition, exePath, ...(parts && parts.dnsLookup ? {} : { addresses }), ...parts }));
   addresses.onAnswered = (ip) => { service().narrow(ip).catch((err) => (log || quiet).warn(`Kill-switch: the other addresses of the server stay open: ${err.message}`)); };
   const codes = ['off', 'source', 'bad_config', 'endpoint', 'firewall', ...NOT_OURS];
@@ -198,7 +213,9 @@ function killSwitch(log, edition, exePath, source, addresses, lead, parts) {
   return area({
     log,
     name: 'killSwitch',
-    orders: {
+    orders: unlessService(byService, {
+      // the switch of the person; here it is only looked at when connecting
+      want: { takes: { on: 'flag' }, codes, run: answer(async () => ({})) },
       enable: { codes, run: answer(mine((ks) => ks.enable(() => ask(source, 'config', log), async () => (await ask(source, 'server', log))?.url))) },
       disable: { codes, run: answer((ks) => ks.disable()) },
       recover: { takes: { keep: 'flag' }, codes, run: (order) => {
@@ -211,11 +228,11 @@ function killSwitch(log, edition, exePath, source, addresses, lead, parts) {
       // a server this PC is being set up at; HOST_RE: a name or an IPv4 address, nothing netsh could read as more
       letTry: { takes: { host: 'text', port: 'number' }, codes: [...codes, 'invalid'], run: async (o) => (HOST_RE.test(o.host) ? answer(async (ks) => ({ open: await ks.letTry(o.host, String(o.port)) }))(o) : { ok: false, code: 'invalid' }) },
       endTry: { takes: { taken: 'flag' }, codes, run: answer((ks, { taken }) => ks.endTry({ taken })) },
-    },
+    }),
   });
 }
 
-function tunnel(log, resourcesPath, source, addresses, lead, parts) {
+function tunnel(log, resourcesPath, source, addresses, lead, byService, parts) {
   const service = later(() => parts?.service || new (require('./wireguard-native'))(log || quiet, { resourcesPath, addresses }));
   const codes = ['off', 'source', 'bad_config', 'dll', 'adapter', 'aborted', ...NOT_OURS];
   let waiting = 0;
@@ -232,7 +249,7 @@ function tunnel(log, resourcesPath, source, addresses, lead, parts) {
   return area({
     log,
     name: 'tunnel',
-    orders: {
+    orders: unlessService(byService, {
       connect: { codes, run: answer(async (wg) => {
         waiting += 1;
         try {
@@ -254,7 +271,7 @@ function tunnel(log, resourcesPath, source, addresses, lead, parts) {
           return { stats: { connected: !!s.connected, endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } };
         }),
       },
-    },
+    }),
   });
 }
 
@@ -418,10 +435,12 @@ function createSystem({ log = null, edition, exePath = process.execPath, resourc
   editions.getEdition(edition);
   const addresses = new ServerAddress({ log: log || quiet });
   const lead = parts.lead || new VpnLead({ log: log || quiet });
+  const service = later(() => createByService({ ask: parts.ask || require('./vpn-pipe').createAsk(), log: log || quiet }));
+  const by = (what) => () => (lead.value() === 'service' ? service()[what] : null);
   const areas = {
     names: names(log, source, parts.names),
-    killSwitch: killSwitch(log, edition, exePath, source, addresses, lead, parts.killSwitch),
-    tunnel: tunnel(log, resourcesPath, source, addresses, lead, parts.tunnel),
+    killSwitch: killSwitch(log, edition, exePath, source, addresses, lead, by('killSwitch'), parts.killSwitch),
+    tunnel: tunnel(log, resourcesPath, source, addresses, lead, by('tunnel'), parts.tunnel),
   };
   return Object.freeze({
     lanRoute: lanRoute(log, parts.lanRoute),
