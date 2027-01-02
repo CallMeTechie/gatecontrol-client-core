@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { steadyStore, sure } = require('../src/utils/steady-store');
+const { steadyStore, sure, patiently } = require('../src/utils/steady-store');
 
 // the file is held: renaming onto it fails, as with a virus scanner on Windows (conf takes fs.renameSync when it is loaded)
 let held = null;
@@ -161,6 +161,17 @@ describe('steadyStore: the settings file is held for a moment', () => {
     const r = spawnSync(process.execPath, ['-e', script], { cwd: path.join(__dirname, '..'), encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(new Conf({ cwd }).get('a'), 1);
+  });
+
+  it('patiently: not without end, and not for a file that is broken', () => {
+    const log = { warn() {} };
+    let n = 0;
+    const fail = (code) => () => { n++; throw Object.assign(new Error('x'), { code }); };
+    assert.throws(() => patiently(fail('EBUSY'), { log, ms: 250 }), { code: 'EBUSY' });
+    assert.ok(n > 1);
+    n = 0;
+    assert.throws(() => patiently(fail(undefined), { log }), /x/);
+    assert.equal(n, 1);
   });
 
   it('sure(store): the store itself when it has no such part', () => {

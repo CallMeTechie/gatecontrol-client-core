@@ -19,7 +19,7 @@ const fsSync = require('fs');
 const ElectronStore = require('electron-store');
 const Store = ElectronStore.default || ElectronStore;
 const { notificationsSchema } = require('./notify-schema');
-const { steadyStore } = require('./steady-store');
+const { steadyStore, patiently } = require('./steady-store');
 
 /**
  * Create the two-tier store system.
@@ -31,10 +31,10 @@ const { steadyStore } = require('./steady-store');
  */
 function createStores({ userDataPath, log }) {
   // Key-Store: speichert den maschinenspezifischen Encryption Key
-  const keyStore = new Store({
+  const keyStore = patiently(() => new Store({
     name: 'gatecontrol-keyfile',
     encryptionKey: 'gc-bootstrap',
-  });
+  }), { log });
 
   if (!keyStore.get('machineKey')) {
     // Erstmaliger Start mit neuem Key-System
@@ -51,7 +51,7 @@ function createStores({ userDataPath, log }) {
   }
 
   // Config-Store: alle App-Einstellungen
-  const store = new Store({
+  const store = patiently(() => new Store({
     name: 'gatecontrol-config',
     encryptionKey: keyStore.get('machineKey'),
     schema: {
@@ -92,7 +92,7 @@ function createStores({ userDataPath, log }) {
       },
       ...notificationsSchema,
     },
-  });
+  }), { log });
 
   // the key store stays as it is: without a stored key nothing may be encrypted with it
   return { keyStore, store: steadyStore(store, { log }) };

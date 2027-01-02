@@ -428,6 +428,110 @@ describe('VaultService: shared vaults and key changes', () => {
     }
   }
 
+  describe('renaming a tag and changes that are not sent yet', () => {
+    const tagged = (title, tags) => ({ ...login(title), tags });
+    /** Marc, with a tagged entry on the server; `stop(match)`: the next such request waits → { at (it came), go(err) } */
+    async function one() {
+      const { srv, anna, marc, fam } = await family();
+      await marc.sync();
+      const { id } = await marc.save({ vaultId: fam.id, data: tagged('Router', ['alt']) });
+      await marc.sync();
+      await anna.sync();
+      const call = marc.api._call;
+      const stop = (match) => {
+        let came; let go;
+        const at = new Promise((r) => { came = r; });
+        const gate = new Promise((r) => { go = r; });
+        let used = false;
+        marc.api._call = async (method, p, o) => {
+          if (!used && match(method, p)) {
+            used = true;
+            came();
+            const err = await gate;
+            if (err) throw err;
+          }
+          return call.call(marc.api, method, p, o);
+        };
+        return { at, go };
+      };
+      return { srv, anna, marc, fam, id, stop };
+    }
+    const held = async (s, id) => { const d = (await s.entry(id)).data; return [d.title, d.tags || []]; };
+
+    it('the entry is changed while the renaming waits for a sync that fails: the change stays, with the new tag', async () => {
+      const { srv, marc, fam, id, stop } = await one();
+      const g = stop((m, p) => /sync/.test(p));
+      const syncing = marc.sync();
+      await g.at;
+      const renaming = marc.retag({ from: 'alt', to: 'neu' });
+      await new Promise((r) => { setImmediate(r); });
+      await marc.save({ id, vaultId: fam.id, data: tagged('Router neu', ['alt']) });
+      srv.offline = true;
+      g.go();
+      await syncing.catch(() => {});
+      await renaming;
+      assert.deepEqual(await held(marc, id), ['Router neu', ['neu']]);
+      srv.offline = false;
+      for (let i = 0; i < 2; i++) await marc.sync();
+      assert.deepEqual([await held(marc, id), marc.status().pending], [['Router neu', ['neu']], 0]);
+    });
+
+    it('the entry is changed while the renaming is being sent, then the connection is gone: the change stays', async () => {
+      const { srv, marc, fam, id, stop } = await one();
+      const g = stop((m, p) => m === 'POST' && /items$/.test(p));
+      const renaming = marc.retag({ from: 'alt', to: 'neu' });
+      await g.at;
+      await marc.save({ id, vaultId: fam.id, data: tagged('Router neu', ['alt']) });
+      srv.offline = true;
+      g.go();
+      await renaming;
+      assert.deepEqual(await held(marc, id), ['Router neu', ['neu']]);
+      srv.offline = false;
+      for (let i = 0; i < 2; i++) await marc.sync();
+      assert.deepEqual([await held(marc, id), marc.status().pending], [['Router neu', ['neu']], 0]);
+    });
+
+    for (const how of ['changed, then renamed', 'renamed, then changed', 'new, then renamed']) {
+      for (const end of ['taken', 'conflict', 'read-only']) {
+        it(`offline: ${how}; the server: ${end} — nothing written is lost`, async () => {
+          const { srv, anna, marc, fam, id } = await one();
+          srv.offline = true;
+          const change = () => marc.save({ id, vaultId: fam.id, data: tagged('Router neu', ['alt']) });
+          if (how === 'changed, then renamed') { await change(); await marc.retag({ from: 'alt', to: 'neu' }); }
+          if (how === 'renamed, then changed') { await marc.retag({ from: 'alt', to: 'neu' }); await change(); }
+          if (how === 'new, then renamed') { await marc.save({ vaultId: fam.id, data: tagged('Router neu', ['alt']) }); await marc.retag({ from: 'alt', to: 'neu' }); }
+          await marc.sync();
+          srv.offline = false;
+          if (end === 'conflict') { await anna.save({ id, vaultId: fam.id, data: tagged('Von Anna', ['alt']) }); await anna.sync(); }
+          if (end === 'read-only') srv.vaults.get(fam.id).members.get(3).role = 'read';
+          for (let i = 0; i < 3; i++) await marc.sync();
+          const all = await titles(marc);
+          assert.ok(all.some((x) => x.startsWith('Router neu')), all.join());
+          if (end === 'conflict') assert.ok(all.includes('Von Anna'), all.join());
+          assert.equal(marc.status().pending, 0);
+        });
+      }
+    }
+
+    it('a key change goes on top of a newer version: a waiting change made before it is no silent overwrite', async () => {
+      const { srv, anna, marc, fam, id } = await one();
+      srv.offline = true;
+      await marc.save({ id, vaultId: fam.id, data: tagged('Von Marc', ['alt']) });
+      await marc.sync();
+      srv.offline = false;
+      await anna.save({ id, vaultId: fam.id, data: tagged('Von Anna', ['alt']) });
+      await anna.sync();
+      // the newer version is here, the change still waits (the order a slow sync can have)
+      await marc._exclusive(() => marc._pull(null, marc._state.seq));
+      const it0 = marc._state.items.get(id);
+      const sent = marc._encryptSave(marc._vault(fam.id), id, it0.rev, (await anna.entry(id)).data);
+      const r = await marc._req('POST', 'items', { body: { items: [sent], device: 'pc' } });
+      marc._applyResults([sent], r.results, { rekey: true });
+      for (let i = 0; i < 3; i++) await marc.sync();
+      assert.deepEqual([await titles(marc), marc.status().pending], [['Von Anna', 'Von Marc (Konflikt)'], 0]);
+    });
+  });
+
   it('a refused change keeps only what this person wrote, never what came after the right ended', async () => {
     const { srv, anna, marc, fam } = await family();
     const { id } = await anna.save({ vaultId: fam.id, data: login('Router') });

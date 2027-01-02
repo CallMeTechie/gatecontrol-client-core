@@ -1843,7 +1843,8 @@ class VaultService extends EventEmitter {
         if (changedAgain) {
           // its blob is bound to the old revision (AD): encrypt again on top of the new one; locked meanwhile
           // (no keys), or not to be encrypted anew: it stays as it is — never dropped (at worst a conflict copy once unlocked)
-          const again = this._reencrypt(queued, rev);
+          // (made on another version than the one sent here, e.g. by a key change: it meets that one on its own)
+          const again = queued.baseRev === sent.baseRev ? this._reencrypt(queued, rev) : null;
           if (again) outbox = outbox.filter((o) => o.id !== sent.id).concat([again]);
         } else if (queued) {
           outbox = outbox.filter((o) => o.id !== sent.id);
@@ -2890,35 +2891,43 @@ class VaultService extends EventEmitter {
     let queued = 0;
     let failed = 0;
     const waits = (c) => { const v = this._vault(c.vaultId); return !!v && !this._writeKey(v); };
+    const encrypt = (vaultId, id, rev, data) => {
+      const v = this._vault(vaultId);
+      try { return v && vault.canWrite(v) ? this._encryptSave(v, id, rev, data) : null; } catch { return null; }
+    };
+    // a change of the entry that is not sent yet, also one made since this began: what it holds stays, only its tag changes
+    const waiting = (id) => this._state.outbox.find((o) => o.id === id);
+    const inWaiting = (q) => {
+      const has = this._plainOf(q);
+      if (!has) { failed++; return; }
+      const data = vault.retagEntry(has, from, to);
+      if (!data) return; // (without the tag now)
+      const save = encrypt(q.vaultId, q.id, q.baseRev, data);
+      if (save) enqueue(save); else failed++;
+    };
     const enqueue = (save) => {
       this._setState(vault.queueSave(this._state, save));
       queued++;
     };
-    const encrypt = (c) => {
-      const v = this._vault(c.vaultId);
-      const q = this._state.outbox.find((o) => o.id === c.id);
-      try {
-        return v && vault.canWrite(v) ? { save: this._encryptSave(v, c.id, q ? q.baseRev : c.rev, c.data), queued: !!q } : null;
-      } catch {
-        return null;
-      }
-    };
+    const later = (save) => { const q = waiting(save.id); if (q) inWaiting(q); else enqueue(save); };
     let todo = changes;
     for (let round = 0; round < 2 && todo.length; round++) {
       if (this._keys !== keys) throw fail('locked');
       const direct = [];
       for (const c of todo) {
-        const x = encrypt(c);
-        if (!x || !x.save) failed++;
-        else if (x.queued || waits(c)) enqueue(x.save); // its earlier change is still unsent: this one goes on top of it
-        else direct.push(x.save);
+        const q = waiting(c.id);
+        if (q) { inWaiting(q); continue; }
+        const save = encrypt(c.vaultId, c.id, c.rev, c.data);
+        if (!save) failed++;
+        else if (waits(c)) enqueue(save);
+        else direct.push(save);
       }
       const redo = [];
       let stale = false;
       let offline = false;
       for (const batch of vault.batches(direct)) {
         if (offline) {
-          batch.forEach(enqueue);
+          batch.forEach(later);
           continue;
         }
         if (this._keys !== keys) throw fail('locked');
@@ -2928,7 +2937,7 @@ class VaultService extends EventEmitter {
         } catch (err) {
           if (!(err && err.transient)) throw err;
           offline = true;
-          batch.forEach(enqueue);
+          batch.forEach(later);
           continue;
         }
         if (!results) throw fail('invalid_answer');
