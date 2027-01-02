@@ -2108,6 +2108,27 @@
       "outageBody": "Dein Internet läuft weiter, aber ungefiltert. Der Schutz schaltet sich von selbst wieder ein.",
       "failed": "DNS-Schutz: {{error}}"
     },
+    "home": {
+      "need": "Zu Hause kannst du Seiten erst erlauben, wenn dieser PC dir zugeordnet ist. Das macht einmalig ein Administrator.",
+      "this_pc": "Dieser PC",
+      "not_yours": "Noch nicht dir zugeordnet",
+      "request": "Um Zuordnung bitten",
+      "sent_title": "Deine Bitte ist gesendet",
+      "sent": "Sobald ein Administrator zustimmt, kannst du hier Seiten erlauben. Du bekommst dann eine Mitteilung.",
+      "withdraw": "Bitte zurückziehen",
+      "vpn": "Es eilt? Mit VPN geht es auch ohne Zuordnung.",
+      "not_now": "Zu Hause geht das mit diesem PC gerade nicht.",
+      "router_title": "Ein zweiter Router ist dazwischen",
+      "router": "GateControl sieht hier nur den Router, nicht deinen PC. Verbinde dich mit dem WLAN des Hauptrouters oder schalte das VPN ein.",
+      "old_title": "Das Gateway braucht ein Update",
+      "old": "Danach geht es auch ohne VPN. Mit VPN geht es schon jetzt.",
+      "off_title": "Im Heimnetz filtert nichts",
+      "off": "Der DNS-Filter im Heimnetz ist aus. Mit VPN schützt dich GateControl auch zu Hause.",
+      "checking": "Das Gateway prüft, welcher PC das ist …",
+      "unsure_title": "Das Gateway ist sich nicht sicher",
+      "unsure": "Es konnte diesen PC gerade nicht eindeutig erkennen. Versuch es gleich noch einmal oder schalte das VPN ein.",
+      "retry": "Noch einmal"
+    },
     "pages": {
       "title": "Eine Seite geht nicht?",
       "hint": "Auf diesem Gerät zuletzt gesperrt. Das siehst nur du, und nach 10 Minuten ist es weg.",

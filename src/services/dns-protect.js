@@ -15,6 +15,8 @@
  *   …/api/pages/…                        plugin 1.3.0: one page for a while (recent, check, allow, end, ask, answer).
  *                                        What was last blocked is handed to the card and kept nowhere, not in the
  *                                        snapshot and not in the log.
+ *   …/api/pages/home-…                   plugin 1.4.0: the same at home without the VPN (`status.home`). The server learns
+ *                                        which PC this is from the gateway: services/home-proof.js, only while the card is shown.
  *
  * - Availability: only while `permissions.vpnDns` is an object. The field
  *   missing (server < 1.264.0) or null (no plugin, off, no licence): no card,
@@ -39,10 +41,13 @@
  */
 
 const EventEmitter = require('events');
+const os = require('os');
 const MessengerApi = require('./messenger-api');
 const dns = require('../utils/dns-protect');
 const { sharedCheck } = require('../utils/account-job');
 const Kind = require('../utils/answer-kind');
+const { localHeaders } = require('../utils/home-cache');
+const { normalizeProof, sendProof } = require('./home-proof');
 
 const { MessengerError } = MessengerApi;
 
@@ -54,6 +59,7 @@ const DEFAULT_TIMING = {
   pollMs: 45 * 1000,           // status while the card is shown
   idleMs: 5 * 60 * 1000,       // status otherwise
   afterPauseMs: 2000,          // status this long after the end of a pause
+  proveMs: 60 * 1000,          // the gateway is not asked again sooner which PC this is
 };
 
 // Refusals that mean "no DNS protection (any more)".
@@ -71,8 +77,10 @@ class DnsProtectService extends EventEmitter {
    * @param {object} [opts.api] - MessengerApi-compatible transport (tests)
    * @param {object} [opts.timing]
    * @param {() => number} [opts.now]
+   * @param {() => object} [opts.getInterfaces] - os.networkInterfaces (this PC's LAN addresses for X-GC-Local)
+   * @param {Function} [opts.prove] - sendProof (tests)
    */
-  constructor({ apiClient, log, pushClient = null, getLocale = null, api = null, timing = {}, now = Date.now } = {}) {
+  constructor({ apiClient, log, pushClient = null, getLocale = null, api = null, timing = {}, now = Date.now, getInterfaces = () => os.networkInterfaces(), prove = sendProof } = {}) {
     super();
     this.log = log || noopLog();
     this.api = api || new MessengerApi({ apiClient, log: this.log });
@@ -80,6 +88,9 @@ class DnsProtectService extends EventEmitter {
     this.now = now;
     this.pushClient = pushClient;
     this.getLocale = getLocale;
+    this.getInterfaces = getInterfaces;
+    this.sendProof = prove;
+    this._proof = { at: -Infinity, problem: null, running: null };
 
     this._avail = { state: 'unknown', reason: null, plugin: null, filter: null, checkedAt: null };
     this._data = null;
@@ -161,7 +172,7 @@ class DnsProtectService extends EventEmitter {
   snapshot() {
     return {
       ...this._avail,
-      data: this._data ? JSON.parse(JSON.stringify(this._data)) : null,
+      data: this._data ? { ...JSON.parse(JSON.stringify(this._data)), ...(this._data.home ? { home: { ...this._data.home, problem: this._data.home.state === 'prove' ? this._proof.problem : null } } : {}) } : null,
       fetchedAt: this._fetchedAt,
       stale: this._stale,
       error: this._error,
@@ -179,6 +190,7 @@ class DnsProtectService extends EventEmitter {
     this._watched = next;
     if (!this.available() || !this._started) return;
     // Shown again: an answer older than the short interval is asked now.
+    if (next) this._proveSoon();
     if (next && (!this._fetchedAt || this.now() - this._fetchedAt >= this.timing.pollMs)) this.refresh().catch(() => {});
     else this._schedulePoll();
   }
@@ -213,6 +225,47 @@ class DnsProtectService extends EventEmitter {
   _params() {
     const l = typeof this.getLocale === 'function' ? this.getLocale() : null;
     return l === 'de' || l === 'en' ? { lang: l } : undefined;
+  }
+
+  /** Language, and the own addresses in the LAN: only with them the server looks whether this PC is at home. */
+  _opts(more = {}) {
+    const headers = localHeaders(this.getInterfaces);
+    return { params: this._params(), ...(Object.keys(headers).length ? { headers } : {}), ...more };
+  }
+
+  // ── At home without the VPN (plugin 1.4.0) ───────────────
+
+  /** What is asked for this PC goes to pages/home-… while it is at home without the VPN. */
+  _own(op, peerId) { return this._data && this._data.home && !peerId ? `pages/home-${op}` : `pages/${op}`; }
+
+  /** The server does not know yet which PC this is: the gateway tells it. Only while the card is shown, once a minute. */
+  _proveSoon() {
+    const h = this._data && this._data.home;
+    if (!h || h.state !== 'prove') { if (h) this._proof.problem = null; return; }
+    if (!this._watched || this._proof.running || this.now() - this._proof.at < this.timing.proveMs) return;
+    this.prove().catch(() => {});
+  }
+
+  /** → 'ok' or why not ('behind_router' | 'unsure' | …); a second call waits for the first. */
+  prove() {
+    if (!this._proof.running) {
+      this._proof.at = this.now();
+      this._proof.running = this._prove().catch((err) => { this.log.debug(`dns-protect: not proven (${(err && err.code) || 'error'})`); return 'failed'; })
+        .then((r) => {
+          this._proof.running = null;
+          this._proof.problem = r === 'ok' ? null : r;
+          if (r !== 'ok') { this._publish(); return r; }
+          return this._refreshNow().then(() => r);
+        });
+    }
+    return this._proof.running;
+  }
+
+  async _prove() {
+    const scope = this._scope;
+    const p = normalizeProof(await this._pages((base) => this.api._call('POST', `${base}pages/home-prove`, { body: {}, ...this._opts({ reads: true }) })));
+    if (!p || scope !== this._scope) return 'failed';
+    return this.sendProof(p);
   }
 
   // ── Availability ─────────────────────────────────────────
@@ -299,9 +352,10 @@ class DnsProtectService extends EventEmitter {
     if (!this.available() || !base) return this.snapshot();
     const scope = this._scope;
     try {
-      const raw = await this.api._call('GET', `${base}status`, { params: this._params() });
+      const raw = await this.api._call('GET', `${base}status`, this._opts());
       if (scope !== this._scope) return this.snapshot();
       this._take(raw);
+      this._proveSoon();
     } catch (err) {
       if (scope !== this._scope) return this.snapshot();
       this._failed(err instanceof MessengerError ? err : MessengerApi.toMessengerError(err));
@@ -390,9 +444,9 @@ class DnsProtectService extends EventEmitter {
     return { ok: true, resumed: raw.resumed !== false, snapshot: this.snapshot() };
   }
 
-  /** GET pages/recent → { ok, entries }: what was last blocked on this device. Only for the card that asks. */
+  /** GET pages/recent (at home without the VPN: pages/home-recent) → { ok, entries }: what was last blocked on this device. Only for the card that asks. */
   async recentPages() {
-    const raw = await this._pages((base) => this.api._call('GET', `${base}pages/recent`, { params: this._params() }));
+    const raw = await this._pages((base) => this.api._call('GET', `${base}${this._own('recent')}`, this._opts()));
     return { ok: true, entries: dns.normalizeRecent(raw) };
   }
 
@@ -400,16 +454,20 @@ class DnsProtectService extends EventEmitter {
   async checkPage(args) {
     const body = dns.pageBody('check', args);
     if (!body) throw new MessengerError('invalid argument', { code: 'invalid' });
-    const page = dns.normalizeCheck(await this._pages((base) => this.api._call('POST', `${base}pages/check`, { body, params: this._params(), reads: true })));
+    const page = dns.normalizeCheck(await this._pages((base) => this.api._call('POST', `${base}${this._own('check', body.peerId)}`, { body, ...this._opts({ reads: true }) })));
     if (!page) throw new MessengerError('unexpected answer', { code: 'bad_response', status: 502 });
     return { ok: true, page };
   }
 
-  /** pages/allow | end | ask | answer → { ok, stronger, snapshot }; refusals throw like pause(). */
+  /**
+   * pages/allow | end | ask | answer → { ok, stronger, snapshot }; refusals throw like pause(). At home without the VPN also
+   * request | withdraw ("this PC is mine"), and end with `home: true` for a page that is open there.
+   */
   async changePage(op, args) {
-    const body = ['allow', 'end', 'ask', 'answer'].includes(op) ? dns.pageBody(op, args) : null;
+    const body = ['allow', 'end', 'ask', 'answer', 'request', 'withdraw'].includes(op) ? dns.pageBody(op, args) : null;
     if (!body) throw new MessengerError('invalid argument', { code: 'invalid' });
-    const raw = await this._change(`pages/${op}`, body);
+    const home = op === 'request' || op === 'withdraw' || (op === 'end' && !!args && args.home === true);
+    const raw = await this._change(home ? `pages/home-${op}` : op === 'allow' || op === 'ask' ? this._own(op, body.peerId) : `pages/${op}`, body);
     const s = raw.stronger || (raw.grant && raw.grant.stronger);
     return { ok: true, stronger: typeof s === 'string' && s !== '', snapshot: this.snapshot() };
   }
@@ -428,7 +486,7 @@ class DnsProtectService extends EventEmitter {
     const scope = this._scope;
     let raw;
     try {
-      raw = await this.api._call('POST', `${base}${op}`, { body, params: this._params() });
+      raw = await this.api._call('POST', `${base}${op}`, { body, ...this._opts() });
     } catch (err) {
       const e = err instanceof MessengerError ? err : MessengerApi.toMessengerError(err);
       if (scope === this._scope) {

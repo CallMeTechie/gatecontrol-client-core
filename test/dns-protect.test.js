@@ -526,6 +526,73 @@ describe('DnsProtectService', () => {
   });
 });
 
+describe('at home without the VPN (plugin 1.4.0)', () => {
+  const LAN = { Ethernet: [{ address: '192.168.1.23', family: 'IPv4', internal: false }] };
+  const HOME = (o = {}) => ({ state: 'ready', device: { id: 71, name: 'Annas PC' }, mode: 'allow', reason: null, recent: true, choices: [{ for: 15, minutes: 15 }], danger: false, running: [{ id: 7, domain: 'shop.example', device: 'Annas PC', until: '2026-11-12T14:00:00.000Z' }], asks: [], ...o });
+  const VPN = { mode: 'allow', recent: true, choices: [{ for: 60 }], running: [{ id: 7, domain: 'vpn.example', peerId: 21, until: '2026-11-12T14:00:00.000Z' }], inbox: [{ id: 3, domain: 'spiele.example', state: 'open', name: 'Mia', device: { homeDevice: 72, name: 'Mias Tablet' }, can: 'allow' }], children: [] };
+  const PROOF = { ok: true, nonce: 'n'.repeat(43), urls: ['https://192.168.1.5:8444/home-proof'], tlsSha256: 'a'.repeat(64), seconds: 60 };
+  const at = (home, more = {}, opts = {}) => service({ 'GET status': status({ pages: VPN, home }), ...more }, { getInterfaces: () => LAN, ...opts });
+
+  it('the own part is the one of the home network, the children stay; each call goes where it belongs', async () => {
+    const back = { ok: true, status: status({ pages: VPN, home: HOME() }) };
+    const { s, api } = at(HOME(), { 'GET pages/home-recent': { ok: true, entries: [{ domain: 'shop.example', can: 'allow' }] }, 'POST pages/home-check': { ok: true, page: { domain: 'shop.example', can: 'allow', device: { id: 71 } } },
+      'POST pages/home-allow': back, 'POST pages/home-end': back, 'POST pages/end': back, 'POST pages/allow': back, 'POST pages/answer': back });
+    const { data } = await s.check();
+    assert.deepEqual(data.home, { state: 'ready', device: 'Annas PC', problem: null });
+    assert.deepEqual([data.pages.choices.map((c) => c.for), data.pages.running.map((g) => [g.domain, g.home]), data.pages.inbox.map((a) => a.device)], [[15], [['shop.example', true]], [{ peerId: null, name: 'Mias Tablet' }]]);
+    assert.equal((await s.recentPages()).entries.length, 1);
+    assert.equal((await s.checkPage({ domain: 'shop.example' })).page.can, 'allow');
+    await s.changePage('allow', { domain: 'https://shop.example/x?code=1', for: 15 });
+    assert.deepEqual(api.calls.at(-1).slice(0, 3), ['POST', 'pages/home-allow', { domain: 'shop.example', for: 15 }]);
+    await s.changePage('allow', { domain: 'shop.example', for: 15, peerId: 30 }); // for a child, in the VPN
+    await s.changePage('end', { id: 7, home: true });
+    await s.changePage('end', { id: 7 });
+    await s.changePage('answer', { id: 3, allow: true, for: 15 });
+    assert.deepEqual(api.calls.slice(-4).map((c) => c[1]), ['pages/allow', 'pages/home-end', 'pages/end', 'pages/answer']);
+  });
+
+  it('in the VPN, away, an older plugin or an unknown state: as before', async () => {
+    for (const home of [undefined, null, 'x', { state: 'weird' }]) {
+      const d = dns.normalizeStatus(status({ pages: VPN, home }));
+      assert.deepEqual([d.home, d.pages.running[0].domain, d.pages.running[0].home], [null, 'vpn.example', undefined]);
+    }
+    const d = dns.normalizeStatus(status({ home: HOME({ state: 'unassigned' }) }));
+    assert.deepEqual([d.home, d.pages.mode, d.pages.running], [{ state: 'unassigned', device: null }, null, []]);
+  });
+
+  it('proves which PC it is: only while the card is shown, once a minute, then the status again', async () => {
+    const sent = [];
+    const { s, api, asked, tick } = at(HOME({ state: 'prove' }), { 'POST pages/home-prove': PROOF }, { prove: async (p) => { sent.push(p); api.routes['GET status'] = status({ home: HOME() }); return 'ok'; } });
+    await s.check();
+    assert.deepEqual([sent, asked('POST pages/home-prove')], [[], 0]);
+    s._started = true; s._watched = true;
+    await s.refresh();
+    assert.equal(await s.prove(), 'ok'); // the one under way
+    assert.deepEqual([sent.length, asked('POST pages/home-prove'), s.snapshot().data.home.state], [1, 1, 'ready']);
+    assert.deepEqual(sent[0], { nonce: PROOF.nonce, urls: PROOF.urls, tlsSha256: PROOF.tlsSha256 });
+    assert.ok(!JSON.stringify(s.snapshot()).includes(PROOF.nonce));
+    // it does not work: why is in the snapshot, and the gateway is left alone for a minute
+    api.routes['GET status'] = status({ home: HOME({ state: 'prove' }) });
+    s.sendProof = async () => 'unsure';
+    tick(61000); await s.refresh(); await s._proof.running;
+    assert.equal(s.snapshot().data.home.problem, 'unsure');
+    await s.refresh();
+    assert.equal(asked('POST pages/home-prove'), 2);
+    api.routes['POST pages/home-prove'] = refusal(409, 'gateway_old');
+    assert.equal(await s.prove(), 'failed');
+    s.stop();
+  });
+
+  it('asks for the PC and takes it back', async () => {
+    const st = (state) => ({ ok: true, status: status({ home: HOME({ state }) }) });
+    const { s, api } = at(HOME({ state: 'unassigned' }), { 'POST pages/home-request': st('requested'), 'POST pages/home-withdraw': st('unassigned') });
+    await s.check();
+    assert.equal((await s.changePage('request')).snapshot.data.home.state, 'requested');
+    assert.equal((await s.changePage('withdraw')).snapshot.data.home.state, 'unassigned');
+    assert.deepEqual(api.calls.at(-1).slice(0, 3), ['POST', 'pages/home-withdraw', {}]);
+  });
+});
+
 describe('one page for a while (plugin 1.3.0)', () => {
   const GRANT = { id: 7, domain: 'Shop.Example', peerId: 21, device: 'Annas Laptop', since: '2026-11-12T13:00:00.000Z', until: '2026-11-12T14:00:00.000Z', remainingSeconds: 3600, danger: false, by: { userId: 2, name: 'Anna' }, byMe: true };
   const ASK = { id: 3, domain: 'spiele.example', list: 'ads', state: 'open', at: '2026-11-12T13:40:00.000Z', expiresAt: '2026-11-12T15:40:00.000Z', device: { peerId: 30, name: 'Mias Tablet' }, userId: 5, name: 'Mia', by: null, until: null, can: 'allow', danger: false };
@@ -604,7 +671,7 @@ describe('dnsprotect:* IPC', () => {
       'POST resume': { ok: true, resumed: true, status: status() },
     });
     const { handlers, sent } = register(s);
-    for (const ch of ['dnsprotect:status', 'dnsprotect:check', 'dnsprotect:refresh', 'dnsprotect:pause', 'dnsprotect:resume', 'dnsprotect:watch', 'dnsprotect:pages-recent', 'dnsprotect:pages-check', 'dnsprotect:pages-change']) assert.ok(handlers[ch], ch);
+    for (const ch of ['dnsprotect:status', 'dnsprotect:check', 'dnsprotect:refresh', 'dnsprotect:pause', 'dnsprotect:resume', 'dnsprotect:watch', 'dnsprotect:prove', 'dnsprotect:pages-recent', 'dnsprotect:pages-check', 'dnsprotect:pages-change']) assert.ok(handlers[ch], ch);
     assert.equal(handlers['dnsprotect:status']().state, 'unknown');
     assert.equal((await handlers['dnsprotect:check']()).state, 'available');
     assert.equal(sent.at(-1)[0], 'dnsprotect:change');
