@@ -75,6 +75,26 @@ describe('steadyStore: the settings file is held for a moment', () => {
     assert.deepEqual(again().list, [2]);
   });
 
+  it('what the schema adds and what somebody else wrote counts while something waits, and stays', () => {
+    const { store, again, cwd } = open({ retryMs: [60000] });
+    store.set('app', { size: 3 });
+    new Conf({ cwd, schema }).set('other', 1);
+    hold('ENOSPC');
+    store.set('a', 1);
+    assert.deepEqual([store.get('app.theme'), store.get('other')], ['dark', 1]);
+    held = null;
+    store.sure.set('b', 2);
+    assert.deepEqual([again().other, again().a, again().b], [1, 1, 2]);
+  });
+
+  it('sure with several keys: all of them or none', () => {
+    const { store, again } = open({ retryMs: [60000] });
+    assert.throws(() => store.sure.set({ a: 1, 'app.theme': 5 }), /schema/i);
+    assert.equal(again().a, undefined);
+    store.sure.set({ a: 1, 'app.theme': 'light' });
+    assert.deepEqual([again().a, again().app.theme, store.get('a')], [1, 'light', 1]);
+  });
+
   it('a full disk too; it is tried until it works', async () => {
     const { store, again } = open({ retryMs: [5] });
     hold('ENOSPC');

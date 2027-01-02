@@ -117,6 +117,7 @@ function steadyStore(store, { log, retryMs = RETRY_MS }) {
       try { write(c); } catch (err) {
         if (!ofTheFile(err)) throw err;
         log.warn(`The settings file cannot be written just now (${err.code}), ${c.key} follows`);
+        try { here = readAll(); } catch { /* the copy is as good as it gets */ } // with what the schema added, or somebody else wrote
         waiting.push(c);
         process.on('exit', flush);
         later();
@@ -125,11 +126,12 @@ function steadyStore(store, { log, retryMs = RETRY_MS }) {
     apply(here, c);
   }
 
-  function changeSure(c) {
+  /** `list`: what `writeIt` writes in one go */
+  function changeSure(list, writeIt) {
     const err = flush();
     if (err) throw err;
-    write(c);
-    apply(here, c);
+    writeIt();
+    for (const c of list) apply(here, c);
   }
 
   /** From the file; while something waits, or when it cannot be read just now, from the copy. */
@@ -151,8 +153,8 @@ function steadyStore(store, { log, retryMs = RETRY_MS }) {
   store.set = (key, value) => { for (const c of changesOf(key, value)) change(c); };
   store.delete = (key) => change({ key, gone: true });
   store.sure = {
-    set: (key, value) => { for (const c of changesOf(key, value)) changeSure(c); },
-    delete: (key) => changeSure({ key, gone: true }),
+    set: (key, value) => changeSure(changesOf(key, value), () => file.set(key, value)),
+    delete: (key) => changeSure([{ key, gone: true }], () => file.delete(key)),
   };
   Object.defineProperty(store, 'store', {
     configurable: true,
