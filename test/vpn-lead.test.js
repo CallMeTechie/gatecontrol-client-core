@@ -107,7 +107,7 @@ describe('the app next to the service', () => {
   /** What the app would do, as a list */
   const make = (who) => {
     const did = [];
-    const lead = { value: () => who.now, take: async (u) => { did.push(`take ${u}`); return who.now; }, leave: (u) => did.push(`leave ${u}`), handOver: async (clean) => { await clean(); who.now = 'service'; return 'app'; } };
+    const lead = { value: () => who.said || who.now, take: async (u) => { did.push(`take ${u}`); return who.now; }, leave: (u) => did.push(`leave ${u}`), handOver: async (clean) => { await clean(); who.now = 'service'; return 'app'; } };
     let up = false;
     const service = { async connect() { did.push('connect'); up = true; }, async disconnect() { did.push('disconnect'); up = who.stuck === true; }, async isConnected() { return up; } };
     const names = { run: async () => '' };
@@ -116,18 +116,18 @@ describe('the app next to the service', () => {
 
   for (const who of ['service', 'other', 'unknown']) {
     it(`${who}: nothing is switched`, async () => {
-      const { did, system } = make({ now: who });
+      const { did, system } = make({ now: who, said: 'app' }); // it has changed since it was looked at
       const a = await system.tunnel.connect();
       assert.deepEqual([a.ok, a.code], [false, who]);
       const b = await system.killSwitch.enable();
       assert.deepEqual([b.ok, b.code, b.enabled], [false, who, false]);
       assert.deepEqual(did.filter((d) => !/^(take|leave) /.test(d)), []);
-      assert.equal((await system.lead.state()).leads, who);
     });
   }
 
   it('the lead is kept as long as the tunnel stands', async () => {
     const { did, system } = make({ now: 'app' });
+    assert.deepEqual(await system.lead.state(), { ok: true, leads: 'app' });
     assert.equal((await system.tunnel.connect()).ok, true);
     assert.deepEqual(did, ['take tunnel', 'connect']);
     await system.tunnel.disconnect();

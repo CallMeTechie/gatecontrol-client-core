@@ -14,10 +14,12 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
-// the app asks Windows for the place of reg.exe (koffi, not installed in this job)
+// the app asks Windows for the place of reg.exe
 require('../src/utils/windows-paths').systemExe = (name) => path.join(process.env.SystemRoot, 'System32', `${name}.exe`);
 const { getMachineFingerprint } = require('../src/utils/machine-id');
 const VpnLead = require('../src/system/vpn-lead');
+const { createAsk } = require('../src/system/vpn-pipe');
+const { createByService } = require('../src/system/vpn-by-service');
 
 const BIN = process.env.GC_VPN_BIN;
 const SERVICE = 'GateControlVpn';
@@ -99,7 +101,9 @@ const hello = { ok: true, version: 1 };
 const refused = (code) => ({ ok: false, code });
 
 /** An address of this PC that is not the loopback: a VPN server is never this PC itself. */
-const ownAddress = () => Object.values(os.networkInterfaces()).flat().find((a) => a.family === 'IPv4' && !a.internal).address;
+// Asked for once, before there is a tunnel: afterwards the first one may be the address of the tunnel itself
+const firstAddress = () => Object.values(os.networkInterfaces()).flat().find((a) => a.family === 'IPv4' && !a.internal)?.address;
+const OWN = firstAddress();
 
 /** A GateControl server at https://gcvpn.test, with a certificate this PC trusts (good) and one it does not (bad). `body` gets both. */
 async function withServer(body) {
@@ -121,7 +125,7 @@ async function withServer(body) {
   }`, { GC_DIR: made });
   /** Where the server TWO is now; Windows reads its file again by itself */
   const two = async (...addresses) => {
-    fs.writeFileSync(hosts, [before, `127.0.0.1 ${HOST}`, `${ownAddress()} ${VPN}`, `198.51.100.77 ${FAR}`, `2001:db8:77::7 ${FAR}`, ...addresses.map((a) => `${a} ${TWO}`), ''].join('\r\n'));
+    fs.writeFileSync(hosts, [before, `127.0.0.1 ${HOST}`, `${OWN} ${VPN}`, `198.51.100.77 ${FAR}`, `2001:db8:77::7 ${FAR}`, ...addresses.map((a) => `${a} ${TWO}`), ''].join('\r\n'));
     const named = async () => (await dns.lookup(TWO, { all: true, family: 4, verbatim: true }).catch(() => [])).map((a) => a.address);
     for (let i = 0; i < 50 && String((await named()).sort()) !== String([...addresses].sort()); i++) await sleep(200);
     return named();
@@ -427,11 +431,25 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       const six = () => powershell("(Get-NetRoute -InterfaceAlias gatecontrol0 -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.Protocol -eq 'NetMgmt' } | ForEach-Object { $_.DestinationPrefix }) -join ' '");
       for (let i = 0; i < 20 && !six(); i++) await sleep(300);
       assert.equal(six(), '2001:db8:77::7/128');
+      // also on a PC that has IPv6: such an address on the adapter of this machine, and a way out for everything
+      const way = powershell(`$i = (Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).ifIndex
+        New-NetIPAddress -InterfaceIndex $i -IPAddress 2001:db8:1::5 -PrefixLength 64 -PolicyStore ActiveStore | Out-Null
+        try {
+          New-NetRoute -InterfaceIndex $i -DestinationPrefix ::/0 -NextHop 2001:db8:1::1 -PolicyStore ActiveStore | Out-Null
+          for ($n = 0; $n -lt 50 -and (Get-NetIPAddress -IPAddress 2001:db8:1::5).AddressState -ne 'Preferred'; $n++) { Start-Sleep -Milliseconds 200 }
+          $of = { param($to) (Find-NetRoute -RemoteIPAddress $to | Select-Object -Last 1).InterfaceIndex }
+          $mine = (Get-NetAdapter -Name gatecontrol0).ifIndex
+          '{0} {1}' -f ((& $of '2001:db8:99::1') -eq $i), ((& $of '2001:db8:77::7') -eq $mine)
+        } finally {
+          Get-NetRoute -InterfaceIndex $i -DestinationPrefix ::/0 -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -eq '2001:db8:1::1' } | Remove-NetRoute -Confirm:$false
+          Remove-NetIPAddress -IPAddress 2001:db8:1::5 -Confirm:$false
+        }`);
+      assert.equal(way, 'True True', 'anything else out of this machine, the target into the tunnel');
 
       // the server moves to the address of a target: the route that was there for it goes
-      console.log(`two addresses, as Windows orders them: ${JSON.stringify(await two(GONE, ownAddress()))}, its own: ${ownAddress()}`);
+      console.log(`this PC: ${OWN}; the first address while the tunnel stands: ${firstAddress()}; server: ${GONE}, then ${OWN}`);
       assert.deepEqual(await two(GONE), [GONE]);
-      await switches({ targets: `192.0.2.0/28\n${ownAddress()}` });
+      await switches({ targets: `192.0.2.0/28\n${OWN}` });
       srv.config = () => wg({ allowed: '0.0.0.0/0', name: TWO });
       assert.equal((await one('look')).ok, true);
       const seen = [];
@@ -444,9 +462,9 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
         }
         return false;
       };
-      const there = await sees((r, state) => r.includes(`${ownAddress()}/32`) && state === 'connecting');
-      await two(ownAddress());
-      const moved = await sees((r, state) => !r.includes(`${ownAddress()}/32`) && state === 'connected');
+      const there = await sees((r, state) => r.includes(`${OWN}/32`) && state === 'connecting');
+      await two(OWN);
+      const moved = await sees((r, state) => !r.includes(`${OWN}/32`) && state === 'connected');
       console.log(`routes while the server moves: ${JSON.stringify(seen)}`);
       assert.deepEqual([there, moved], [true, true]);
       assert.equal(through(), '10.98.7.0/24 10.98.7.1/32 192.0.2.0/28');
@@ -558,6 +576,22 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       assert.equal(await app.handOver(async () => {}), 'app');
       assert.equal((await one('connect')).ok, true);
       assert.equal((await wait((v) => v.blocked)).leads, undefined);
+
+      // as the app does it: who leads, from the real folder with its rights; the orders through the pipe
+      assert.equal(new VpnLead().value(), 'service');
+      const ask = createAsk();
+      const by = createByService({ ask });
+      assert.deepEqual(await by.tunnel.state(), { ok: true, up: true, onlyOldAddress: false, keeps: true });
+      const { stats } = await by.tunnel.stats();
+      assert.ok(stats.connected && stats.rxBytes > 0 && stats.txBytes > 0, JSON.stringify(stats));
+      assert.deepEqual(await by.tunnel.disconnect(), ok);
+      assert.deepEqual([(await by.tunnel.stats()).stats, await by.killSwitch.disable()], [null, { ok: true, enabled: false, why: 'with_tunnel' }]);
+      assert.deepEqual(await by.killSwitch.want({ on: false }), { ok: true, enabled: false, why: null });
+      const began = Date.now();
+      assert.deepEqual(await by.tunnel.connect(), ok);
+      console.log(`connect through the pipe: ${Date.now() - began} ms`);
+      assert.deepEqual([(await by.tunnel.stats()).stats.connected, await by.killSwitch.enable()], [true, { ok: true, enabled: true, why: null }]);
+      assert.deepEqual(await ask({ order: 'nothing' }), refused('invalid'));
 
       // an older app knows nothing of this and puts up its own: the service gives way, also with what it blocks
       old = spawn(probe, ['adapter'], { stdio: ['pipe', 'pipe', 'inherit'] });

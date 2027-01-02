@@ -55,7 +55,8 @@ const TELL_MS = 10000;
 /**
  * @param {object} o
  * @param {object} o.log
- * @param {{ connect: () => Promise<void>, disconnect: () => Promise<void> }} o.tunnel
+ * @param {{ connect: () => Promise<void>, disconnect: () => Promise<void>, keepsItself?: () => Promise<boolean> }} o.tunnel -
+ *   keepsItself: a lost connection comes back without the app; then restoring only waits for the answer
  * @param {{ wanted: () => boolean, enabled: () => boolean, enable: () => Promise<void> }} o.killSwitch
  * @param {(o: { auto: boolean, calm: boolean }) => Promise<boolean>} [o.verify] - does the other end answer? (handshake); calm: it
  *   did not the last time, asking less often will do. An error counts as no answer
@@ -260,10 +261,11 @@ function createConnectionFlow({ log, tunnel, killSwitch, verify = null, addresse
           await run.pause(reconnectDelay(i));
           log.info(`Reconnect attempt ${i + 1}/${maxRetries}...`);
           try {
-            await run.step(() => tunnel.disconnect().catch(() => {}));
+            const keeps = tunnel.keepsItself ? await run.step(() => tunnel.keepsItself().catch(() => false)) : false;
+            if (!keeps) await run.step(() => tunnel.disconnect().catch(() => {}));
             if (asks && silent) await tell(run, silent);
             asks = false;
-            await up(run);
+            if (!keeps) await up(run);
           } catch (err) {
             run.check();
             if (aborted(err)) { failed(err, { aborted: true }); return false; }
