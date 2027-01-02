@@ -494,6 +494,17 @@ describe('KillSwitch per-edition rule prefix', () => {
       });
     }
 
+    it('turned off once more: whether the other one blocks is looked at anew', async () => {
+      const fw = new FakeFirewall(USER_POLICY);
+      const { pro, community } = await both(fw);
+      await community.disable();
+      await community.disable();
+      assert.equal(community.otherBlocks, true, 'it still does');
+      await pro.disable();
+      await community.disable();
+      assert.deepEqual([community.otherBlocks, shut(fw)], [false, 0]);
+    });
+
     it('both at once, in whatever order the steps come: it is open in the end', async () => {
       for (let seed = 0; seed < 60; seed++) {
         const fw = new FakeFirewall(USER_POLICY);
