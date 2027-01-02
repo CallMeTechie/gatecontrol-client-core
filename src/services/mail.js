@@ -117,6 +117,7 @@ const { guessMime } = require('../utils/gatedrop');
 const { openExternalSafely } = require('../utils/external-url');
 const { accountJob } = require('../utils/account-job');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
+const Kind = require('../utils/answer-kind');
 
 const { MessengerError: MailError } = MessengerApi;
 
@@ -360,7 +361,7 @@ class MailService extends EventEmitter {
           this._setState({ state: 'available', reason: null, version, checkedAt: this.now() });
         } catch (err) {
           if (old()) return this.status();
-          if (err && err.status === 403) gone(err.code === 'not_allowed' ? 'not_allowed' : 'forbidden');
+          if (Kind.isRefusal(err) && err.status === 403) gone(err.code === 'not_allowed' ? 'not_allowed' : 'forbidden');
           else if (err && err.status === 404) gone('unsupported');
           else throw err;
         }
@@ -370,7 +371,7 @@ class MailService extends EventEmitter {
       if (old()) return this.status();
       if (err && err.status === 404) {
         gone('unsupported');
-      } else if (err && (err.status === 401 || err.status === 403)) {
+      } else if (Kind.isRefusal(err)) {
         // the device's token is refused (removed, wiped): nothing of Mail stays on this PC
         gone(err.status === 401 ? 'auth' : 'forbidden');
       } else if (err && err.code === 'not_configured') {
@@ -380,7 +381,7 @@ class MailService extends EventEmitter {
         const keep = this._state.state === 'available' || !!(await this.cache.getMe().catch(() => null));
         if (old()) return this.status();
         this._setState({ ...this._state, state: keep ? 'available' : 'error', reason: (err && err.code) || 'network', checkedAt: this.now() });
-        next = Math.min(this.timing.retryMaxMs, this.timing.retryMinMs * (2 ** this._retry));
+        next = Kind.retryMs(this.timing, this._retry, err);
         this._retry = Math.min(this._retry + 1, 10);
       }
     }
@@ -637,7 +638,14 @@ class MailService extends EventEmitter {
   }
 
   async search(query) {
-    return this._run(async () => ({ ok: true, ...(await this.api.search(query)) }));
+    return this._run(async () => {
+      const post = await this._has('searchPost');
+      try { return { ok: true, ...(await this.api.search(query, { post })) }; } catch (err) {
+        // an older plugin put back meanwhile does not know the way: what it can is asked anew with the next search
+        if (post && err && err.status === 404) this._me = null;
+        throw err;
+      }
+    });
   }
 
   /** „Mit KI“ in the search: a sentence → { ok, filters, recipients }; only when the person asks for it. */

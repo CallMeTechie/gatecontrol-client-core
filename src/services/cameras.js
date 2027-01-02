@@ -47,6 +47,7 @@ const MessengerApi = require('./messenger-api');
 const { PLUGINS_PATH, isNotifyMediaPath } = require('../utils/messenger');
 const cam = require('../utils/cameras');
 const { sharedCheck } = require('../utils/account-job');
+const Kind = require('../utils/answer-kind');
 
 const { MessengerError } = MessengerApi;
 
@@ -188,7 +189,7 @@ class CamerasService extends EventEmitter {
       if (err && err.status === 404) {
         this._retry = 0;
         this._setState({ state: 'unavailable', reason: 'unsupported', version: this._state.version, checkedAt: this.now() });
-      } else if (err && (err.status === 401 || err.status === 403)) {
+      } else if (Kind.isRefusal(err)) {
         this._setState({ state: 'unavailable', reason: err.status === 401 ? 'auth' : 'forbidden', version: null, checkedAt: this.now() });
       } else if (err && err.code === 'not_configured') {
         this._setState({ state: 'unavailable', reason: 'not_configured', version: null, checkedAt: this.now() });
@@ -196,7 +197,7 @@ class CamerasService extends EventEmitter {
         // Network / 5xx: keep "available" (the page stays, the list comes from the cache).
         const keep = this._state.state === 'available';
         this._setState({ ...this._state, state: keep ? 'available' : 'error', reason: (err && err.code) || 'network', checkedAt: this.now() });
-        next = Math.min(this.timing.retryMaxMs, this.timing.retryMinMs * (2 ** this._retry));
+        next = Kind.retryMs(this.timing, this._retry, err);
         this._retry = Math.min(this._retry + 1, 10);
       }
     }

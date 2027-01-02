@@ -310,6 +310,13 @@ function makeShare(o = {}) {
   return { share, capture, input, api, timers, repeats, events, ws: () => FakeWS.all[FakeWS.all.length - 1] };
 }
 
+test('share: another server or account is set up while the token is fetched: the picture ends, no connection, no second try', async () => {
+  const before = FakeWS.all.length;
+  const x = makeShare({ tokenError: Object.assign(new Error('another server'), { code: 'server_changed' }) });
+  await x.share.start({ requestId: RQ, ref: REF, mode: 'view', viewerName: 'Tom' });
+  assert.deepEqual([x.api.tokens, FakeWS.all.length - before, x.timers.filter((t) => !t.cleared).length], [1, 0, 0]);
+});
+
 test('share: token in the protocol (never the URL), hello as a desktop sender, the picture after ready', async () => {
   const x = makeShare();
   await x.share.start({ requestId: RQ, ref: REF, mode: 'control', viewerName: 'Tom' });

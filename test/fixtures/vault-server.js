@@ -30,6 +30,9 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
     shares: new Map(),       // id → Wi-Fi share (plugin 1.4.0): { id, itemId, vaultId, target, ssid, security, password, hidden, expiresAt, createdBy }
     wall: true,              // the Familie plugin with a wall tablet is there (targets.wall)
     seq: 0,
+    made: 0,
+    epoch: null,             // plugin 1.8.1: another one after a backup was brought back
+    ended: null,             // plugin 1.8.2: uid → Map(vault that ended for this person → created); null: an earlier plugin
     offline: false,
     plugin,
     calls: [],
@@ -53,7 +56,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
       pending: v.pendingKeyRev ? { keyRev: v.pendingKeyRev, sealedKey: m.pendingKey || null } : null,
       needsRekey: !!v.needsRekey,
       members: [...v.members].map(([u, x]) => ({ userId: u, name: srv.users.get(u).name, role: x.role })),
-      updatedAt: v.updatedAt,
+      updatedAt: v.updatedAt, ...(srv.ended ? { created: v.created } : {}),
     };
   };
   const member = (vid, uid) => { const v = srv.vaults.get(vid); if (!v || !v.members.has(uid)) throw fail('not_found'); return { v, role: v.members.get(uid).role }; };
@@ -65,7 +68,9 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
   };
   const listFor = (uid) => [...srv.vaults.values()].filter((v) => v.members.has(uid)).sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'personal' ? -1 : 1));
   const itemView = (it) => ({ ...it, blob: it.state === 'purged' ? null : it.blob });
+  const end = (vid, ...uids) => { if (srv.ended) for (const u of uids) srv.ended.set(u, (srv.ended.get(u) || new Map()).set(vid, srv.vaults.get(vid).created)); };
   const dropVault = (vid) => {
+    if (srv.vaults.has(vid)) end(vid, ...srv.vaults.get(vid).members.keys());
     for (const [iid, it] of srv.items) if (it.vaultId === vid) { srv.items.delete(iid); srv.history.delete(iid); }
     srv.vaults.delete(vid);
   };
@@ -123,7 +128,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
         const seq = next();
         const acc = { kdf: B.kdf, userKeyPw: b64(B.userKeyPw), userKeyRk: b64(B.userKeyRk), publicKey: b64(B.publicKey), privateKeyEnc: b64(B.privateKeyEnc), rev: 1, seq, createdAt: now(), updatedAt: now() };
         srv.accounts.set(uid, acc);
-        srv.vaults.set(pid, { id: pid, kind: 'personal', ownerId: uid, nameEnc: b64(per.nameEnc), keyRev: 1, pendingKeyRev: null, needsRekey: false, members: new Map([[uid, { role: 'manage', sealedKey: b64(per.sealedKey), pendingKey: null }]]), updatedAt: now() });
+        srv.vaults.set(pid, { id: pid, kind: 'personal', ownerId: uid, nameEnc: b64(per.nameEnc), keyRev: 1, pendingKeyRev: null, needsRekey: false, members: new Map([[uid, { role: 'manage', sealedKey: b64(per.sealedKey), pendingKey: null }]]), updatedAt: now(), created: `2027-01-01T00:00:00.${String(++srv.made).padStart(6, '0')}Z` });
         return { account: accountView(acc) };
       }
       if (n === 1 && method === 'PUT') {
@@ -174,6 +179,8 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
         items: rows.map(itemView),
         more,
         next: more ? rows[rows.length - 1].seq : seq,
+        ...(srv.epoch ? { epoch: srv.epoch } : {}),
+        ...(srv.ended && !more ? { ended: [...(srv.ended.get(uid) || [])].map(([vid, created]) => ({ id: vid, created, at: now() })) } : {}),
       };
     }
     if (a === 'vaults') {
@@ -182,7 +189,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
         const vid = id(B.id);
         if (srv.vaults.has(vid)) throw fail('exists');
         next();
-        srv.vaults.set(vid, { id: vid, kind: 'shared', ownerId: uid, nameEnc: b64(B.nameEnc), keyRev: 1, pendingKeyRev: null, needsRekey: false, members: new Map([[uid, { role: 'manage', sealedKey: b64(B.sealedKey), pendingKey: null }]]), updatedAt: now() });
+        srv.vaults.set(vid, { id: vid, kind: 'shared', ownerId: uid, nameEnc: b64(B.nameEnc), keyRev: 1, pendingKeyRev: null, needsRekey: false, members: new Map([[uid, { role: 'manage', sealedKey: b64(B.sealedKey), pendingKey: null }]]), updatedAt: now(), created: `2027-01-01T00:00:00.${String(++srv.made).padStart(6, '0')}Z` });
         return { vault: vaultView(srv.vaults.get(vid), uid) };
       }
       if (n === 2 && method === 'PUT') {
@@ -208,6 +215,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
         if (!srv.accounts.has(target)) throw fail('no_account');
         if (v.members.has(target)) throw fail('exists');
         v.members.set(target, { role: B.role, sealedKey: b64(B.sealedKey), pendingKey: null });
+        if (srv.ended && srv.ended.has(target)) srv.ended.get(target).delete(v.id);
         next();
         srv.pushes.push({ to: target, topic: 'share', event: 'shared', data: { vault: v.id } });
         return { vault: vaultView(v, uid) };
@@ -234,6 +242,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
         if (v.members.size === 1) { dropVault(v.id); return { vault: null }; }
         if (m.role === 'manage' && managers(v).length <= 1) throw fail('last_manager');
         v.members.delete(target);
+        end(v.id, target);
         v.needsRekey = true;
         return { vault: target === uid ? null : vaultView(v, uid) };
       }

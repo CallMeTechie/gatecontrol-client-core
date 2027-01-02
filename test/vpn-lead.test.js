@@ -78,10 +78,28 @@ describe('who runs the VPN', () => {
     const last = make();
     await last.take('tunnel');
     let seen = null;
-    assert.equal(await last.handOver(async () => { seen = [last.value(), holder !== null]; }), 'app');
+    assert.equal(await last.handOver(async () => { last.leave('tunnel'); seen = [last.value(), holder !== null]; }), 'app');
     assert.deepEqual([seen, last.value(), holder], [['app', true], 'service', null]);
     assert.equal(await last.take('tunnel'), 'service');
     assert.equal(await last.handOver(() => assert.fail('not ours any more')), 'service');
+  });
+
+  it('nobody begins while it is handed over, and who is still at it stops it', async () => {
+    const lead = make();
+    const early = lead.take('killSwitch'); // asked before, answered after: not any more
+    const r = lead.handOver(async () => {
+      assert.deepEqual([await early, await lead.take('tunnel'), await lead.handOver(() => assert.fail('twice'))], ['other', 'other', 'other']);
+    });
+    assert.deepEqual([await r, lead.value(), holder], ['app', 'service', null]);
+    fs.rmSync(file());
+    const next = make();
+    await next.take('tunnel');
+    await assert.rejects(next.handOver(async () => { assert.equal(await next.take('tunnel'), 'other'); }), { reason: 'left' });
+    assert.deepEqual([next.value(), holder === null], ['app', false], 'what stands is still ours');
+    assert.equal(await next.take('killSwitch'), 'app');
+    next.leave('tunnel');
+    next.leave('killSwitch');
+    assert.equal(holder, null);
   });
 });
 

@@ -234,7 +234,7 @@ describe('CamerasService', () => {
     await s.check();
     api.routes['/api/v1/client/plugins'] = new MessengerError('network', { code: 'network' });
     assert.equal((await s.check()).state, 'available');
-    api.routes['/api/v1/client/plugins'] = new MessengerError('HTTP 401', { status: 401, code: 'http_401' });
+    api.routes['/api/v1/client/plugins'] = new MessengerError('Unauthorized', { status: 401, code: 'http_401', body: { ok: false, error: 'Unauthorized' } });
     assert.deepEqual(await s.check().then((x) => [x.state, x.reason]), ['unavailable', 'auth']);
   });
 

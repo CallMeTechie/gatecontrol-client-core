@@ -177,7 +177,11 @@ async function otherEnd() {
 }
 
 describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () => {
+  /** A process of its own that opens everything when the test hangs or is gone */
+  const guard = (pid) => spawn(process.execPath, [path.join(__dirname, 'fixtures', 'vpn-watchdog.js'), String(pid), probe, String(12 * 60 * 1000)], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
+  let watchdog = null;
   before(async () => {
+    watchdog = guard(process.pid);
     for (const name of [PERSON, GUEST]) powershell(`New-LocalUser -Name '${name}' -Password (ConvertTo-SecureString $env:GC_PW -AsPlainText -Force) | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member '${name}'`);
     powershell(`Add-LocalGroupMember -SID 'S-1-5-32-546' -Member '${GUEST}'`);
     const r = sc('create', SERVICE, 'binPath=', `"${path.join(BIN, 'gc-vpn-service.exe')}"`, 'start=', 'demand', 'obj=', 'LocalSystem');
@@ -187,7 +191,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     assert.deepEqual(await asPerson('plant', FOLDER), [0]);
     await start();
   });
-  after(() => { spawnSync(probe, ['rescue']); sc('stop', SERVICE); sc('delete', SERVICE); for (const name of [PERSON, GUEST]) powershell(`Remove-LocalUser -Name '${name}'`); });
+  after(() => { watchdog?.kill(); spawnSync(probe, ['rescue']); sc('stop', SERVICE); sc('delete', SERVICE); for (const name of [PERSON, GUEST]) powershell(`Remove-LocalUser -Name '${name}'`); });
 
   it('answers the administrator and an ordinary account', async () => {
     for (const who of [admin, asPerson]) {
@@ -511,9 +515,11 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       await none();
       assert.equal(await app.take('tunnel'), 'app');
 
-      // handed over; breaking off changes nothing
+      // handed over; breaking off changes nothing, nor does it work with something of the app still up
+      await assert.rejects(app.handOver(async () => {}), { reason: 'left' });
       await assert.rejects(app.handOver(async () => { throw new Error('x'); }), /x/);
       assert.deepEqual([app.value(), await one('connect')], ['app', refused('app')]);
+      app.leave('tunnel');
       assert.equal(await app.handOver(async () => {}), 'app');
       assert.equal((await one('connect')).ok, true);
       assert.equal((await wait((v) => v.blocked)).leads, undefined);
@@ -668,6 +674,12 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       await begin();
       for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
       assert.deepEqual([await vpn(), await reach(), fs.readFileSync(LEAD, 'utf8')], [{ state: 'not_set_up', problem: 'moved', blocked: true }, 'EACCES', '{"leads":"service"}']);
+
+      // a test broken off just now: what watches over it opens everything
+      const gone = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+      await new Promise((r) => { gone.once('exit', r); });
+      const code = await new Promise((r) => { guard(gone.pid).once('exit', r); });
+      assert.deepEqual([code, await reach()], [1, 'open']);
     } finally {
       console.log(JSON.stringify(admin('rescue')));
       peer.kill();

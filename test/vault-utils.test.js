@@ -287,7 +287,7 @@ describe('utils/vault: server JSON', () => {
 
   const page = (items, vaults = [vaultJson()], extra = {}) => v.parseSync({ ok: true, seq: 9, account: null, vaults, items, more: false, next: 9, ...extra });
 
-  it('sync pages merge; tombstones drop entries and unsent changes; gone vaults go; older copies never win', () => {
+  it('sync pages merge; tombstones drop entries, not unsent changes; gone vaults go; older copies never win', () => {
     let s = v.mergePage(v.emptyState(), page([itemJson(A, 3), itemJson(B, 4)]), 1);
     assert.deepEqual([...s.items.keys()].sort(), [A, B]);
     assert.equal(s.known, true);
@@ -296,7 +296,7 @@ describe('utils/vault: server JSON', () => {
     s = v.queueSave(s, { id: B, vaultId: VID, blob: 'DDDD', keyRev: 1, baseRev: 2 });
     s = v.mergePage(s, page([itemJson(B, 7, 'purged')]), 3);
     assert.deepEqual([...s.items.keys()], [A]);
-    assert.deepEqual(s.outbox, []);
+    assert.deepEqual(s.outbox.map((o) => o.id), [B], 'never sent: still queued');
     s = v.queueSave(s, { id: B, vaultId: VID, blob: 'DDDD', keyRev: 1, baseRev: 0 });
     s = v.mergePage(s, page([], [vaultJson('Other0000000000000000x')]), 4);
     assert.equal(s.items.size, 0, 'a vault missing from the list is gone with its entries');

@@ -77,6 +77,8 @@ const { clearOldCopies } = require('./notes-old-copies');
 const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 const { accountJob, accountChanged, sharedCheck, ownerOf, storedOwner, whose, whyUnsure } = require('../utils/account-job');
+const Kind = require('../utils/answer-kind');
+const { sure } = require('../utils/steady-store');
 
 const { MessengerError: NotesError } = MessengerApi;
 const NV = NotesVault.crypto;
@@ -94,6 +96,10 @@ const DEFAULT_TIMING = {
 const MAX_PATHS = 20;
 const SHOP_QUEUE_KEY = 'notesShopQueue';
 const EVENT_QUEUE_KEY = 'notesEventQueue';
+const REFUSED_KEY = 'notesRefused';
+const REFUSED_MAX = 500; // of each person
+const WRITTEN = new Set(['list_add', 'list_rename', 'item_add', 'item_edit']);
+const STUCK_AFTER = 3; // so often something was not let through although the server answers
 const EVENT_CALS_KEY = 'notesEventCalendars';
 const OCR_MAX_BYTES = 12 * 1024 * 1024;
 const OCR_MIME_RE = /^image\/(jpeg|png|bmp|gif|tiff)$/;
@@ -106,6 +112,9 @@ const LOCK_TEXTS = Object.freeze({
 });
 
 function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
+
+/** The same entry is the same id, also after a restart. */
+const refusedId = (op) => crypto.createHash('sha256').update(JSON.stringify(op)).digest('hex').slice(0, 32);
 
 class NotesService extends EventEmitter {
   /**
@@ -175,6 +184,8 @@ class NotesService extends EventEmitter {
     this._timer = null;
     this._retry = 0;
     this._checking = null;
+    this._stuck = {};              // 'shop' | 'event' → { id, n }: the first one waiting, and how often it did not get through
+    this._refusedOf = '';          // whose kept entries were told last
     this._questionKey = null;      // what waits for an answer (question())
     this._questionId = null;
     this._questionTold = null;
@@ -298,6 +309,7 @@ class NotesService extends EventEmitter {
     const gone = (reason) => {
       this._retry = 0;
       this._me = null;
+      this._tellRefused();
       this._setState({ state: 'unavailable', reason, version: null, checkedAt: this.now() });
     };
     try {
@@ -309,25 +321,27 @@ class NotesService extends EventEmitter {
         try {
           this._me = await this.api.me();
           this._takeQueues();
+          this._tellRefused();
           this._retry = 0;
           this._setState({ state: 'available', reason: null, version, checkedAt: this.now() });
           this._clearOldCopies().catch(() => {});
           // events made without a connection go out as soon as the plugin answers again
           if (this._offers('calendarEvents') && this._eventQueue().length) this._eventFlush().then((r) => { if (r.sent || r.changed) this.emit('changed', N.changedOf({ what: ['items', 'tasks'] })); }, () => {});
         } catch (err) {
-          if (err && (err.status === 403 || err.status === 404)) gone(err.status === 403 ? 'forbidden' : 'not_found');
+          if (err && err.status === 404) gone('not_found');
+          else if (Kind.isRefusal(err) && err.status === 403) gone('forbidden');
           else throw err;
         }
       }
     } catch (err) {
       if (err && err.code === 'server_changed') throw err;
       if (err && err.status === 404) gone('unsupported');
-      else if (err && err.status === 401) gone('auth');
+      else if (Kind.isRefusal(err)) gone(err.status === 401 ? 'auth' : 'forbidden');
       else if (err && err.code === 'not_configured') gone('not_configured');
       else {
         const keep = this._state.state === 'available';
         this._setState({ ...this._state, state: keep ? 'available' : 'error', reason: (err && err.code) || 'network', checkedAt: this.now() });
-        next = Math.min(this.timing.retryMaxMs, this.timing.retryMinMs * (2 ** this._retry));
+        next = Kind.retryMs(this.timing, this._retry, err);
         this._retry = Math.min(this._retry + 1, 10);
       }
     }
@@ -385,6 +399,7 @@ class NotesService extends EventEmitter {
   async me({ refresh = false } = {}) {
     return this._run(async () => {
       if (refresh || !this._me) this._me = await this.api.me();
+      this._tellRefused();
       return { ok: true, me: this._me, vaultSupported: this.vault.supported() };
     });
   }
@@ -607,7 +622,7 @@ class NotesService extends EventEmitter {
   _ownerFor(key) {
     const now = this._owner();
     if (now) return now;
-    try { const v = this.store.get(key); return v && v.scope === this._scopeNow() ? storedOwner(v.owner) : null; } catch { return null; }
+    try { const v = this.store?.get(key); return v && v.scope === this._scopeNow() ? storedOwner(v.owner) : null; } catch { return null; }
   }
 
   /** What was put aside: [{ owner, shop, events }], each of one person; what nobody knows the person of stays by itself. */
@@ -626,6 +641,7 @@ class NotesService extends EventEmitter {
   /** Another server or token: shopping and events not sent yet are put aside, with their person. */
   _leaveQueues() {
     this._me = null;
+    this._tellRefused();
     this._shopQueue = null;
     this._evQueue = null;
     if (!this.store) return;
@@ -746,6 +762,115 @@ class NotesService extends EventEmitter {
     return this._shopQueue;
   }
 
+  // ── refused: kept until the person decides ───────────────
+
+  /** [{ scope, owner, at, code, shop, events }]: what the server did not take and nobody has sent again or thrown away. */
+  _refusedAll() {
+    let v = null;
+    try { v = this.store ? this.store.get(REFUSED_KEY) : this._refusedHere; } catch { v = null; }
+    return (Array.isArray(v) ? v : []).filter((g) => g && typeof g === 'object').map((g) => ({
+      scope: typeof g.scope === 'string' ? g.scope : '', owner: storedOwner(g.owner), at: Number(g.at) || 0, code: typeof g.code === 'string' ? g.code : 'failed',
+      shop: Shop.storedQueue({ scope: '', ops: g.shop }, ''), events: Ev.storedQueue({ scope: '', ops: g.events }, ''),
+    })).filter((g) => g.shop.length || g.events.length);
+  }
+
+  /** `must`: only what is certainly stored may leave its queue. */
+  _saveRefused(all, { must = false } = {}) {
+    this._refusedHere = all;
+    try { (must ? sure(this.store) : this.store)?.set(REFUSED_KEY, all); } catch (err) { this.log.warn(`Notizen: what was refused is not stored: ${err.message}`); return false; }
+    return true;
+  }
+
+  /** Those of the person of now. While nobody is known (no connection yet) nothing is shown, sent or thrown away. */
+  _refusedMine(g) {
+    const now = this._owner();
+    return !!now && (g.owner ? whose(g.owner, now) === 'same' : g.scope === this._scopeNow());
+  }
+
+  /** Another person, or known at last: 'refused' tells what is theirs. */
+  _tellRefused() {
+    const now = this._owner();
+    const key = now ? JSON.stringify([now.server, now.installation, now.user, now.name]) : '';
+    if (key === this._refusedOf) return;
+    this._refusedOf = key;
+    if (this._refusedAll().length) this.emit('refused', this.refused());
+  }
+
+  /** → is it kept? Then it may leave its queue. */
+  _keepRefused({ shop = [], events = [], code }) {
+    const all = this._refusedAll();
+    const owner = this._ownerFor(shop.length ? SHOP_QUEUE_KEY : EVENT_QUEUE_KEY);
+    const same = all.filter((g) => (owner && g.owner ? whose(g.owner, owner) === 'same' : !owner && !g.owner && g.scope === this._scopeNow()));
+    if (same.reduce((n, g) => n + g.shop.length + g.events.length, 0) + shop.length + events.length > REFUSED_MAX) return false;
+    if (!this._saveRefused([...all, { scope: this._scopeNow(), owner, at: this.now(), code, shop, events }], { must: true })) return false;
+    this.emit('refused', this.refused());
+    return true;
+  }
+
+  /**
+   * Operations of one batch the server took none of: [{ op, code }]. Gone already and nothing written in them (a tick, a
+   * deletion): there is nothing to keep. → those there was no room for
+   */
+  _keepRejected(rejected) {
+    const runs = [];
+    for (const { op, code } of rejected) {
+      if (code === 'not_found' && !WRITTEN.has(op.op)) continue;
+      const last = runs[runs.length - 1];
+      if (last && last.code === code) last.shop.push(op); else runs.push({ code, shop: [op] });
+    }
+    return runs.filter((r) => !this._keepRefused(r)).flatMap((r) => r.shop);
+  }
+
+  /**
+   * The first one waiting (`id`) was not let through (401 / 403): does the server answer otherwise, and was it so before?
+   * Then it is about this entry, and waiting does not help.
+   */
+  async _isStuck(what, id) {
+    const scope = this._scopeNow();
+    try { await this.api.me(); } catch { return false; }
+    if (scope !== this._scopeNow()) return false;
+    const before = this._stuck[what];
+    const n = before && before.id === id ? before.n + 1 : 1;
+    this._stuck[what] = { id, n };
+    return n >= STUCK_AFTER;
+  }
+
+  /** What the server did not take → { count, shop: [{ id, op, code, at }], events: [{ id, op, code, at }] }; id: for discardRefused() */
+  refused() {
+    const mine = this._refusedAll().filter((g) => this._refusedMine(g));
+    const of = (name) => mine.flatMap((g) => g[name].map((op) => ({ id: refusedId(op), op, code: g.code, at: g.at })));
+    const [shop, events] = [of('shop'), of('events')];
+    return { count: shop.length + events.length, shop, events };
+  }
+
+  /** „Erneut senden“: all of it goes to the end of its queue, and out as soon as the server answers → refused() afterwards */
+  async retryRefused() {
+    return this._run(async () => {
+      const all = this._refusedAll();
+      const mine = all.filter((g) => this._refusedMine(g));
+      const [shop, events] = [mine.flatMap((g) => g.shop), mine.flatMap((g) => g.events)];
+      if (this._queue().length + shop.length > Shop.QUEUE_MAX || this._eventQueue().length + events.length > Ev.QUEUE_MAX) throw new NotesError('too many changes are waiting', { code: 'too_many' });
+      this._queue().push(...shop);
+      this._eventQueue().push(...events);
+      this._saveQueue();
+      this._saveEventQueue();
+      this._saveRefused(all.filter((g) => !mine.includes(g)));
+      if (shop.length) await this._shopFlush();
+      if (events.length && this._offers('calendarEvents')) await this._eventFlush();
+      const left = this.refused();
+      this.emit('refused', left);
+      return { ok: true, ...left };
+    });
+  }
+
+  /** „Verwerfen“, only ever by the person: one entry (`id`, as refused() says), or all of theirs */
+  discardRefused(id = null) {
+    const rest = (ops) => (id === null ? [] : ops.filter((op) => refusedId(op) !== id));
+    this._saveRefused(this._refusedAll().map((g) => (this._refusedMine(g) ? { ...g, shop: rest(g.shop), events: rest(g.events) } : g)).filter((g) => g.shop.length || g.events.length));
+    this.emit('refused', this.refused());
+    return { ok: true, ...this.refused() };
+  }
+
   /** Changes that wait for the server. */
   unsent() { return this._queue().length + this._eventQueue().length + this._left().reduce((n, g) => n + g.shop.length + g.events.length, 0); }
 
@@ -760,7 +885,8 @@ class NotesService extends EventEmitter {
 
   /**
    * Sends the queue in order, 200 operations a call. A network error keeps it (sent again unchanged later — the ids
-   * are the device's, nothing is made twice); what the server refuses is dropped and never sent again.
+   * are the device's, nothing is made twice); what the server refuses is not sent again by itself and
+   * kept (refused()).
    * @returns {Promise<{ applied, rejected: [{ op, id, listId, code }], completed, offline, dropped }>}
    */
   _shopFlush() {
@@ -777,26 +903,41 @@ class NotesService extends EventEmitter {
     // another server or person since the last call: nothing of the old one goes out (the next call starts anew)
     if (scope !== this._scope) return out;
     const queue = this._queue();
+    let size = N.SHOP_OPS_MAX; // smaller while the one that does not get through is looked for
     while (queue.length) {
-      const batch = queue.slice(0, N.SHOP_OPS_MAX);
+      const batch = queue.slice(0, size);
       let r = null;
       try {
         r = await this.api.shoppingOps(batch);
       } catch (err) {
         const e = MessengerApi.toMessengerError(err);
         if (scope !== this._scopeNow()) break;
-        // the server cannot be reached, is busy or wants a new sign-in: the batch stays as it is
-        if (!e.status || e.status >= 500 || e.status === 401 || e.status === 429) { out.offline = true; break; }
-        // refused as a whole (an older plugin, a broken batch): never sent again
+        const first = batch[0];
+        if (size < N.SHOP_OPS_MAX ? e.blocked : (e.blocked || e.status === 401 || e.status === 403) && await this._isStuck('shop', `${first.op} ${first.id || first.listId}`)) {
+          if (scope !== this._scopeNow()) break;
+          // something before the server does not let one of them through: halved until it is found, one in each run
+          if (e.blocked && batch.length > 1) { size = Math.ceil(batch.length / 2); continue; }
+          if (e.blocked) size = N.SHOP_OPS_MAX;
+        } else if (!e.status || e.status >= 500 || [401, 403, 408, 429].includes(e.status)) {
+          // the server cannot be reached, is busy, or refuses the person or the device: the batch stays as it is
+          out.offline = true;
+          break;
+        }
+        if (scope !== this._scopeNow()) break;
+        // refused as a whole (an older plugin, a broken batch): not sent again by itself, and the person decides
+        const code = e.blocked ? 'blocked' : N.errorCode(e);
+        if (!this._keepRefused({ shop: batch, code })) { out.offline = true; break; }
         queue.splice(0, batch.length);
         this._saveQueue();
         out.dropped = true;
-        for (const op of batch) out.rejected.push({ op: op.op, id: op.id || null, listId: op.listId || null, code: N.errorCode(e) });
+        for (const op of batch) out.rejected.push({ op: op.op, id: op.id || null, listId: op.listId || null, code });
         this._shop.loaded = false;
         continue;
       }
       if (scope !== this._scopeNow()) break;
-      queue.splice(0, batch.length);
+      // kept before they leave the queue; without room they stay in it
+      const stay = this._keepRejected(r.rejected.filter((x) => batch[x.index]).map((x) => ({ op: batch[x.index], code: x.code })));
+      queue.splice(0, batch.length, ...stay);
       this._saveQueue();
       Shop.confirm(this._shop, batch, r.rejected, this._shopCtx());
       out.applied += r.applied;
@@ -805,6 +946,7 @@ class NotesService extends EventEmitter {
       out.completed.push(...r.completed);
       // the device guessed what the server then refused: the next answer is taken whole
       if (r.rejected.length) this._shop.loaded = false;
+      if (stay.length) { out.offline = true; break; }
     }
     return out;
   }
@@ -973,7 +1115,12 @@ class NotesService extends EventEmitter {
         const made = sent.made.find((m) => m.clientId === op.clientId);
         if (!still && made) return { ok: true, event: made.event, items: made.items, queued: false, clientId: op.clientId };
         const gone = sent.dropped.find((d) => d.clientId === op.clientId);
-        if (!still && gone) throw new NotesError('the event was refused', { code: gone.code, status: gone.status, body: gone.body });
+        if (!still && gone) {
+          // the person has it before them in the form: it is not kept a second time
+          this._saveRefused(this._refusedAll().map((g) => ({ ...g, events: g.events.filter((x) => x.clientId !== op.clientId) })).filter((g) => g.shop.length || g.events.length));
+          this.emit('refused', this.refused());
+          throw new NotesError('the event was refused', { code: gone.code, status: gone.status, body: gone.body });
+        }
         if (still) return op;
         // no event possible for good while it waited: it was made a task (or went another way) — it is no longer waiting
         return { ok: true, event: null, items: [], queued: false, clientId: op.clientId, converted: true };
@@ -1053,7 +1200,7 @@ class NotesService extends EventEmitter {
    * Sends the waiting events in order. No answer (no network, 5xx but 503, 429): the rest stays as it is. Every 200
    * takes the entry out at once (also `replayed`). A refusal (utils/notes-events.js refused): 503 with a reason that
    * passes keeps it, a gone calendar sends it once more without it, no event possible for good makes it a task, 400 and
-   * the rest drop it.
+   * the rest take it out of the queue; it is kept (refused()).
    * @returns {Promise<{ sent, changed, made: [{ clientId, event, items }], dropped: [{ clientId, code, status, body }], asTask }>}
    */
   _eventFlush() {
@@ -1091,9 +1238,11 @@ class NotesService extends EventEmitter {
       } catch (err) {
         const e = MessengerApi.toMessengerError(err);
         if (scope !== this._scopeNow()) break;
-        const next = Ev.refused(op, e, () => crypto.randomUUID());
-        if (next === 'keep') break;
+        let next = Ev.refused(op, e, () => crypto.randomUUID());
+        if (next === 'keep' && (e.blocked || e.status === 401) && await this._isStuck('event', op.clientId)) next = 'drop';
+        if (next === 'keep' || scope !== this._scopeNow()) break;
         if (next === 'drop') {
+          if (!this._keepRefused({ events: [op], code: e.blocked ? 'blocked' : N.errorCode(e) })) break;
           q.shift();
           out.dropped.push({ clientId: op.clientId, code: N.errorCode(e), status: e.status || null, body: e.body || null });
           this.log.info(`Notizen: a waiting event was refused (${N.errorCode(e)})`);
@@ -1601,7 +1750,10 @@ class NotesService extends EventEmitter {
     });
   }
 
-  async vaultRotate(vaultId) { return this._run(async () => ({ ok: true, ...(await this.vault.rotate(vaultId)) })); }
+  async vaultRotate(vaultId, opts = {}) { return this._run(async () => ({ ok: true, ...(await this.vault.rotate(vaultId, opts)) })); }
+  /** A new key this PC cannot place → { ok, check, keyVersion, code }; `code` confirms it. */
+  async vaultKeyCheck(vaultId) { return this._run(async () => ({ ok: true, ...this.vault.keyCheck(vaultId) })); }
+  async vaultConfirmKey(vaultId, code, opts = {}) { return this._run(async () => ({ ok: true, ...this.vault.confirmKey(vaultId, code, opts) })); }
 
   // ── Microsoft To Do ──────────────────────────────────────
 

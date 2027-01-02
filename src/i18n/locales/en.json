@@ -325,6 +325,7 @@
       "push_disabled": "Notifications are switched off on the server. Retrying hourly.",
       "direct_not_allowed": "The server only allows push through the tunnel. Connects once the VPN is up.",
       "auth": "The server refused access. Please set up the server again.",
+      "blocked": "Something between this PC and the server does not allow the connection right now. Retrying later.",
       "rate_limited": "Too many connection attempts. Retrying in 15 minutes.",
       "too_many_streams": "The server is busy. Retrying shortly.",
       "insecure_url": "Push needs an HTTPS server address.",
@@ -2752,6 +2753,7 @@
   "vault": {
     "personalName": "Personal",
     "conflictSuffix": "(conflict)",
+    "lostName": "Recovered vault",
     "backupFileFilter": "Backup codes (text, PDF)",
     "backupFileAll": "All files",
     "keysFileFilter": "Keys (*.jks;*.keystore;*.p12;*.pfx;*.key;*.pub;*.pem;*.ppk)",
