@@ -1471,6 +1471,7 @@ class NotesService extends EventEmitter {
       const n = await this._plain(cur0);
       if (n.locked) throw new NotesError('vault is locked', { code: 'vault_locked' });
       const body = {};
+      if (patch.rev !== undefined) body.rev = patch.rev; // (a note changed elsewhere meanwhile: conflict, as with a plain one)
       if (patch.pinned !== undefined) body.pinned = patch.pinned;
       if (patch.color !== undefined) body.color = patch.color;
       const title = patch.title !== undefined ? patch.title : n.title;
