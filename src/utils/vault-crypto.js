@@ -289,11 +289,21 @@ function keysFrom(account, userKey) {
   return { userKey, publicKey, secretKey };
 }
 
-/** GET account's `account` + the master password → keys, or VaultCryptoError 'decrypt' (wrong password). */
+/**
+ * What the master key or the recovery key opened: the user key — or only zeros, sealed once by a device that had lost it
+ * (an error `code`). Nobody without the password or the recovery key can make such a package, so it is no word of the
+ * server's — other than for a trusted person's access (openEmergency): that is sealed to a public key, anybody can.
+ */
+function notEmpty(userKey, code) {
+  if (userKey.length === KEY_BYTES && sodium.is_zero(userKey)) throw new VaultCryptoError(code);
+  return userKey;
+}
+
+/** GET account's `account` + the master password → keys, or VaultCryptoError 'decrypt' (wrong password), 'user_key_damaged'. */
 function unlock(account, password) {
   const mk = masterKey(password, account.kdf);
   try {
-    return keysFrom(account, unwrap(mk, account.userKeyPw, AD.userKeyPw));
+    return keysFrom(account, notEmpty(unwrap(mk, account.userKeyPw, AD.userKeyPw), 'user_key_damaged'));
   } finally {
     sodium.memzero(mk);
   }
@@ -303,9 +313,19 @@ function unlock(account, password) {
 function unlockWithRecovery(account, recoveryText) {
   const rk = parseRecoveryKey(recoveryText);
   try {
-    return keysFrom(account, unwrap(rk, account.userKeyRk, AD.userKeyRk));
+    return keysFrom(account, notEmpty(unwrap(rk, account.userKeyRk, AD.userKeyRk), 'recovery_key_damaged'));
   } finally {
     sodium.memzero(rk);
+  }
+}
+
+/** Whether `userKey` is this account's: it opens the private key, and that one belongs to the public key. */
+function isUserKey(account, userKey) {
+  try {
+    wipe(keysFrom(account, Uint8Array.from(liveKey(userKey))));
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -329,6 +349,26 @@ function recover(account, keys, newPassword, opts = {}) {
   const recoveryKey = formatRecoveryKey(rk);
   sodium.memzero(rk);
   return { body, recoveryKey };
+}
+
+/** A recovery key to show, before anything is sealed with it → { key (wipe it), recoveryKey (the text) }. */
+function newRecoveryKey() {
+  const key = sodium.randombytes_buf(KEY_BYTES);
+  return { key, recoveryKey: formatRecoveryKey(key) };
+}
+
+/**
+ * PUT account body for another recovery key (`made`: newRecoveryKey()): the password's package goes back as it is. The new
+ * package is opened once with the text the person has, before anything is sent. Made once (`made.userKeyRk`): a second try sends the
+ * same one, so that what the server has can be compared with it.
+ */
+function changeRecovery(account, keys, made, opts = {}) {
+  const userKeyRk = made.userKeyRk || wrapUserKey(made.key, keys.userKey, AD.userKeyRk, opts.rkNonce);
+  const back = unlockWithRecovery({ ...account, userKeyRk }, made.recoveryKey);
+  const ok = sodium.memcmp(back.userKey, keys.userKey);
+  wipe(back);
+  if (!ok) throw new VaultCryptoError('invalid', 'recovery key');
+  return { rev: account.rev, kdf: account.kdf, userKeyPw: account.userKeyPw, userKeyRk };
 }
 
 // ── vaults ──────────────────────────────────────────────────
@@ -410,7 +450,7 @@ const sealForEmergency = (keys, granteePublicKey) => b64(seal(keys.userKey, gran
 
 /** GET emergency/<id>/access + the trusted person's keys → the grantor's keys (read their vaults with vaultKeys). */
 function openEmergency(access, myKeys) {
-  const userKey = openSealed(access.sealedKey, myKeys.publicKey, myKeys.secretKey);
+  const userKey = notEmpty(openSealed(access.sealedKey, myKeys.publicKey, myKeys.secretKey), 'access_damaged');
   return keysFrom({ publicKey: access.grantor.publicKey, privateKeyEnc: access.grantor.privateKeyEnc }, userKey);
 }
 
@@ -453,7 +493,7 @@ module.exports = {
   exportSeal, exportOpen,
   b64, unb64, newId, wrap, unwrap, seal, openSealed, sealNext, follows,
   newKdf, masterKey, formatRecoveryKey, parseRecoveryKey,
-  createAccount, keysFrom, unlock, unlockWithRecovery, changePassword, recover,
+  createAccount, keysFrom, isUserKey, unlock, unlockWithRecovery, changePassword, recover, newRecoveryKey, changeRecovery,
   newVaultKey, sealKey, vaultKeys, encryptName, decryptName, safetyNumber,
   encryptItem, encryptItemBytes, decryptItem,
   sealForEmergency, openEmergency, wipe,

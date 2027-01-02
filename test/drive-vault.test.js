@@ -210,6 +210,35 @@ describe('DriveService: vault folders', () => {
     assert.ok(reallyMarked(o.path));
   });
 
+  it('locked at any request while a vault is made: it is made, its recovery key comes, it stays closed', async () => {
+    for (const k of ['areas', 'node', 'createVault']) {
+      const { srv, svc } = await setup();
+      const real = svc.api[k];
+      svc.api[k] = async (...x) => { const r = await real.apply(svc.api, x); svc.vault.forget(); return r; };
+      const made = await svc.vaultCreate(1, 'Steuer 2025');
+      assert.ok(made.recoveryKey, k);
+      assert.ok(srv.state.nodes.get(made.node.id), k);
+      assert.equal(svc.vault.isOpen(made.vault.id), false, k);
+    }
+  });
+
+  it('locked at any request while a vault is opened with the recovery key: approved, but it stays closed', async () => {
+    const first = await setup();
+    const made = await first.svc.vaultCreate(1, 'Steuer 2025');
+    first.svc.vault.forget();
+    for (const k of ['has', 'vaultRecovery', 'askVault', 'approveVaultDevice']) {
+      const owner = k === 'has' ? first.svc : first.svc.api;
+      const name = k === 'has' ? '_feature' : k;
+      const real = owner[name];
+      let hit = 0;
+      owner[name] = async (...x) => { const r = await real.apply(owner, x); hit++; first.svc.vault.forget(); return r; };
+      await first.svc.vaultRecover(made.vault.id, made.recoveryKey).catch((e) => assert.equal(e.code, 'vault_locked', k));
+      owner[name] = real;
+      if (hit) assert.equal(first.svc.vault.isOpen(made.vault.id), false, k);
+      first.svc.vault.forget();
+    }
+  });
+
   it('make a vault, list it with its name, upload only ciphertext, open it decrypted, rename, new folder', async () => {
     const { srv, svc, store, tmp, opened } = await setup();
     const made = await svc.vaultCreate(1, 'Steuer 2025');

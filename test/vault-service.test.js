@@ -638,6 +638,43 @@ describe('VaultService: shared vaults and key changes', () => {
       assert.equal(fs.existsSync(file), false);
     });
 
+    it('another program holds the copy while the login changes and comes back: every unsent change is still there', async (tt) => {
+      const srv = vaultServer();
+      const a = device(srv, 2, 'pc', { timing: { writeRetryMs: [1], writeAgainMs: 20 } });
+      await setUp(a);
+      await a.sync();
+      await a.flush();
+      const first = a.api;
+      const other = srv.transport(3, 'pc');
+      other.scope = () => 'another login';
+      const real = fs.promises.rename;
+      let held = 1000;
+      tt.mock.method(fs.promises, 'rename', (x, to) => (held-- > 0 && /vault-[0-9a-f]+\.json$/.test(String(to)) ? Promise.reject(Object.assign(new Error('held'), { code: 'EPERM' })) : real.call(fs.promises, x, to)));
+      srv.offline = true;
+      await a.save({ vaultId: personal(a), data: login('Wartet') });
+      const file = a._stateFile(a._owner);
+      await a.flush();
+      // the other login writes its own copy
+      a.api = other;
+      srv.offline = false;
+      await setUp(a);
+      srv.offline = true;
+      await a.save({ vaultId: personal(a), data: login('Anderer') });
+      await a.flush();
+      // back again, the file still held: what waits is newer than the file
+      a.api = first;
+      await a.check().catch(() => {});
+      await a.unlock({ password: PW });
+      assert.ok((await titles(a)).includes('Wartet'));
+      assert.ok(!(await titles(a)).includes('Anderer'));
+      held = 0;
+      const unsent = (f) => JSON.parse(fs.readFileSync(f, 'utf8')).outbox.length;
+      const files = () => fs.readdirSync(a.dir).filter((f) => /^vault-[0-9a-f]+\.json$/.test(f)).map((f) => path.join(a.dir, f));
+      for (let i = 0; i < 100 && !(files().length === 2 && files().every((f) => unsent(f) === 1)); i++) await new Promise((r) => { setTimeout(r, 5); });
+      assert.deepEqual(files().map(unsent), [1, 1]);
+      assert.ok(files().includes(file));
+    });
+
     it('a newly shared vault, the connection cut at any request, also with a restart: its older entries come later', async () => {
       for (const restart of [false, true]) {
         for (let n = 0; n < 5; n++) {
@@ -954,6 +991,81 @@ describe('VaultService: account', () => {
     assert.ok(!fs.readdirSync(a.dir).some((f) => f.startsWith('remember-')));
     const none = device(srv, 2, 'other', { protect: null });
     assert.equal(none.status().rememberAvailable, false);
+  });
+
+  it('remember unlock: its file held by another program for a moment is waited for; for long it stays turned on', async (tt) => {
+    const srv = vaultServer();
+    const xor = (b) => Buffer.from(Buffer.from(b).map((x) => x ^ 0x5a));
+    const a = device(srv, 2, 'pc', { protect: { available: () => true, encrypt: xor, decrypt: xor }, timing: { loadRetryMs: [1, 1] } });
+    await setUp(a);
+    await a.setSettings({ remember: true });
+    a.lock();
+    const real = fs.promises.readFile;
+    let held = 1000;
+    tt.mock.method(fs.promises, 'readFile', (f, ...x) => (/remember-/.test(String(f)) && held-- > 0
+      ? Promise.reject(Object.assign(new Error('busy'), { code: 'EBUSY' })) : real.call(fs.promises, f, ...x)));
+    await assert.rejects(a.unlockRemembered(), code('copy_held'));
+    assert.equal(a.status().remember, true);
+    assert.ok(fs.readdirSync(a.dir).some((f) => f.startsWith('remember-')));
+    held = 2;
+    await a.unlockRemembered();
+    assert.equal(a.status().unlocked, true);
+  });
+
+  it('remember unlock, its file waited for: locked or another login meanwhile, it stays closed and turned on', async (tt) => {
+    const srv = vaultServer();
+    const xor = (b) => Buffer.from(Buffer.from(b).map((x) => x ^ 0x5a));
+    const s = device(srv, 2, 'pc', { protect: { available: () => true, encrypt: xor, decrypt: xor }, timing: { loadRetryMs: [20, 20, 20, 20] } });
+    await setUp(s);
+    await s.setSettings({ remember: true });
+    const a = s.api;
+    s.api = srv.transport(3, 'pc');
+    s.api.scope = () => 'another login';
+    await s.resetForNewServer();
+    await setUp(s);
+    const b = s.api;
+    const pwOfB = srv.accounts.get(3).userKeyPw;
+    s.api = a;
+    await s.resetForNewServer();
+    await s._ensureLoaded();
+    const real = fs.promises.readFile;
+    let held = true;
+    tt.mock.method(fs.promises, 'readFile', (f, ...x) => (held && /remember-/.test(String(f)) ? Promise.reject(Object.assign(new Error('busy'), { code: 'EBUSY' })) : real.call(fs.promises, f, ...x)));
+    const pause = (ms) => new Promise((r) => { setTimeout(r, ms); });
+    // locked
+    let run = assert.rejects(s.unlockRemembered(), code('locked'));
+    await pause(5);
+    s.lock();
+    held = false;
+    await run;
+    assert.deepEqual([s.status().unlocked, s.status().remember], [false, true]);
+    // another login
+    held = true;
+    run = assert.rejects(s.unlockRemembered(), code('locked'));
+    await pause(5);
+    s.api = b;
+    await s.resetForNewServer();
+    await s._ensureLoaded();
+    held = false;
+    await run;
+    assert.equal(s.status().unlocked, false);
+    // and a key that is not this account's is never sealed into it
+    await s.unlock({ password: PW });
+    s._keys.userKey.fill(7);
+    await assert.rejects(s.changePassword({ current: PW, password: PW2 }), code('key_mismatch'));
+    assert.equal(srv.accounts.get(3).userKeyPw, pwOfB);
+  });
+
+  it('a new password, locked while the account is asked for: nothing is changed', async () => {
+    const srv = vaultServer();
+    const a = device(srv, 2, 'pc');
+    await setUp(a);
+    const before = srv.accounts.get(2).userKeyPw;
+    const req = a._req;
+    a._req = async (...z) => { const r = await req.apply(a, z); if (z[0] === 'GET' && z[1] === 'account') { a.lock(); await a.unlock({ password: PW }); } return r; };
+    await assert.rejects(a.changePassword({ current: PW, password: PW2 }), code('locked'));
+    a._req = req;
+    assert.equal(srv.accounts.get(2).userKeyPw, before);
   });
 
   it('delete account: the copy and the remembered key go', async () => {
