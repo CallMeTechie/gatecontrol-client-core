@@ -23,7 +23,7 @@ const { promisify } = require('util');
 const fs = require('fs');
 const path = require('path');
 
-const { systemExe } = require('../utils/windows-paths');
+const { systemExe, programFolders } = require('../utils/windows-paths');
 
 const execFileAsync = promisify(execFile);
 
@@ -139,6 +139,17 @@ async function isOtherEditionPresent(id, deps) {
   return false;
 }
 
+/** Der Notausgang aus dem Kill-Switch, den die App einer Edition anlegt (block-exit.js der Apps, internet-freigeben.ps1) */
+function killSwitchExit(id) {
+  const [programs] = programFolders();
+  return programs ? path.join(programs, `GateControl ${getEdition(id).name} Notausgang`, 'internet-freigeben.ps1') : null;
+}
+
+/** Hat eine andere Edition einen Notausgang da? Im Zweifel nicht. */
+function otherEditionHasExit(id, { exists = fs.existsSync } = {}) {
+  return otherEditions(id).some((e) => { const file = killSwitchExit(e.id); return !!file && exists(file); });
+}
+
 module.exports = {
   EDITIONS,
   LEGACY_KILLSWITCH_RULE_PREFIX,
@@ -150,4 +161,6 @@ module.exports = {
   gatedropRuleName,
   isEditionPresent,
   isOtherEditionPresent,
+  killSwitchExit,
+  otherEditionHasExit,
 };
