@@ -113,6 +113,10 @@ const LOCK_TEXTS = Object.freeze({
 
 function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
 
+/** Which access a kept entry is of: never the scope itself, it holds the key of the access. What an earlier version stored becomes this. */
+const MARK_RE = /^[0-9a-f]{64}$/;
+const markOf = (scope) => (typeof scope !== 'string' || !scope ? '' : MARK_RE.test(scope) ? scope : crypto.createHash('sha256').update(scope).digest('hex'));
+
 /** The same entry is the same id, also after a restart. */
 const refusedId = (op) => crypto.createHash('sha256').update(JSON.stringify(op)).digest('hex').slice(0, 32);
 
@@ -208,6 +212,7 @@ class NotesService extends EventEmitter {
     if (this._started) return;
     this._started = true;
     this.vaultCopies.removeAll(); // what an earlier run left
+    this._hideScopes();
     this.vaultLock.start();
     const pc = this.pushClient;
     if (pc && typeof pc.on === 'function') {
@@ -630,7 +635,7 @@ class NotesService extends EventEmitter {
     let v = null;
     try { v = this.store ? this.store.get(LEFT_KEY) : null; } catch { v = null; }
     return (Array.isArray(v) ? v : []).filter((g) => g && typeof g === 'object').map((g) => ({
-      scope: typeof g.scope === 'string' ? g.scope : '', owner: storedOwner(g.owner), shop: Shop.storedQueue({ scope: '', ops: g.shop }, ''), events: Ev.storedQueue({ scope: '', ops: g.events }, ''),
+      scope: markOf(g.scope), owner: storedOwner(g.owner), shop: Shop.storedQueue({ scope: '', ops: g.shop }, ''), events: Ev.storedQueue({ scope: '', ops: g.events }, ''),
     })).filter((g) => g.shop.length || g.events.length);
   }
 
@@ -661,7 +666,7 @@ class NotesService extends EventEmitter {
       }
       try { this.store.set(key, { scope, owner: null, ops: [] }); } catch { /* it is looked at again */ }
     }
-    left.push(...fresh);
+    left.push(...fresh.map((g) => ({ ...g, scope: markOf(g.scope) })));
     if (fresh.length) this._saveLeft(left);
     while (left.length > LEFT_MAX) { this._dropLeft(left.shift()); this._saveLeft(left); }
     this._tellQuestion(); // nobody is known yet: a question of before is not open any more
@@ -769,7 +774,7 @@ class NotesService extends EventEmitter {
     let v = null;
     try { v = this.store ? this.store.get(REFUSED_KEY) : this._refusedHere; } catch { v = null; }
     return (Array.isArray(v) ? v : []).filter((g) => g && typeof g === 'object').map((g) => ({
-      scope: typeof g.scope === 'string' ? g.scope : '', owner: storedOwner(g.owner), at: Number(g.at) || 0, code: typeof g.code === 'string' ? g.code : 'failed',
+      scope: markOf(g.scope), owner: storedOwner(g.owner), at: Number(g.at) || 0, code: typeof g.code === 'string' ? g.code : 'failed',
       shop: Shop.storedQueue({ scope: '', ops: g.shop }, ''), events: Ev.storedQueue({ scope: '', ops: g.events }, ''),
     })).filter((g) => g.shop.length || g.events.length);
   }
@@ -781,10 +786,17 @@ class NotesService extends EventEmitter {
     return true;
   }
 
+  /** Entries of a version that stored the scope itself: without it from now on. */
+  _hideScopes() {
+    let v = null;
+    try { v = this.store ? this.store.get(REFUSED_KEY) : null; } catch { v = null; }
+    if (Array.isArray(v) && v.some((g) => g && g.scope && !MARK_RE.test(g.scope))) this._saveRefused(this._refusedAll());
+  }
+
   /** Those of the person of now. While nobody is known (no connection yet) nothing is shown, sent or thrown away. */
   _refusedMine(g) {
     const now = this._owner();
-    return !!now && (g.owner ? whose(g.owner, now) === 'same' : g.scope === this._scopeNow());
+    return !!now && (g.owner ? whose(g.owner, now) === 'same' : g.scope === markOf(this._scopeNow()));
   }
 
   /** Another person, or known at last: 'refused' tells what is theirs. */
@@ -800,9 +812,9 @@ class NotesService extends EventEmitter {
   _keepRefused({ shop = [], events = [], code }) {
     const all = this._refusedAll();
     const owner = this._ownerFor(shop.length ? SHOP_QUEUE_KEY : EVENT_QUEUE_KEY);
-    const same = all.filter((g) => (owner && g.owner ? whose(g.owner, owner) === 'same' : !owner && !g.owner && g.scope === this._scopeNow()));
+    const same = all.filter((g) => (owner && g.owner ? whose(g.owner, owner) === 'same' : !owner && !g.owner && g.scope === markOf(this._scopeNow())));
     if (same.reduce((n, g) => n + g.shop.length + g.events.length, 0) + shop.length + events.length > REFUSED_MAX) return false;
-    if (!this._saveRefused([...all, { scope: this._scopeNow(), owner, at: this.now(), code, shop, events }], { must: true })) return false;
+    if (!this._saveRefused([...all, { scope: markOf(this._scopeNow()), owner, at: this.now(), code, shop, events }], { must: true })) return false;
     this.emit('refused', this.refused());
     return true;
   }
@@ -893,7 +905,7 @@ class NotesService extends EventEmitter {
       return;
     }
     const left = this._left();
-    const mine = left.filter((g) => g.scope === scope && g[name].length).pop(); // the last one put aside from this access
+    const mine = left.filter((g) => g.scope === markOf(scope) && g[name].length).pop(); // the last one put aside from this access
     if (!mine) return;
     mine[name] = rest(mine[name]);
     this._saveLeft(left.filter((g) => g.shop.length || g.events.length));

@@ -196,6 +196,24 @@ describe('Notizen & Aufgaben', () => {
     }
   });
 
+  it('the key of an access stands in nothing that is kept, also not in what an earlier version has kept', async () => {
+    const { svc, apiClient } = await setup();
+    const op = { op: 'item_check', id: 'item-00001', checked: true };
+    const scope = svc._scopeNow();
+    assert.ok(scope.includes('gc_token'));
+    svc._queue().push(op);
+    svc._saveQueue();
+    svc._keepRefused({ shop: [op], code: 'invalid' });
+    svc.store.set('notesRefused', svc.store.get('notesRefused').map((g) => ({ ...g, scope, owner: null })));
+    svc.stop();
+    svc.start();
+    assert.equal(svc.refused().count, 1, 'still of this access');
+    apiClient.apiKey = 'gc_other';
+    svc._ensureScope();
+    assert.equal(svc._left().length, 1);
+    for (const key of ['notesRefused', 'notesLeftQueues']) assert.ok(svc.store.get(key).length === 1 && !JSON.stringify(svc.store.get(key)).includes('gc_token'), key);
+  });
+
   it('… but what it refused, and what came after, still waits with that account', async () => {
     const { srv, svc, apiClient } = await setup();
     const id = '6f1c2a90-1111-4c1d-9a00-000000000001';
