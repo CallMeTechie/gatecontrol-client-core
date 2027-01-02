@@ -2109,6 +2109,7 @@
       "failed": "DNS-Schutz: {{error}}"
     },
     "home": {
+      "filter": "VPN nicht verbunden: Auf diesem PC gilt zu Hause der Filter im Heimnetz.",
       "need": "Zu Hause kannst du Seiten erst erlauben, wenn dieser PC dir zugeordnet ist. Das macht einmalig ein Administrator.",
       "this_pc": "Dieser PC",
       "not_yours": "Noch nicht dir zugeordnet",
