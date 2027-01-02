@@ -668,11 +668,13 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
         return json(res, 200, { draft: draftOut(d) });
       }
       if (req.method === 'POST' && seg[2] === 'send') {
+        if (state.features.includes('drafts') && [...state.outbox.values()].some((o) => o.draftId === d.id)) return err(res, 409, 'not_waiting');
         const acc = state.accounts.find((x) => x.id === d.accountId);
         if (acc && (acc.provider === 'm365' || acc.provider === 'outlook') && d.attachments.some((a) => a.device)) return err(res, 409, 'attachments_unsupported');
         const id = ++nextId;
         const at = Date.now();
         state.outbox.set(id, { id, draftId: d.id, accountId: d.accountId, subject: d.subject, sendAt: body.sendAt || at + 10000, state: 'waiting' });
+        if (state.loseSendAnswer) { state.loseSendAnswer = false; req.socket.destroy(); return undefined; }
         return json(res, 200, { outboxId: id, undoUntil: at + 10000, sendAt: body.sendAt || at + 10000 });
       }
     }
