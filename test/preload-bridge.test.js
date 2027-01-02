@@ -96,7 +96,7 @@ describe('createBridgeApi', () => {
       'mail:card:ignore', 'mail:card:import', 'mail:card:lookup', 'mail:card:main-phone', 'mail:card:merge', 'mail:card:merge:auto', 'mail:card:merge:undo',
       'mail:card:merges', 'mail:card:photo', 'mail:card:photo:delete',
       'mail:card:photo:set', 'mail:card:preview', 'mail:card:settings', 'mail:card:unmerge', 'mail:card:update', 'mail:cards', 'mail:check', 'mail:contacts', 'mail:discover',
-      'mail:draft:create', 'mail:draft:delete', 'mail:draft:get', 'mail:draft:update', 'mail:drive:save', 'mail:drive:save-all',
+      'mail:draft:create', 'mail:draft:delete', 'mail:draft:get', 'mail:draft:update', 'mail:drafts', 'mail:drive:save', 'mail:drive:save-all',
       'mail:drive:suggest', 'mail:editor', 'mail:event:create', 'mail:event:delete', 'mail:event:get', 'mail:event:respond',
       'mail:event:update', 'mail:events', 'mail:favorites', 'mail:favorites:set', 'mail:filing', 'mail:filing:confirm', 'mail:filing:dismiss', 'mail:flags', 'mail:folders',
       'mail:freebusy', 'mail:freebusy:suggest',

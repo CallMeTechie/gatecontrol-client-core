@@ -253,6 +253,7 @@ class VaultService extends EventEmitter {
 
     this._mutex = Promise.resolve();
     this._emergencyCheck = emergencyCheck;
+    this._shutOf = new WeakMap();    // a waiting change → whether its key opens it (_shut)
     this._damagedPw = null;          // the package a right password opened and found empty
     this._locks = 0;                 // +1 on every lock (_since)
     this._pendingWrites = new Map(); // owner → its state, not on disk yet
@@ -390,6 +391,8 @@ class VaultService extends EventEmitter {
       sync: { ...this._sync },
       lastSyncAt: s.lastSyncMs || null,
       pending: s.outbox.length,
+      // of those: changes of the own vault that its key does not open — they stay here and are not sent
+      stuck: this._keys && s.outbox.length ? s.outbox.filter(this._shutter()).length : 0,
       unreadable: this._unreadable,
       dataRev: this._dataRev,
       myUserId: this._myUserId(),
@@ -2159,7 +2162,8 @@ class VaultService extends EventEmitter {
     for (let round = 0; round < 60 && this._keys && this._state.outbox.length; round++) {
       this._rekeyOutbox();
       // a vault whose new key a person still has to confirm: its saves wait here
-      const ready = this._state.outbox.filter((o) => { const v = this._vault(o.vaultId); return (!v || (this._writeKey(v) && !(this._state.back || []).includes(v.id) && !this._shut(v, o))) && !held.has(o.id); });
+      const shut = this._shutter();
+      const ready = this._state.outbox.filter((o) => { const v = this._vault(o.vaultId); return (!v || (this._writeKey(v) && !(this._state.back || []).includes(v.id) && !shut(o))) && !held.has(o.id); });
       if (!ready.length) break;
       const [batch] = vault.batches(ready);
       const results = vault.parseSaveResults(await this._req('POST', 'items', { body: { items: batch, device: this.deviceName } }));
@@ -2269,10 +2273,21 @@ class VaultService extends EventEmitter {
   }
 
   /** A waiting change of the own vault that its key does not open (the person took the key all the same): it stays here, nobody could read it. */
-  _shut(v, o) {
-    const w = v.kind === 'personal' ? this._writeKey(v) : null;
-    if (!w || o.keyRev !== w.keyRev) return false;
-    try { vc.decryptItem(w.key, { id: o.id, vaultId: o.vaultId, rev: o.baseRev + 1, blob: o.blob }); return false; } catch { return true; }
+  _shutter() {
+    const mine = this._state.vaults.find((v) => v.kind === 'personal');
+    const w = mine ? this._writeKey(mine) : null;
+    if (!w) return () => false;
+    const print = trust.keyCode(w.key);
+    return (o) => {
+      if (o.vaultId !== mine.id || o.keyRev !== w.keyRev) return false;
+      // asked for with every status: looked at once per save and key (kept: yes or no, never what is in it)
+      const had = this._shutOf.get(o);
+      if (had && had.print === print && had.blob === o.blob && had.baseRev === o.baseRev) return had.shut;
+      let shut = false;
+      try { vc.decryptItem(w.key, { id: o.id, vaultId: o.vaultId, rev: o.baseRev + 1, blob: o.blob }); } catch { shut = true; }
+      this._shutOf.set(o, { print, blob: o.blob, baseRev: o.baseRev, shut });
+      return shut;
+    };
   }
 
   /** Is this save encrypted with `key` (not only with one of the same generation)? */

@@ -42,10 +42,11 @@
  *   mail:pick              () → file dialog → { ok, paths } | { ok: false, code: 'cancelled' }
  *   mail:upload            ({ paths }) → { ok, items: [{ mediaId, name, size, mime }], rejected }
  *   mail:editor            ({ html }) → { ok, doc }   the editor frame's document
- *   mail:draft:create      ({ accountId?, to?, cc?, bcc?, subject?, html?, replyTo?, mode?, attachments? }) → { ok, draft }
+ *   mail:draft:create      ({ accountId?, to?, cc?, bcc?, subject?, html?, replyTo?, mode?, attachments?, rev?, saveKey?, clientKey?, after?, partial? }) → { ok, draft }   (409 conflict: detail.draft; Mail 1.26.0)
  *   mail:draft:update      ({ id, …same }) → { ok, draft }
  *   mail:draft:get         ({ id }) → { ok, draft }
  *   mail:draft:delete      ({ id }) → { ok }
+ *   mail:drafts            () → { ok, items: [{ id, rev, accountId, to, toCount, subject, snippet, attachments, mode, updatedAt }] }
  *   mail:send              ({ id, sendAt? }) → { ok, outboxId, undoUntil, sendAt }
  *   mail:send:cancel       ({ outboxId }) → { ok, draftId, draft }
  *   mail:outbox            () → { ok, items }
@@ -199,7 +200,7 @@ function registerMailHandlers(handle, { mail: s, getMainWindow, log }) {
   const byId = (fn) => wrap(async (a) => (isId(a.id) ? fn(a) : invalid()));
   const draftInput = (a) => {
     const out = {};
-    for (const k of ['accountId', 'to', 'cc', 'bcc', 'subject', 'html', 'replyTo', 'mode', 'attachments']) if (a[k] !== undefined) out[k] = a[k];
+    for (const k of ['accountId', 'to', 'cc', 'bcc', 'subject', 'html', 'replyTo', 'mode', 'attachments', 'rev', 'saveKey', 'clientKey', 'after', 'partial']) if (a[k] !== undefined) out[k] = a[k];
     return out;
   };
 
@@ -272,9 +273,10 @@ function registerMailHandlers(handle, { mail: s, getMainWindow, log }) {
   handle('mail:draft:update', byId(async (a) => s.updateDraft(a.id, draftInput(a))));
   handle('mail:draft:get', byId(async (a) => s.draft(a.id)));
   handle('mail:draft:delete', byId(async (a) => s.deleteDraft(a.id)));
+  handle('mail:drafts', wrap(async () => s.drafts()));
   handle('mail:send', byId(async (a) => {
     if (!(a.sendAt === undefined || a.sendAt === null || (Number.isSafeInteger(a.sendAt) && a.sendAt > 0))) return invalid();
-    return s.send(a.id, a.sendAt || null);
+    return s.send(a.id, a.sendAt || null, isId(a.rev) ? a.rev : null);
   }));
   handle('mail:send:cancel', wrap(async (a) => (isId(a.outboxId) ? s.cancelSend(a.outboxId) : invalid())));
   handle('mail:outbox', wrap(async () => s.outbox()));

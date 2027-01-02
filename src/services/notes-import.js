@@ -152,53 +152,61 @@ async function sendNotes(o, job, notebookId, list, vaultInfo, stats, tick, abort
   const maxBytes = o.attachMB * 1048576;
   for (let i = 0; i < list.length; i += BATCH) {
     if (aborted()) return;
-    const payload = [];
-    for (const n of list.slice(i, i + BATCH)) {
-      const att = [];
-      const byRef = {};
-      const cur = vaultInfo ? vault.current(vaultInfo.vaultId) : null;
-      for (let k = 0; k < n.attachments.length; k++) {
-        const a = n.attachments[k];
-        if (!a.entry || a.size > maxBytes) continue;
-        try {
-          const bytes = Buffer.from(await archive.bytes(a.entry));
-          if (vaultInfo) {
-            const ct = NV.encryptBuffer(cur.tk, vaultInfo.vaultId, cur.keyVersion, bytes);
-            const up = await uploadBytes(api, o.tmpDir, ct, 'application/octet-stream');
-            att.push({ n: k, mediaId: up.mediaId, nameCipher: NV.encryptName(cur.tk, vaultInfo.vaultId, cur.keyVersion, a.name) });
-          } else {
-            const up = await uploadBytes(api, o.tmpDir, bytes, a.mime);
-            att.push({ n: k, mediaId: up.mediaId, name: a.name });
-            if (a.ref) byRef[a.ref] = k;
+    const batch = list.slice(i, i + BATCH);
+    let done = 0; // (a batch made again with another key is counted once)
+    const one = async (cur) => {
+      let skipped = 0;
+      let closed = 0;
+      let n0 = 0;
+      const step = () => { if (++n0 > done) { done = n0; tick(); } };
+      const payload = [];
+      for (const n of batch) {
+        const att = [];
+        const byRef = {};
+        for (let k = 0; k < n.attachments.length; k++) {
+          const a = n.attachments[k];
+          if (!a.entry || a.size > maxBytes) continue;
+          try {
+            const bytes = Buffer.from(await archive.bytes(a.entry));
+            if (vaultInfo) {
+              const ct = NV.encryptBuffer(cur.tk, vaultInfo.vaultId, cur.keyVersion, bytes);
+              const up = await uploadBytes(api, o.tmpDir, ct, 'application/octet-stream');
+              att.push({ n: k, mediaId: up.mediaId, nameCipher: NV.encryptName(cur.tk, vaultInfo.vaultId, cur.keyVersion, a.name) });
+            } else {
+              const up = await uploadBytes(api, o.tmpDir, bytes, a.mime);
+              att.push({ n: k, mediaId: up.mediaId, name: a.name });
+              if (a.ref) byRef[a.ref] = k;
+            }
+          } catch {
+            skipped++;
           }
-        } catch {
-          stats.skipped++;
         }
+        const refId = String(n.id).replace(REF_RE, '').slice(0, 90);
+        let html = n.html;
+        if (vaultInfo) {
+          try { html = await NSX.decrypt(n.html, o.password); } catch { closed++; step(); continue; }
+        }
+        const md = NSX.toMarkdown(html, { image: (ref) => (byRef[ref] != null ? `attnew:${byRef[ref]}` : null) });
+        if (!vaultInfo) {
+          payload.push({ ref: refId, title: n.title, body: md, tags: n.tags, created: n.created, updated: n.updated, attachments: att });
+        } else {
+          const body = md + (n.tags.length ? `\n\n${n.tags.map((t) => `#${t.replace(/\s+/g, '-')}`).join(' ')}` : '');
+          const title = n.title || (typeof o.untitled === 'function' ? o.untitled(n) : 'Notiz');
+          payload.push({
+            ref: refId, titleCipher: NV.encryptName(cur.tk, vaultInfo.vaultId, cur.keyVersion, title.slice(0, 300)),
+            cipher: NV.encryptBuffer(cur.tk, vaultInfo.vaultId, cur.keyVersion, Buffer.from(body, 'utf8')).toString('base64url'),
+            keyVersion: cur.keyVersion, created: n.created, updated: n.updated, attachments: att,
+          });
+        }
+        step();
       }
-      const refId = String(n.id).replace(REF_RE, '').slice(0, 90);
-      let html = n.html;
-      if (vaultInfo) {
-        try { html = await NSX.decrypt(n.html, o.password); } catch { stats.protectedSkipped++; tick(); continue; }
-      }
-      const md = NSX.toMarkdown(html, { image: (ref) => (byRef[ref] != null ? `attnew:${byRef[ref]}` : null) });
-      if (!vaultInfo) {
-        payload.push({ ref: refId, title: n.title, body: md, tags: n.tags, created: n.created, updated: n.updated, attachments: att });
-      } else {
-        const body = md + (n.tags.length ? `\n\n${n.tags.map((t) => `#${t.replace(/\s+/g, '-')}`).join(' ')}` : '');
-        const title = n.title || (typeof o.untitled === 'function' ? o.untitled(n) : 'Notiz');
-        payload.push({
-          ref: refId, titleCipher: NV.encryptName(cur.tk, vaultInfo.vaultId, cur.keyVersion, title.slice(0, 300)),
-          cipher: NV.encryptBuffer(cur.tk, vaultInfo.vaultId, cur.keyVersion, Buffer.from(body, 'utf8')).toString('base64url'),
-          keyVersion: cur.keyVersion, created: n.created, updated: n.updated, attachments: att,
-        });
-      }
-      tick();
-    }
-    if (payload.length) {
-      const r = await api.dsNotes(job, notebookId, payload);
+      if (cur) await vault.sure(vaultInfo.vaultId, cur);
+      const r = payload.length ? await api.dsNotes(job, notebookId, payload) : { imported: 0, skipped: 0 };
       stats.notes += r.imported;
-      stats.skipped += r.skipped;
-    }
+      stats.skipped += skipped + r.skipped;
+      stats.protectedSkipped += closed;
+    };
+    if (vaultInfo) await vault.withCurrent(vaultInfo.vaultId, one); else await one(null);
   }
 }
 

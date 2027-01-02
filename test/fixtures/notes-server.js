@@ -1513,6 +1513,7 @@ async function notesServer({
       if (method === 'POST' && n === 4 && x === 'dsnote' && z === 'notes') {
         const nb = state.notebooks.get(posInt(b.notebookId));
         if (!nb || !Array.isArray(b.notes) || !b.notes.length || b.notes.length > 20) throw fail(400, 'invalid', { field: 'notes' });
+        if (nb.vault) for (const nn of b.notes) if (nn.keyVersion !== state.vaults.get(nb.vault).keyVersion) throw fail(409, 'stale_key', { reason: 'stale_key', keyVersion: state.vaults.get(nb.vault).keyVersion });
         let imported = 0;
         let skipped = 0;
         const ids = {};
