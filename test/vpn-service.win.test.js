@@ -440,10 +440,13 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       await switches({ targets: `192.0.2.0/28\n${ownAddress()}` });
       srv.config = () => wg({ allowed: '0.0.0.0/0', name: TWO });
       assert.equal((await one('look')).ok, true);
-      const before = [];
-      for (let i = 0; i < 100 && (before.length === 0 || (await vpn()).state !== 'connected'); i++) { const r = through(); if (r && r !== before.at(-1)) before.push(r); await sleep(200); }
-      console.log(`routes while the server moves: ${JSON.stringify(before)}`);
-      assert.ok(before.some((r) => r.includes(`${ownAddress()}/32`)), 'there was one');
+      // its answer comes before the tunnel is made anew: until then the state and the routes are still those of before
+      const seen = [];
+      const sees = async (done) => { for (let i = 0; i < 60; i++) { const r = through(); if (r !== seen.at(-1)) seen.push(r); if (await done(r)) return true; await sleep(200); } return false; };
+      const there = await sees((r) => r.includes(`${ownAddress()}/32`));
+      const moved = there && await sees(async (r) => !r.includes(`${ownAddress()}/32`) && (await vpn()).state === 'connected');
+      console.log(`routes while the server moves: ${JSON.stringify(seen)}`);
+      assert.deepEqual([there, moved], [true, true]);
       assert.equal(through(), '10.98.7.0/24 10.98.7.1/32 192.0.2.0/28');
       assert.equal(await echo(), true);
       srv.config = () => wg();
