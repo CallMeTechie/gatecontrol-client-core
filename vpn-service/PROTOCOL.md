@@ -22,13 +22,13 @@ und die vorige; sonst `{"ok":false,"code":"version","versions":[älteste, neuest
 
 | Auftrag | Antwort |
 |---|---|
-| `{"order":"status"}` | `{"ok":true,"vpn":{"state","waits","problem","sent","received","kill_switch","blocked","suspended","block_problem","boot","leads"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
+| `{"order":"status"}` | `{"ok":true,"vpn":{"state","waits","problem","sent","received","kill_switch","blocked","suspended","block_problem","boot","targets","leads"},"rules":{"always_on","kill_switch","admin_only"},"recent":[{"n","at","order","program","you"}]}` |
 | `{"order":"connect"}` | `{"ok":true,"n"}`, sobald der Server geantwortet hat; sonst nach höchstens 20 Sekunden eine Ablehnung, versucht wird es weiter |
 | `{"order":"disconnect"}` | `{"ok":true,"n"}`; beendet ein laufendes Verbinden (dort `ended`) |
 | `{"order":"killswitch","on":true}` oder `false` | `{"ok":true,"n"}` |
 | `{"order":"setup","server","key"}` | `{"ok":true}`: Zugang eingerichtet. Nur mit Administratorrechten |
 | `{"order":"renew","key"}` | `{"ok":true}`: neuer Schlüssel für dasselbe Gerät am eingerichteten Server |
-| `{"order":"set","boot","admin_only"}` | `{"ok":true}`: Schalter für den ganzen PC, mindestens einer, `true` oder `false`. Nur mit Administratorrechten |
+| `{"order":"set","boot","admin_only","targets"}` | `{"ok":true}`: Schalter für den ganzen PC, mindestens einer. `boot` und `admin_only`: `true` oder `false`. `targets`: was durch den Tunnel geht, leer heißt alles. Nur mit Administratorrechten |
 | `{"order":"hand_back"}` | `{"ok":true,"n"}`: Tunnel und Sperre sind weg, die App führt das VPN wieder selbst. Nur mit Administratorrechten |
 | `{"order":"look"}` | `{"ok":true}`: nachgesehen, ob sich am Server etwas geändert hat |
 
@@ -37,7 +37,8 @@ warum es noch nicht steht: `name` (der Name des Servers lässt sich nicht auflö
 oder ihr Treiber geht nicht), `windows` (etwas anderes in Windows). `kill_switch`: Die Person will ihn. `blocked`: Die Sperre steht.
 `suspended`: Der Notausgang hat sie ausgesetzt. `block_problem`: Windows lehnt die letzte Änderung daran ab, es gilt weiter, was vorher
 war. Diese vier fehlen, wenn es nicht so ist. `boot`: `off`, wenn der PC beim Hochfahren nicht von selbst verbinden soll, `required`, wenn
-der Server es vorschreibt; sonst fehlt es. `leads`: `app`, solange die App das VPN führt. `problem` betrifft den Zugang und fehlt, wenn alles stimmt:
+der Server es vorschreibt; sonst fehlt es. `targets`: nur das geht
+durch den Tunnel; fehlt es, alles. `leads`: `app`, solange die App das VPN führt. `problem` betrifft den Zugang und fehlt, wenn alles stimmt:
 
 | `problem` | Bedeutung |
 |---|---|
@@ -125,6 +126,12 @@ Einschalten für den Dienst wie Standby, er läuft danach einfach weiter.
 - **Adresse des Servers:** zuerst, was der Namensserver jetzt nennt, dann die, unter der er zuletzt geantwortet hat, dann die übrigen, je 10
   Sekunden lang. Schweigt der Namensserver 3 Sekunden, kommt die bekannte sofort dran. Gemerkt wird nur eine, unter der er geantwortet hat.
   Dieser PC selbst, `0.0.0.0`, Rundruf und Multicast sind nie ein Server.
+- **Nur ausgewählte Ziele** (`targets`), je Zeile ein Netz, eine Adresse oder ein Name. Ist eine Zeile nicht zu lesen, wird alles abgelehnt. Das
+  Netz des VPN (/24) und seine Namensserver kommen dazu. Namen löst der Dienst auf, sobald der Tunnel steht, und dann etwa alle 2 Minuten
+  wieder; eine Adresse, die ein Name nicht mehr nennt, bleibt bis zum nächsten Verbinden. Unter welcher Adresse es den Server gibt, dorthin
+  führt nie ein Ziel, auch wenn es denselben Namen hat. Hat das VPN kein IPv6, sind IPv6-Ziele verbunden nicht zu erreichen, statt still am
+  Tunnel vorbeizugehen (umgekehrt ebenso); Programme nehmen dann IPv4. Lässt der Server keine Auswahl zu
+  (`splitTunnelModes`), geht alles hindurch.
 - **Windows** (`src/win/tunnel.rs`): wireguard.dll neben der exe, Adapter `gatecontrol0`; Adressen, Namensserver, MTU und Routen ohne andere
   Programme. Führt eine Route den Weg zum Server in den Tunnel, bekommt er eine eigene daran vorbei, und sie folgt dem Netz des PCs. Mit dem
   Trennen ist alles weg. Welche Route ihm gehört, steht in `tunnel.json`: Nur diese löscht der Dienst, nach einem Absturz beim nächsten Start.

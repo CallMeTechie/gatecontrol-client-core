@@ -25,6 +25,8 @@ const PERSON = 'gcvpnperson';
 const GUEST = 'gcvpnguest';
 const HOST = 'gcvpn.test';
 const VPN = 'vpn.gcvpn.test';
+const FAR = 'far.gcvpn.test';
+const TWO = 'two.gcvpn.test'; // nobody answers at its first address
 const password = `${crypto.randomBytes(12).toString('hex')}aA1!`;
 const probe = BIN && path.join(BIN, 'gc-vpn-probe.exe');
 const FOLDER = path.join(process.env.ProgramData || '', 'GateControlVpnService');
@@ -116,7 +118,7 @@ async function withServer(body) {
     }
     Remove-Item "Cert:\\LocalMachine\\My\\$($c.Thumbprint)"
   }`, { GC_DIR: made });
-  fs.writeFileSync(hosts, `${before}\r\n127.0.0.1 ${HOST}\r\n${ownAddress()} ${VPN}\r\n`);
+  fs.writeFileSync(hosts, `${before}\r\n127.0.0.1 ${HOST}\r\n${ownAddress()} ${VPN}\r\n198.51.100.77 ${FAR}\r\n2001:db8:77::7 ${FAR}\r\n192.0.2.78 ${TWO}\r\n${ownAddress()} ${TWO}\r\n`);
 
   const srv = { asked: [], policy: { killSwitch: 'required', autoConnect: 'user' }, answer: null, config: null };
   const serve = (pfx) => new Promise((resolve) => {
@@ -168,13 +170,17 @@ async function otherEnd() {
     peer.stdout.once('data', (d) => resolve(JSON.parse(String(d)).port));
     peer.stdin.write(`${JSON.stringify({ privateKey: far.secret.toString('hex'), clientPublicKey: mine.open.toString('hex'), presharedKey: psk.toString('hex'), address: '10.98.7.1', clientAddress: '10.98.7.2' })}\n`);
   });
-  const wg = ({ allowed = '10.98.7.0/24', endpoint = `${VPN}:${port}` } = {}) => ['[Interface]', `PrivateKey = ${mine.secret.toString('base64')}`, 'Address = 10.98.7.2/32', 'DNS = 10.98.7.1', 'MTU = 1380', '',
+  const wg = ({ allowed = '10.98.7.0/24', name = VPN, endpoint = `${name}:${port}` } = {}) => ['[Interface]', `PrivateKey = ${mine.secret.toString('base64')}`, 'Address = 10.98.7.2/32', 'DNS = 10.98.7.1', 'MTU = 1380', '',
     '[Peer]', `PublicKey = ${far.open.toString('base64')}`, `PresharedKey = ${psk.toString('base64')}`, `AllowedIPs = ${allowed}`, `Endpoint = ${endpoint}`, ''].join('\n');
   return { peer, peerExe, wg };
 }
 
 describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () => {
+  /** A process of its own that opens everything when the test hangs or is gone */
+  const guard = (pid) => spawn(process.execPath, [path.join(__dirname, 'fixtures', 'vpn-watchdog.js'), String(pid), probe, String(12 * 60 * 1000)], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
+  let watchdog = null;
   before(async () => {
+    watchdog = guard(process.pid);
     for (const name of [PERSON, GUEST]) powershell(`New-LocalUser -Name '${name}' -Password (ConvertTo-SecureString $env:GC_PW -AsPlainText -Force) | Out-Null; Add-LocalGroupMember -SID 'S-1-5-32-545' -Member '${name}'`);
     powershell(`Add-LocalGroupMember -SID 'S-1-5-32-546' -Member '${GUEST}'`);
     const r = sc('create', SERVICE, 'binPath=', `"${path.join(BIN, 'gc-vpn-service.exe')}"`, 'start=', 'demand', 'obj=', 'LocalSystem');
@@ -184,7 +190,7 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
     assert.deepEqual(await asPerson('plant', FOLDER), [0]);
     await start();
   });
-  after(() => { spawnSync(probe, ['rescue']); sc('stop', SERVICE); sc('delete', SERVICE); for (const name of [PERSON, GUEST]) powershell(`Remove-LocalUser -Name '${name}'`); });
+  after(() => { watchdog?.kill(); spawnSync(probe, ['rescue']); sc('stop', SERVICE); sc('delete', SERVICE); for (const name of [PERSON, GUEST]) powershell(`Remove-LocalUser -Name '${name}'`); });
 
   it('answers the administrator and an ordinary account', async () => {
     for (const who of [admin, asPerson]) {
@@ -396,6 +402,40 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       await stop();
       assert.equal(spawnSync('reg', ['delete', mark, '/f']).status, 0);
       await start();
+      await wait('connected');
+
+      // only some targets, although the configuration allows everything: routes for these, and never one for the server itself
+      const through = () => powershell("(Get-NetRoute -InterfaceAlias gatecontrol0 -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -eq '0.0.0.0' -and $_.Protocol -eq 'NetMgmt' } | ForEach-Object { $_.DestinationPrefix } | Sort-Object) -join ' '");
+      assert.deepEqual((await asPerson('ask', order('set', { targets: '192.0.2.0/28' }))).at(-1), refused('admin_needed'));
+      await switches({ targets: `192.0.2.0/28\n${FAR}\n${VPN}` });
+      srv.config = () => wg({ allowed: '0.0.0.0/0' });
+      assert.equal((await one('look')).ok, true);
+      await sleep(500);
+      await wait('connected');
+      for (let i = 0; i < 30 && !through().includes('198.51.100.77/32'); i++) await sleep(300);
+      assert.equal(through(), '10.98.7.0/24 10.98.7.1/32 192.0.2.0/28 198.51.100.77/32');
+      assert.equal(await echo(), true);
+      // this VPN has no IPv6: such an address of a target ends in the tunnel, it does not go out beside it
+      const six = () => powershell("(Get-NetRoute -InterfaceAlias gatecontrol0 -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.Protocol -eq 'NetMgmt' } | ForEach-Object { $_.DestinationPrefix }) -join ' '");
+      for (let i = 0; i < 20 && !six(); i++) await sleep(300);
+      assert.equal(six(), '2001:db8:77::7/128');
+
+      // the server moves to the address of a target: the route that was there for it goes
+      await switches({ targets: `192.0.2.0/28\n${ownAddress()}` });
+      srv.config = () => wg({ allowed: '0.0.0.0/0', name: TWO });
+      assert.equal((await one('look')).ok, true);
+      const before = [];
+      for (let i = 0; i < 100 && (before.length === 0 || (await vpn()).state !== 'connected'); i++) { const r = through(); if (r && r !== before.at(-1)) before.push(r); await sleep(200); }
+      console.log(`routes while the server moves: ${JSON.stringify(before)}`);
+      assert.ok(before.some((r) => r.includes(`${ownAddress()}/32`)), 'there was one');
+      assert.equal(through(), '10.98.7.0/24 10.98.7.1/32 192.0.2.0/28');
+      assert.equal(await echo(), true);
+      srv.config = () => wg();
+      assert.equal((await one('look')).ok, true);
+      await switches({ targets: '' });
+      // the tunnel is made anew, and until that is done the state is still the one before
+      for (let i = 0; i < 30 && through() !== '10.98.7.0/24'; i++) await sleep(300);
+      assert.equal(through(), '10.98.7.0/24');
       await wait('connected');
 
       // everything through the tunnel, to a server that does not answer: the way to it stays beside the tunnel
@@ -632,6 +672,12 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       await begin();
       for (let i = 0; i < 20 && !(await vpn()).blocked; i++) await sleep(100);
       assert.deepEqual([await vpn(), await reach(), fs.readFileSync(LEAD, 'utf8')], [{ state: 'not_set_up', problem: 'moved', blocked: true }, 'EACCES', '{"leads":"service"}']);
+
+      // a test broken off just now: what watches over it opens everything
+      const gone = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+      await new Promise((r) => { gone.once('exit', r); });
+      const code = await new Promise((r) => { guard(gone.pid).once('exit', r); });
+      assert.deepEqual([code, await reach()], [1, 'open']);
     } finally {
       console.log(JSON.stringify(admin('rescue')));
       peer.kill();

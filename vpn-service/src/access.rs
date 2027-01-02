@@ -112,6 +112,15 @@ struct PolicyFields {
     kill_switch: KillSwitch,
     #[serde(rename = "autoConnect")]
     auto_connect: AutoConnect,
+    /// Was Windows kann: `off` (alles durch den Tunnel) und `include`. Fehlt es oder ist es unbrauchbar, ist beides erlaubt, wie in der
+    /// App (src/utils/client-policy.js).
+    #[serde(rename = "splitTunnelModes", default)]
+    modes: serde_json::Value,
+}
+
+fn no_targets(modes: &serde_json::Value) -> bool {
+    let has = |m: &str| modes.as_array().is_some_and(|all| all.iter().any(|x| x == m));
+    !has("include") && (has("off") || has("exclude"))
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -331,6 +340,7 @@ impl<A: Ask> Access<A> {
                     always_on: p.auto_connect == AutoConnect::AlwaysOn,
                     boot: p.auto_connect != AutoConnect::User,
                     kill_switch: p.kill_switch == KillSwitch::Required,
+                    no_targets: no_targets(&p.modes),
                 },
                 short(etag),
             )
@@ -353,6 +363,23 @@ impl<A: Ask> Access<A> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn when_everything_has_to_go_through() {
+        for (modes, all) in [
+            (r#"["off"]"#, true),
+            (r#"["off","exclude"]"#, true),
+            (r#"["exclude"]"#, true),
+            (r#"["include"]"#, false),
+            (r#"["off","include"]"#, false),
+            ("[]", false),
+            (r#"["x"]"#, false),
+            ("null", false),
+            (r#""off""#, false),
+        ] {
+            assert_eq!(super::no_targets(&serde_json::from_str(modes).unwrap()), all, "{modes}");
+        }
+    }
+
     use super::*;
     use std::collections::VecDeque;
     use std::path::PathBuf;
@@ -501,7 +528,7 @@ mod tests {
         let k = t.on_disk();
         assert_eq!(
             (k.server.as_deref(), k.policy, k.policy_etag.as_deref(), k.config_hash.as_deref()),
-            (Some(S), Some(Policy { always_on: true, boot: true, kill_switch: true }), Some("\"v1\""), Some("h1"))
+            (Some(S), Some(Policy { always_on: true, boot: true, kill_switch: true, no_targets: false }), Some("\"v1\""), Some("h1"))
         );
         assert!(k.candidates.is_empty());
 
@@ -660,7 +687,10 @@ mod tests {
         // das Gerät hat am Server neue WireGuard-Schlüssel: mit demselben Zugang ist das in Ordnung
         t.says([policy("required", "user"), config(&wg(K2, "10.8.0.2"), "h2")]);
         assert_eq!(t.a.look(), Ok(Changed { config: true, policy: true }));
-        assert_eq!((t.on_disk().config_hash, t.on_disk().policy), (Some("h2".into()), Some(Policy { always_on: false, boot: false, kill_switch: true })));
+        assert_eq!(
+            (t.on_disk().config_hash, t.on_disk().policy),
+            (Some("h2".into()), Some(Policy { always_on: false, boot: false, kill_switch: true, no_targets: false }))
+        );
 
         // nichts davon nimmt etwas weg, was schon gilt
         let before = t.on_disk();
@@ -682,7 +712,7 @@ mod tests {
         // eine neue Richtlinie gilt, auch wenn die Konfiguration daneben nicht zu gebrauchen ist
         t.says([policy("user", "always_on"), config("x", "h3")]);
         assert_eq!(t.a.look(), Err(Why::Answer));
-        assert_eq!(t.on_disk().policy, Some(Policy { always_on: true, boot: true, kill_switch: false }));
+        assert_eq!(t.on_disk().policy, Some(Policy { always_on: true, boot: true, kill_switch: false, no_targets: false }));
         assert_eq!(t.on_disk().config, before.config);
     }
 

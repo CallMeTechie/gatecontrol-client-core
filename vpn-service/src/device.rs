@@ -2,7 +2,7 @@
 
 use crate::access::{Access, Ask, Changed, Why};
 use crate::block::Case;
-use crate::conf::Conf;
+use crate::conf::{self, Conf};
 use crate::hub::Engine;
 use crate::protocol::Order;
 use crate::reach::Reach;
@@ -34,6 +34,8 @@ struct Known {
     rules: Rules,
     /// Richtlinie: beim Hochfahren von selbst verbinden
     boot: bool,
+    /// Richtlinie: alles durch den Tunnel
+    no_targets: bool,
     /// Woran es gerade hängt
     problem: Option<&'static str>,
     /// Muss neu eingerichtet werden, weil der Ordner davor beiseitekam
@@ -106,15 +108,17 @@ fn next(r: Result<Changed, Why>, asked: bool, refused: u32) -> Duration {
 
 impl Known {
     fn wishes(&self, notes: &Notes) -> (Option<Arc<Conf>>, Option<bool>) {
-        let (on, wished) = {
+        let (on, wished, targets) = {
             let n = lock(&notes.0);
-            (self.rules.always_on || n.1.on, n.1.kill_switch)
+            // nicht zu lesen, oder vom Server untersagt: dann alles durch den Tunnel
+            (self.rules.always_on || n.1.on, n.1.kill_switch, n.1.targets.as_deref().filter(|_| !self.no_targets).and_then(conf::targets))
         };
         // ausgesetzt ist Sache des Tunnels: Er merkt als Erster, dass das Verbinden gelingt
         let case = Case { prescribed: self.rules.kill_switch, wished, tunnel: on, suspended: false };
         // kam die Ablage beiseite, ist nicht bekannt, was vorgeschrieben war
         let block = if self.moved && !self.set_up { None } else { Some(self.set_up && case.blocks()) };
-        (self.conf.clone().filter(|_| on), block)
+        let conf = self.conf.clone().filter(|_| on).map(|c| if targets.is_some() { Arc::new(Conf { targets, ..(*c).clone() }) } else { c });
+        (conf, block)
     }
 }
 
@@ -127,6 +131,7 @@ impl<A: Ask, N: Net> Device<A, N> {
             conf: None,
             rules: Rules::default(),
             boot: false,
+            no_targets: false,
             problem: None,
             moved: false,
             due: Instant::now(),
@@ -197,7 +202,7 @@ impl<A: Ask, N: Net> Device<A, N> {
         k.set_up = a.is_set_up();
         k.conf = conf;
         k.moved = a.kept().moved;
-        (k.rules.always_on, k.rules.kill_switch, k.boot) = (p.always_on, p.kill_switch, p.boot);
+        (k.rules.always_on, k.rules.kill_switch, k.boot, k.no_targets) = (p.always_on, p.kill_switch, p.boot, p.no_targets);
         drop(k);
         self.settle();
     }
@@ -309,6 +314,9 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
             if let Some(b) = if k.boot { Some("required") } else { m.no_boot.then_some("off") } {
                 v["boot"] = b.into();
             }
+            if let Some(t) = m.targets.as_deref().filter(|_| !k.no_targets) {
+                v["targets"] = t.into();
+            }
             let said = [("kill_switch", m.kill_switch), ("suspended", self.tunnel.suspended())];
             for (name, _) in said.into_iter().filter(|(_, is)| *is) {
                 v[name] = true.into();
@@ -328,10 +336,22 @@ impl<A: Ask, N: Net> Engine for Device<A, N> {
             if s.boot == Some(false) && lock(&self.known).boot {
                 return Err("policy");
             }
-            return self.notes.set(|m| {
+            let some = s.targets.as_deref().filter(|t| !t.is_empty());
+            if some.is_some_and(|t| conf::targets(t).is_none_or(|all| all.is_empty())) {
+                return Err("invalid");
+            }
+            if some.is_some() && lock(&self.known).no_targets {
+                return Err("policy");
+            }
+            self.notes.set(|m| {
+                if s.targets.is_some() {
+                    m.targets = some.map(String::from);
+                }
                 m.no_boot = s.boot.map_or(m.no_boot, |b| !b);
                 m.admin_only = s.admin_only.unwrap_or(m.admin_only);
-            });
+            })?;
+            self.settle();
+            return Ok(());
         }
         self.of_access(order).map_err(Why::code)
     }
@@ -390,6 +410,7 @@ mod tests {
         status: u16,
         auto: &'static str,
         kill: &'static str,
+        modes: Value,
         /// Nummer der Konfiguration
         n: u32,
         asked: usize,
@@ -409,7 +430,7 @@ mod tests {
             f.asked += 1;
             let n = f.n;
             let body = if path.contains("policy") {
-                json!({ "policy": { "killSwitch": f.kill, "autoConnect": f.auto } })
+                json!({ "policy": { "killSwitch": f.kill, "autoConnect": f.auto, "splitTunnelModes": f.modes } })
             } else if path.ends_with(&format!("hash=h{n}")) {
                 json!({ "updated": false })
             } else {
@@ -489,7 +510,10 @@ mod tests {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let d = std::env::temp_dir().join(format!("gc-vpn-device-{}-{n}", std::process::id()));
         std::fs::create_dir(&d).unwrap();
-        let f = Fake { server: Arc::new(Mutex::new(Server { status: 200, auto: "user", kill: "required", n: 2, asked: 0 })), gate: Arc::default() };
+        let f = Fake {
+            server: Arc::new(Mutex::new(Server { status: 200, auto: "user", kill: "required", modes: Value::Null, n: 2, asked: 0 })),
+            gate: Arc::default(),
+        };
         (Arc::new(Device::new(opens(&f, &d), Line::default(), Arc::default(), Arc::default())), f, Dir(d))
     }
     /// Wie im Dienst: aus der Datei; eine beschädigte kommt nur beiseite, wenn neu eingerichtet wird
@@ -689,7 +713,7 @@ mod tests {
     #[test]
     fn what_holds_for_the_whole_pc() {
         let (d, f, dir) = device();
-        let set = |boot, admin_only| Order::Set(crate::protocol::Settings { boot, admin_only });
+        let set = |boot, admin_only| Order::Set(crate::protocol::Settings { boot, admin_only, targets: None });
         d.access(&set_up()).unwrap();
         let on = |d: &Device<Fake, Line>| lock(&d.notes.0).1.on;
         let anew = |line| Device::new(opens(&f, &dir.0), line, Arc::default(), Arc::default());
@@ -716,11 +740,45 @@ mod tests {
     }
 
     #[test]
+    fn only_some_targets_for_the_whole_pc() {
+        let (d, f, _dir) = device();
+        d.access(&set_up()).unwrap();
+        let h = held(&d);
+        d.run(&Order::Connect, &|| false).unwrap();
+        let to = |t: &str| d.access(&Order::Set(crate::protocol::Settings { targets: Some(t.into()), ..Default::default() }));
+        let ups = || lock(&d.tunnel.net().0).iter().filter(|s| *s != "down").count();
+        for bad in ["nas", "# nichts", "10.0.0.0/33"] {
+            assert_eq!(to(bad), Err("invalid"), "{bad}");
+        }
+        assert_eq!((d.status().get("targets"), ups()), (None, 1));
+        to("10.20.0.0/16").unwrap();
+        assert_eq!(d.status()["targets"], "10.20.0.0/16");
+        let again = |n| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while ups() != n && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(ups(), n, "gilt sofort: der Tunnel entsteht neu");
+        };
+        again(2);
+        // ein anderer Schalter lässt sie, wie sie sind
+        d.access(&Order::Set(crate::protocol::Settings { admin_only: Some(true), ..Default::default() })).unwrap();
+        assert_eq!(d.status()["targets"], "10.20.0.0/16");
+        // der Server lässt nur alles zu
+        lock(&f.server).modes = json!(["off"]);
+        d.access(&Order::Look).unwrap();
+        again(3);
+        assert_eq!((d.status().get("targets"), to("10.20.0.0/16"), to("")), (None, Err("policy"), Ok(())));
+        d.end();
+        h.join().unwrap();
+    }
+
+    #[test]
     fn a_switch_that_cannot_be_kept_does_not_hold() {
         let (d, _f, dir) = device();
         d.access(&set_up()).unwrap();
         std::fs::remove_dir_all(&dir.0).unwrap();
-        assert_eq!(d.access(&Order::Set(crate::protocol::Settings { boot: None, admin_only: Some(true) })), Err("store"));
+        assert_eq!(d.access(&Order::Set(crate::protocol::Settings { admin_only: Some(true), ..Default::default() })), Err("store"));
         assert!(!d.rules().admin_only);
     }
 
@@ -730,7 +788,7 @@ mod tests {
         let (d, f, dir) = device();
         lock(&f.server).kill = "user";
         d.access(&set_up()).unwrap();
-        d.access(&Order::Set(crate::protocol::Settings { boot: Some(false), admin_only: None })).unwrap();
+        d.access(&Order::Set(crate::protocol::Settings { boot: Some(false), ..Default::default() })).unwrap();
         d.notes.change(|m| (m.on, m.kill_switch) = (true, true));
         let d = Arc::new(Device::new(opens(&f, &dir.0), Line::default(), Arc::default(), Arc::default()));
         let h = held(&d);

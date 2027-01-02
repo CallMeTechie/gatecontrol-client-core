@@ -33,6 +33,11 @@ impl Row {
     }
 }
 
+/// Führt diese Route genau diesen einen Rechner in den eigenen Tunnel? Für den Server darf es die nicht geben.
+pub fn leads_in(r: &Row, to: IpAddr, tunnel: u64) -> bool {
+    r.set && r.interface == tunnel && is_host(r, to)
+}
+
 fn is_host(r: &Row, to: IpAddr) -> bool {
     r.to == (to, if to.is_ipv4() { 32 } else { 128 })
 }
@@ -130,6 +135,26 @@ mod tests {
         assert_eq!(go(&rows, "203.0.113.5", Some(&w), FULL), Want::Some(beside("203.0.113.5", "192.168.1.1", 1)));
         rows[1].metric = None;
         assert_eq!(go(&rows, "203.0.113.5", Some(&w), FULL), Want::Wait);
+    }
+
+    /// Ein Ziel und der Server wechseln zusammen auf dieselbe Adresse: Die Route dorthin war schon da, bevor es der Server wurde.
+    #[test]
+    fn the_server_never_through_the_tunnel() {
+        let mut rows = all();
+        rows.push(Row { set: true, ..row("203.0.113.9", 32, "0.0.0.0", TUNNEL, 0) });
+        let to = "203.0.113.9".parse().unwrap();
+        let (gone, rest): (Vec<Row>, Vec<Row>) = rows.iter().partition(|r| leads_in(r, to, TUNNEL));
+        assert_eq!((gone.len(), rest), (1, all()));
+        // dieselbe Adresse als Ziel genannt: daran vorbei
+        assert_eq!(go(&all(), "203.0.113.9", None, &[("203.0.113.9", 32)]), Want::Some(beside("203.0.113.9", "192.168.2.1", 2)));
+        // nicht die von Windows selbst, nicht die eines anderen Adapters, nicht die zu einem Netz
+        for r in [
+            row("203.0.113.9", 32, "0.0.0.0", TUNNEL, 0),
+            Row { set: true, ..row("203.0.113.9", 32, "0.0.0.0", 1, 0) },
+            Row { set: true, ..row("203.0.113.8", 31, "0.0.0.0", TUNNEL, 0) },
+        ] {
+            assert!(!leads_in(&r, to, TUNNEL));
+        }
     }
 
     #[test]
