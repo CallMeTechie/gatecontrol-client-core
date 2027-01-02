@@ -10,6 +10,7 @@ const { describe, it, after } = require('node:test');
 const assert = require('node:assert/strict');
 const EventEmitter = require('node:events');
 const fs = require('node:fs');
+const i18n = require('../src/i18n');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
@@ -359,6 +360,15 @@ describe('VaultService: shared vaults and key changes', () => {
     for (let i = 0; i < 3; i++) await again.sync();
     await marc.sync();
     for (const d of [marc, again]) assert.deepEqual([await titles(d, { vaultId: personal(d) }), d.status().pending], [['Router von Marc (Konflikt)'], 0]);
+    // … also when the other one runs in English
+    const en = tmpDir();
+    fs.cpSync(first, en, { recursive: true });
+    const english = device(srv, 3, 'marc', { dir: en });
+    await english.check();
+    await english.unlock({ password: PW });
+    i18n.setLocale('en');
+    try { for (let i = 0; i < 3; i++) await english.sync(); } finally { i18n.setLocale('de'); }
+    assert.deepEqual([await titles(english, { vaultId: personal(english) }), english.status().pending], [['Router von Marc (Konflikt)'], 0]);
     // … and when the first copy was deleted for good before the third device comes: nothing waits for ever
     const late = tmpDir();
     fs.cpSync(first, late, { recursive: true });

@@ -114,6 +114,14 @@ async function atomicWrite(file, data) {
   await fs.promises.rename(tmp, file);
 }
 
+const SUFFIXES = ['de', 'en'].map((l) => require(`../i18n/locales/${l}.json`).vault.conflictSuffix);
+/** The title of a conflict copy without its suffix, in either language. */
+const withoutSuffix = (title) => {
+  const s = String(title || '');
+  const x = SUFFIXES.find((y) => s.endsWith(y));
+  return x ? s.slice(0, -x.length).trim() : s;
+};
+
 /** An entry id made from `parts`, only with the key: the same on every device that has it. */
 const keyedId = (key, ...parts) => vc.b64(crypto.createHmac('sha256', key).update(`gcv1:${JSON.stringify(parts)}`).digest().subarray(0, 16));
 
@@ -1931,7 +1939,10 @@ class VaultService extends EventEmitter {
     const v = this._vault(current.vaultId);
     const mine = this._plainOf(save);
     const theirs = v && current.vaultId === save.vaultId && current.blob ? this._decryptBlob(v, current.id, current.rev, current.keyRev, current.blob) : null;
-    return !!mine && !!theirs && vault.sameEntry(mine, theirs);
+    if (!mine || !theirs) return false;
+    // (a copy another device made in another language: the same but for "(Konflikt)" / "(conflict)")
+    const plain = (d) => (save.baseRev === 0 ? { ...d, title: withoutSuffix(d.title) } : d);
+    return vault.sameEntry(plain(mine), plain(theirs));
   }
 
   /**
@@ -2035,7 +2046,7 @@ class VaultService extends EventEmitter {
     if (!v || !data) return null;
     try {
       const suffix = t('vault.conflictSuffix');
-      return this._encryptSave(v, id, 0, { ...data, title: String(data.title || '').endsWith(suffix) ? data.title : `${data.title} ${suffix}`.trim() });
+      return this._encryptSave(v, id, 0, { ...data, title: withoutSuffix(data.title) !== String(data.title || '') ? data.title : `${data.title} ${suffix}`.trim() });
     } catch {
       return null;
     }
