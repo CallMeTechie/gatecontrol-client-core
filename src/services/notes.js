@@ -1341,6 +1341,7 @@ class NotesService extends EventEmitter {
       if (patch.position !== undefined) body.position = patch.position;
       if (patch.name !== undefined) {
         if (vid) {
+          await this.vault.sure(vid);
           const c = this.vault.encryptName(vid, patch.name);
           body.nameCipher = c.nameCipher;
           this.vaultLock.touch();
@@ -1471,9 +1472,13 @@ class NotesService extends EventEmitter {
       const n = await this._plain(cur0);
       if (n.locked) throw new NotesError('vault is locked', { code: 'vault_locked' });
       const body = {};
-      if (patch.rev !== undefined) body.rev = patch.rev; // (a note changed elsewhere meanwhile: conflict, as with a plain one)
+      if (patch.rev !== undefined) body.rev = patch.rev;
       if (patch.pinned !== undefined) body.pinned = patch.pinned;
       if (patch.color !== undefined) body.color = patch.color;
+      // only pinned or coloured: the text is not sent, somebody may be writing it
+      if (patch.title === undefined && patch.body === undefined) return { ok: true, note: await this._plain(await this.api.updateNote(id, body)) };
+      // what is not in the patch is the text just read: a note changed elsewhere meanwhile is a conflict, as with a plain one
+      if (body.rev === undefined) body.rev = cur0.rev;
       const title = patch.title !== undefined ? patch.title : n.title;
       const text = patch.body !== undefined ? patch.body : n.body;
       const out = await this.vault.withCurrent(n.vaultId, (cur) => this.api.updateNote(id, { ...body, ...this._sealNote(n.vaultId, cur, title, text) }));
@@ -1492,7 +1497,7 @@ class NotesService extends EventEmitter {
       if (n.locked) throw new NotesError('vault is locked', { code: 'vault_locked' });
       const md = N.toggleCheck(n.body, line, done);
       if (md === null) throw new NotesError('no check box on that line', { code: 'invalid' });
-      const out = await this.vault.withCurrent(n.vaultId, (cur) => this.api.updateNote(id, this._sealNote(n.vaultId, cur, n.title, md)));
+      const out = await this.vault.withCurrent(n.vaultId, (cur) => this.api.updateNote(id, { ...this._sealNote(n.vaultId, cur, n.title, md), rev: n0.rev }));
       return { ok: true, note: await this._plain(out) };
     });
   }
@@ -1551,6 +1556,7 @@ class NotesService extends EventEmitter {
               try {
                 const enc = await NV.encryptFile(cur.tk, vid, cur.keyVersion, p, tmp);
                 const up = await this.api.upload({ path: tmp, size: enc.cipherSize, mime: 'application/octet-stream' });
+                await this.vault.sure(vid, cur); // (a large file takes its time)
                 return this.api.addAttachment({ kind, refId, mediaId: up.mediaId, nameCipher: NV.encryptName(cur.tk, vid, cur.keyVersion, name) });
               } finally {
                 await fs.promises.rm(tmp, { force: true }).catch(() => {});

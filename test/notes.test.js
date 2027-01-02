@@ -558,7 +558,25 @@ describe('NotesService: Tresor notebooks', () => {
     await assert.rejects(svc.updateNote(secret.id, { body: 'älter', rev: secret.rev }), (e) => e.code === 'conflict');
     assert.equal((await svc.note(secret.id)).note.body, 'neuer');
     assert.ok(newer.rev > secret.rev);
+    // pinned, coloured, ticked or only the title changed here while somebody else writes: that text stays
+    const read = svc.api.note.bind(svc.api);
+    const meanwhile = (body) => { svc.api.note = async (id) => { const r = await read(id); svc.api.note = read; await svc.updateNote(id, { body }); return r; }; };
+    meanwhile('- [ ] anderswo');
+    const pinned = (await svc.updateNote(secret.id, { pinned: true, color: 'blue' })).note;
+    assert.deepEqual([pinned.body, pinned.pinned, pinned.color], ['- [ ] anderswo', true, 'blue']);
+    meanwhile('- [ ] anderswo\nmehr');
+    await assert.rejects(svc.checkNote(secret.id, 0, true), (e) => e.code === 'conflict');
+    assert.equal((await svc.checkNote(secret.id, 0, true)).note.body, '- [x] anderswo\nmehr');
+    meanwhile('zuletzt anderswo');
+    await assert.rejects(svc.updateNote(secret.id, { title: 'Titel' }), (e) => e.code === 'conflict');
+    assert.deepEqual([(await svc.note(secret.id)).note.title, (await svc.note(secret.id)).note.body], ['x', 'zuletzt anderswo']);
     const [a] = (await svc.addAttachments({ kind: 'note', refId: secret.id, vaultId: vault.id })).attachments;
+    // locked while one goes up: nothing of it is added, and that is the answer
+    const { upload } = svc.api;
+    svc.api.upload = async (...z) => { const r = await upload.apply(svc.api, z); svc.vaultLockNow(); return r; };
+    assert.deepEqual(await svc.addAttachments({ kind: 'note', refId: secret.id, vaultId: vault.id }), { ok: true, attachments: [], rejected: [{ name: 'Beleg.txt', code: 'vault_locked' }] });
+    delete svc.api.upload;
+    await svc.vaultUnlock();
     const plain = (await svc.createNote({ notebookId: 32, title: 'x', body: 'y' })).note;
     const [b] = (await svc.addAttachments({ kind: 'note', refId: plain.id })).attachments;
     const ordinary = (await svc.openAttachment(b.id)).path;

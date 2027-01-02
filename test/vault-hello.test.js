@@ -251,6 +251,34 @@ describe('VaultService: Windows Hello', () => {
     await assert.rejects(s.setSettings({ remember: true }), code('hello_on'));
   });
 
+  it('the record held by another program for long: an answer, Windows Hello stays on', async (tt) => {
+    const { s, hello, dir } = device(vaultServer(), 2);
+    await setUp(s);
+    await s.setHello({ on: true, password: PW });
+    s.lock();
+    s.timing.loadRetryMs = [1, 1];
+    const real = fs.promises.readFile;
+    let held = 1000;
+    tt.mock.method(fs.promises, 'readFile', (f, ...x) => (/hello-/.test(String(f)) && held-- > 0
+      ? Promise.reject(Object.assign(new Error('busy'), { code: 'EPERM' })) : real.call(fs.promises, f, ...x)));
+    await assert.rejects(s.unlockHello(), code('copy_held'));
+    assert.ok(helloFile(dir));
+    assert.deepEqual(hello.removed, []);
+    // locked while the record is waited for: no prompt, it stays closed
+    held = 1;
+    s.timing.loadRetryMs = [20];
+    const asked = hello.prompts.length;
+    const run = assert.rejects(s.unlockHello(), code('locked'));
+    await new Promise((r) => { setTimeout(r, 5); });
+    s.lock();
+    await run;
+    assert.equal(hello.prompts.length, asked);
+    s.timing.loadRetryMs = [1, 1];
+    held = 2;
+    await s.unlockHello();
+    assert.equal(s.status().unlocked, true);
+  });
+
   it('unlock: one prompt, the keys open; auto-lock still applies; a second call shares the prompt', async () => {
     const srv = vaultServer();
     const { s, hello } = device(srv, 2);
@@ -498,4 +526,97 @@ describe('VaultService: Windows Hello', () => {
       rt.dispose();
     }
   });
+});
+
+describe('every way in gives the real user key, and everything after it works', () => {
+  const PW3 = 'Leuchtturm-Birne-Zaun-58';
+  /** Anna set up with Marc beside her; how she gets in → a service just opened that way. */
+  const ways = {
+    password: async ({ s }) => { s.lock(); await s.unlock({ password: PW }); return s; },
+    'Windows Hello': async ({ s }) => { await s.setHello({ on: true, password: PW }); s.lock(); await s.unlockHello(); return s; },
+    'Windows Hello, after a restart': async ({ s, srv, hello, protect, dir }) => {
+      await s.setHello({ on: true, password: PW });
+      await s.flush();
+      s.lock();
+      const { s: again } = device(srv, 2, { dir, hello, protect });
+      await again.check();
+      await again.unlockHello();
+      return again;
+    },
+    'kept signed in': async ({ s }) => { await s.setSettings({ remember: true }); s.lock(); await s.unlockRemembered(); return s; },
+    'kept signed in, after a restart': async ({ s, srv, hello, protect, dir }) => {
+      await s.setSettings({ remember: true });
+      await s.flush();
+      s.lock();
+      const { s: again } = device(srv, 2, { dir, hello, protect });
+      await again.check();
+      await again.unlockRemembered();
+      return again;
+    },
+    'twice at once': async ({ s }) => { await s.setHello({ on: true, password: PW }); s.lock(); await Promise.all([s.unlockHello(), s.unlock({ password: PW }), s.unlockHello()]); return s; },
+    'recovery key': async ({ s, rk }) => { s.lock(); await s.recover({ recoveryKey: rk }); return s; },
+    'after looking into an emergency access': async ({ s, marc, srv }) => {
+      await marc.emergencyAdd(2, 1, (await marc.people()).find((p) => p.id === 2).safetyNumber);
+      const e = [...srv.emergency.values()][0];
+      await s.emergencyStep(e.id, 'request');
+      e.releaseAt = new Date(Date.now() - 1000).toISOString();
+      await marc.emergencyStep(e.id, 'approve').catch(() => {});
+      await s.emergencyOpen(e.id);
+      return s;
+    },
+  };
+  for (const [name, way] of Object.entries(ways)) {
+    it(name, async () => {
+      const srv = vaultServer();
+      const { s: marc } = device(srv, 3);
+      await setUp(marc);
+      const hello = fakeHello();
+      const protect = dpapi();
+      const { s: s0, dir } = device(srv, 2, { hello, protect });
+      await s0.check();
+      const { recoveryKey: rk } = await s0.setup({ password: PW });
+      await s0.confirmSetup();
+      await s0.sync();
+      const real = Buffer.from(s0._keys.userKey);
+      assert.ok(real.some((x) => x !== 0));
+      const own = s0._state.vaults.find((v) => v.kind === 'personal').id;
+      const { id } = await s0.save({ vaultId: own, data: { type: 'login', title: 'Bleibt', fields: { username: 'a', password: 'b' } } });
+      await s0.sync();
+      const s = await way({ s: s0, srv, rk, hello, protect, marc, dir });
+      const same = (what) => assert.ok(Buffer.from(s._keys.userKey).equals(real), `${name}: ${what}`);
+      await new Promise((r) => { setTimeout(r, 10); });
+      same('the key after opening');
+      const opensWith = async (password, what) => {
+        const k = vc.unlock(srv.accounts.get(2), password);
+        assert.ok(Buffer.from(k.userKey).equals(real), `${name}: ${what}`);
+      };
+      // a new password (after a recovery: with its new recovery key)
+      if (s.status().recovering) {
+        const r = await s.completeRecovery({ password: PW3 });
+        assert.ok(Buffer.from(vc.unlockWithRecovery(srv.accounts.get(2), r.recoveryKey).userKey).equals(real), name);
+      } else await s.changePassword({ current: PW, password: PW3 });
+      await opensWith(PW3, 'the new password');
+      same('after a new password');
+      // Hello on again, a member, a trusted person: each gets the real keys
+      await s.setHello({ on: false });
+      await s.setHello({ on: true, password: PW3 });
+      same('after Hello on');
+      const number = (await s.people()).find((p) => p.id === 3).safetyNumber;
+      const v = await s.createVault('Familie');
+      await s.addMember(v.id, 3, 'write', number);
+      const m = srv.vaults.get(v.id).members;
+      const [a, b] = [[2, s], [3, marc]].map(([uid, x]) => vc.openSealed(m.get(uid).sealedKey, x._keys.publicKey, x._keys.secretKey));
+      assert.ok(Buffer.from(a).equals(Buffer.from(b)) && a.some((x) => x !== 0), `${name}: the member`);
+      await s.emergencyAdd(3, 24, number);
+      const e = [...srv.emergency.values()].find((x) => x.grantor === 2);
+      assert.ok(Buffer.from(vc.openSealed(e.sealedKey, marc._keys.publicKey, marc._keys.secretKey)).equals(real), `${name}: the trusted person`);
+      // in again, each way
+      for (const again of [() => s.unlockHello(), () => s.unlock({ password: PW3 })]) {
+        s.lock();
+        await again();
+        same('opened again');
+        assert.equal((await s.entry(id)).data.title, 'Bleibt');
+      }
+    });
+  }
 });

@@ -77,7 +77,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
   const managers = (v) => [...v.members].filter(([, m]) => m.role === 'manage').map(([u]) => u);
   const emView = (e) => ({
     id: e.id, grantor: { id: e.grantor, name: srv.users.get(e.grantor).name }, grantee: { id: e.grantee, name: srv.users.get(e.grantee).name },
-    waitHours: e.waitHours, status: e.status, requestedAt: e.requestedAt, releaseAt: e.releaseAt, grantedAt: e.grantedAt,
+    waitHours: e.waitHours, status: e.status, requestedAt: e.requestedAt, releaseAt: e.releaseAt, grantedAt: e.grantedAt, createdAt: new Date(e.createdAt).toISOString(),
   });
 
   function saveOne(uid, it, device) {
@@ -133,7 +133,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
       }
       if (n === 1 && method === 'PUT') {
         const acc = need(uid);
-        if (B.rev !== acc.rev) throw fail('conflict', { account: accountView(acc) });
+        if (B.rev !== acc.rev || (B.publicKey !== undefined && B.publicKey !== acc.publicKey)) throw fail('conflict', { account: accountView(acc) });
         Object.assign(acc, { kdf: B.kdf, userKeyPw: b64(B.userKeyPw), rev: acc.rev + 1, seq: next(), updatedAt: now() });
         if (B.userKeyRk) acc.userKeyRk = b64(B.userKeyRk);
         return { account: accountView(acc) };
@@ -307,7 +307,7 @@ function vaultServer({ people = [{ id: 2, name: 'Anna' }, { id: 3, name: 'Marc' 
         let e = [...srv.emergency.values()].find((x) => x.grantor === uid && x.grantee === g);
         if (e && e.status !== 'ready') throw fail('conflict');
         if (!e) {
-          e = { id: crypto.randomBytes(12).toString('hex'), grantor: uid, grantee: g, status: 'ready', requestedAt: null, releaseAt: null, grantedAt: null };
+          e = { id: crypto.randomBytes(12).toString('hex'), grantor: uid, grantee: g, status: 'ready', createdAt: now(), requestedAt: null, releaseAt: null, grantedAt: null };
           srv.emergency.set(e.id, e);
         }
         Object.assign(e, { waitHours: B.waitHours, sealedKey: b64(B.sealedKey) });
