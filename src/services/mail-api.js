@@ -22,7 +22,7 @@
  *   GET    …/api/messages/<id>/attachments/<aid>                     → { mediaId, name, mime, size }
  *   GET    …/api/img/<token> · GET cid/<messageId>/<attachmentId>    pictures of the reading frame (binary)
  *                                                                    (cid/ and attachments: 409 busy { reason: 'loading', retryAfter } while the provider sends)
- *   POST   …/api/drafts · PUT/GET/DELETE drafts/<id> · POST drafts/<id>/send { sendAt? }
+ *   POST   …/api/drafts · PUT/GET/DELETE drafts/<id> · GET drafts (the list) · POST drafts/<id>/send { sendAt?, rev? }
  *   POST   …/api/outbox/<id>/cancel · GET outbox · GET contacts?q
  *   GET|POST …/api/ai/<id> · POST ai/<id>/todo/<index> { action }
  *   POST   …/api/messages/<id>/attachments/<aid>/drive/suggest | drive/save · POST messages/<id>/drive/save-all
@@ -97,6 +97,9 @@ function pluginError(err) {
     }
     // Mail 1.9.0: violations / conflicts / decidedBy of rule_violation, resource_busy and already_decided
     Object.assign(detail, mail.refusalDetail(inner));
+    // Mail 1.26.0: 409 conflict — the draft as it is there
+    const draft = inner.code === 'conflict' && inner.draft ? mail.normalizeDraft(inner.draft) : null;
+    if (draft) detail.draft = draft;
     if (Object.keys(detail).length) Object.defineProperty(e, 'detail', { value: detail, enumerable: false, configurable: true });
   } else if (b && typeof b.code !== 'string' && typeof b.error === 'string' && mail.codeOf(b.error)) {
     e.code = b.error;
@@ -492,7 +495,8 @@ class MailApi {
   async createDraft(input) {
     const body = mail.draftBody(input);
     if (!body) throw new MailError('invalid draft', { code: 'invalid' });
-    return this._draft(await this.api('POST', 'drafts', { body, timeout: 120000 }));
+    const r = await this.api('POST', 'drafts', { body, timeout: 120000 });
+    return { ...this._draft(r), ...(r && r.existing === true ? { existing: true } : {}) };
   }
 
   async updateDraft(id, input) {
@@ -500,18 +504,23 @@ class MailApi {
     if (!body) throw new MailError('invalid draft', { code: 'invalid' });
     delete body.replyTo;
     delete body.mode;
+    delete body.clientKey;
     return this._draft(await this.api('PUT', `drafts/${this._id(id)}`, { body, timeout: 120000 }));
   }
 
   async draft(id) { return this._draft(await this.api('GET', `drafts/${this._id(id)}`)); }
+
+  /** Mail 1.26.0: the person's own drafts, the last changed first. */
+  async drafts() { return mail.normalizeDraftList(await this.api('GET', 'drafts')); }
 
   async deleteDraft(id) {
     await this.api('DELETE', `drafts/${this._id(id)}`);
     return { ok: true };
   }
 
-  async send(id, sendAt = null) {
-    const body = {};
+  /** `rev` (Mail 1.26.0): the state the person saw; another one by now → 409 conflict. */
+  async send(id, sendAt = null, rev = null) {
+    const body = mail.posId(rev) ? { rev } : {};
     if (sendAt !== null && sendAt !== undefined) {
       const at = mail.msOf(sendAt);
       if (!at) throw new MailError('invalid time', { code: 'invalid' });

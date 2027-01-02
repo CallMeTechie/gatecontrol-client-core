@@ -848,6 +848,27 @@ describe('MailService', () => {
     assert.ok(svc.editorDoc('<p>x</p>').doc.includes('Nachricht schreiben'));
   });
 
+  it('drafts (Mail 1.26.0): the list, one draft also when it is made twice, a conflict with the draft as it is; an older plugin has none', async () => {
+    const { svc, srv } = await setup();
+    assert.deepEqual(await svc.drafts(), { ok: true, items: [] });
+    srv.state.features.push('drafts');
+    await svc.me();
+    const K = (n) => `schluessel-nummer-${n}`;
+    const input = { to: [{ name: 'Tim Brandt', email: 'tim@firma.de' }], subject: 'Angebot', html: '<p>Hallo</p>', partial: { to: 'Cla' }, clientKey: K(1), saveKey: K(2), attachments: [{ driveNodeId: 7, as: 'copy', key: K(3) }] };
+    const a = (await svc.createDraft(input)).draft;
+    assert.deepEqual([a.rev, a.saveKey, a.partial, a.attachments[0].key, a.existing], [1, K(2), { to: 'Cla', cc: '', bcc: '' }, K(3), undefined]);
+    const b = (await svc.createDraft(input)).draft;
+    assert.deepEqual([b.id, b.existing], [a.id, true]);
+    const l = await svc.drafts();
+    assert.deepEqual(l.items.map((x) => [x.id, x.rev, x.subject, x.snippet, x.to[0].email, x.toCount, x.attachments, x.mode]), [[a.id, 1, 'Angebot', 'Hallo', 'tim@firma.de', 1, 1, null]]);
+    await svc.updateDraft(a.id, { subject: 'Vom Handy', rev: 1, saveKey: K(4), attachments: [{ id: a.attachments[0].id }] });
+    await assert.rejects(svc.updateDraft(a.id, { subject: 'Älter', rev: 1, saveKey: K(5) }), (e) => e.code === 'conflict' && e.detail.draft.subject === 'Vom Handy' && e.detail.draft.rev === 2 && e.detail.draft.saveKey === K(4));
+    await assert.rejects(svc.send(a.id, null, 1), { code: 'conflict' });
+    for (const bad of [{ rev: 'x' }, { saveKey: 'kurz' }, { clientKey: 5 }, { attachments: [{ driveNodeId: 7, as: 'copy', key: 'kurz' }] }]) await assert.rejects(svc.updateDraft(a.id, bad), { code: 'invalid' });
+    await svc.send(a.id, null, 2);
+    assert.deepEqual((await svc.drafts()).items, []);
+  });
+
   it('attachments: open (never executables directly), save as', async () => {
     const openedPaths = [];
     const shell = { openPath: async (p) => { openedPaths.push(p); return ''; } };

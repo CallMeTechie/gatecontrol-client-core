@@ -962,12 +962,15 @@ class MailService extends EventEmitter {
 
   async draft(id) { return this._run(async () => ({ ok: true, draft: await this.api.draft(id) })); }
 
+  /** The drafts (Mail 1.26.0, feature `drafts`; before: none) → { ok, items }. */
+  async drafts() { return this._run(async () => ({ ok: true, ...((await this._has('drafts')) ? await this.api.drafts() : { items: [] }) })); }
+
   async deleteDraft(id) { return this._run(async () => this.api.deleteDraft(id)); }
 
   /** Sends a draft (10 s to undo) or at `sendAt` → { ok, outboxId, undoUntil, sendAt }. */
-  async send(id, sendAt = null) {
+  async send(id, sendAt = null, rev = null) {
     return this._run(async () => {
-      const r = await this.api.send(id, sendAt);
+      const r = await this.api.send(id, sendAt, rev);
       this.emit('outbox', {});
       return { ok: true, ...r, undoUntil: r.undoUntil || this.now() + 10000 };
     });

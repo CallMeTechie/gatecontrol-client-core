@@ -92,7 +92,9 @@ const FEATURES = Object.freeze(['mail', 'ai', 'microsoft', 'drive', 'familyCalen
   // Mail 1.25.0: POST search — the fields of GET search in the body (searchBody)
   'searchPost',
   // „Mit KI“: POST search/understand, search/answer; me.aiSearch says who gets what goes out
-  'aiSearch']);
+  'aiSearch',
+  // Mail 1.26.0: GET drafts (the list), and of a draft rev, saveKey, after, clientKey, partial, the key of an attachment
+  'drafts']);
 const INVITES = Object.freeze(['request', 'cancel', 'reply', 'counter']);
 const PIM_STATES = Object.freeze(['ok', 'syncing', 'auth_failed', 'unreachable', 'consent_required', 'none', 'off']);
 const SCOPE_RE = /^[A-Za-z0-9_.:/-]{1,100}$/;
@@ -532,7 +534,19 @@ function draftAttachment(v) {
   const id = o && posId(o.id);
   if (!id) return null;
   const scan = attachmentScan(o);
-  return { id, name: visibleName(line(o.name, NAME_MAX)) || 'Anhang', size: count(o.size) || 0, mime: line(o.mime, 120), as: o.as === 'link' ? 'link' : 'copy', url: httpsUrl(o.url), ...(scan ? { scan } : {}) };
+  return { id, name: visibleName(line(o.name, NAME_MAX)) || 'Anhang', size: count(o.size) || 0, mime: line(o.mime, 120), as: o.as === 'link' ? 'link' : 'copy', url: httpsUrl(o.url), ...(scan ? { scan } : {}), ...(isDraftKey(o.key) ? { key: o.key } : {}) };
+}
+
+// Mail 1.26.0: names an app gives a save, a new draft, an attachment — what was sent before its answer got lost is known by it
+const DRAFT_KEY_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const isDraftKey = (v) => typeof v === 'string' && DRAFT_KEY_RE.test(v);
+const PARTIAL_MAX = 2000;
+
+/** `partial`: what was typed as a recipient and is no address yet → { to, cc, bcc } (texts). */
+function draftPartial(v) {
+  const o = obj(v) || {};
+  const text = (x) => (typeof x === 'string' ? x.replace(CTRL_LINE_RE, ' ').slice(0, PARTIAL_MAX) : '');
+  return { to: text(o.to), cc: text(o.cc), bcc: text(o.bcc) };
 }
 
 /** A `draft` ({ draft } or the draft itself), or null. */
@@ -558,6 +572,29 @@ function normalizeDraft(v) {
       const name = kind === 'attachment_gone' ? visibleName(line(x.name, NAME_MAX)) : null;
       return { kind, text: line(x.text, 500), ...(aid ? { attachmentId: aid } : {}), ...(name ? { name } : {}) };
     }).filter(Boolean).slice(0, 10),
+    // Mail 1.26.0 (null without): which state it is, and whose save was the last
+    rev: posId(o.rev),
+    saveKey: isDraftKey(o.saveKey) ? o.saveKey : null,
+    mode: oneOf(MODES, o.mode),
+    replyTo: posId(o.replyTo),
+    partial: draftPartial(o.partial),
+    updatedAt: msOf(o.updatedAt),
+  };
+}
+
+/** GET drafts (Mail 1.26.0) → { items: [{ id, rev, accountId, to (≤ 3), toCount, subject, snippet, attachments (how many), mode, updatedAt }] }. */
+function normalizeDraftList(v) {
+  return {
+    items: arr(obj(v) && v.items).map((x) => {
+      const o = obj(x);
+      const id = o && posId(o.id);
+      if (!id) return null;
+      const to = addresses(o.to).slice(0, 3);
+      return {
+        id, rev: posId(o.rev), accountId: posId(o.accountId), to, toCount: Math.max(count(o.toCount) || 0, to.length), subject: line(o.subject, SUBJECT_MAX) || '',
+        snippet: line(o.snippet, 300) || '', attachments: count(o.attachments) || 0, mode: oneOf(MODES, o.mode), updatedAt: msOf(o.updatedAt),
+      };
+    }).filter(Boolean).slice(0, 200),
   };
 }
 
@@ -879,6 +916,11 @@ function draftAtt(v) {
   const o = obj(v);
   if (!o) return null;
   if (posId(o.id) && Object.keys(o).every((k) => k === 'id' || k === 'name' || k === 'size')) return { id: posId(o.id) };
+  if (o.key !== undefined) {
+    const { key, ...rest } = o;
+    const a = isDraftKey(key) ? draftAtt(rest) : null;
+    return a && { ...a, key };
+  }
   if (isMediaId(o.mediaId)) {
     const name = line(o.name, NAME_MAX);
     return name ? { mediaId: o.mediaId, name } : { mediaId: o.mediaId };
@@ -939,6 +981,17 @@ function draftBody(v) {
     b.mode = o.mode;
   }
   if (b.mode && !b.replyTo) return null;
+  for (const k of ['saveKey', 'clientKey', 'after']) {
+    if (o[k] === undefined || o[k] === null) continue;
+    if (!isDraftKey(o[k])) return null;
+    b[k] = o[k];
+  }
+  if (o.rev !== undefined && o.rev !== null) {
+    if (!posId(o.rev)) return null;
+    b.rev = posId(o.rev);
+  }
+  if (o.partial === null) b.partial = null;
+  else if (o.partial !== undefined) b.partial = draftPartial(o.partial);
   if (o.attachments !== undefined) {
     if (!Array.isArray(o.attachments) || o.attachments.length > 100) return null;
     const list = o.attachments.map(draftAtt);
@@ -1457,6 +1510,7 @@ module.exports = {
   normalizeMessage,
   normalizeThread,
   normalizeDraft,
+  normalizeDraftList,
   normalizeSend,
   normalizeOutbox,
   normalizeContacts,

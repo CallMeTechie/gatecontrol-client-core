@@ -155,13 +155,19 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
   }
 
   function draftOut(d) {
-    return { id: d.id, accountId: d.accountId, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, html: d.html, attachments: d.attachments.map(({ device, ...a }) => a), warnings: d.warnings };
+    return { id: d.id, accountId: d.accountId, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, html: d.html, attachments: d.attachments.map(({ device, ...a }) => a), warnings: d.warnings,
+      ...(state.features.includes('drafts') ? { rev: d.rev, saveKey: d.saveKey || null, mode: d.mode || null, replyTo: d.replyTo || null, partial: { to: '', cc: '', bcc: '', ...(d.partial || {}) }, updatedAt: d.updatedAt } : {}) };
   }
+  /** Mail 1.26.0 (feature `drafts`): a change on an older state is a conflict, unless it follows the save it names (`after`). */
+  const draftConflict = (d, b) => state.features.includes('drafts') && b.rev !== undefined && b.rev !== d.rev && !(b.rev + 1 === d.rev && b.after && b.after === d.saveKey);
 
   function applyAtts(d, list) {
     const out = [];
     for (const a of list || []) {
       if (a.id) { const keep = d.attachments.find((x) => x.id === a.id); if (keep) out.push(keep); continue; }
+      const had = a.key && d.attachments.find((x) => x.key === a.key);
+      if (had) { out.push(had); continue; }
+      const before = out.length;
       if (a.mediaId) {
         const m = state.media.get(a.mediaId);
         if (!m) return 'invalid';
@@ -176,6 +182,7 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
         out.push({ id: ++nextId, name: big ? 'Preisliste 2027.xlsx' : `Datei ${a.driveNodeId}.pdf`, size: big ? 46e6 : 340000, mime: 'application/pdf', as: big ? 'link' : a.as, url: a.as === 'link' || big ? `https://drive.example.com/s/${a.driveNodeId}` : undefined });
         if (big && a.as === 'copy') d.warnings.push({ kind: 'too_large', text: 'Preisliste 2027.xlsx ist zu groß und wird als Link geschickt.' });
       }
+      if (a.key && state.features.includes('drafts') && out.length > before) out[out.length - 1].key = a.key;
     }
     d.attachments = out;
     return null;
@@ -610,7 +617,15 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
     }
 
     // ── writing ──
+    if (req.method === 'GET' && route === 'drafts' && state.features.includes('drafts')) {
+      const waits = new Set([...state.outbox.values()].map((o) => o.draftId));
+      const items = [...state.drafts.values()].filter((d) => !waits.has(d.id) && !(d.mode && d.rev === 1)).sort((a, b) => b.updatedAt - a.updatedAt)
+        .map((d) => ({ id: d.id, rev: d.rev, accountId: d.accountId, to: d.to.slice(0, 3), toCount: d.to.length, subject: d.subject, snippet: d.html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160), attachments: d.attachments.length, mode: d.mode || null, updatedAt: d.updatedAt }));
+      return json(res, 200, { items });
+    }
     if (req.method === 'POST' && route === 'drafts') {
+      const had = body.clientKey && state.features.includes('drafts') ? [...state.drafts.values()].find((x) => x.clientKey === body.clientKey) : null;
+      if (had) return json(res, 200, { draft: draftOut(had), existing: true });
       const d = { id: ++nextId, accountId: body.accountId || 1, to: body.to || [], cc: body.cc || [], bcc: body.bcc || [], subject: body.subject || '', html: body.html || '', attachments: [], warnings: [] };
       if (body.mode && body.replyTo) {
         const src = state.messages.get(body.replyTo);
@@ -623,8 +638,10 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
       const bad = applyAtts(d, body.attachments || []);
       if (bad && body.attachments && body.attachments.length) return err(res, 400, bad);
       if (!d.subject) d.warnings.push({ kind: 'no_subject', text: 'Kein Betreff' });
+      Object.assign(d, { rev: body.mode && body.html === undefined ? 1 : body.mode ? 2 : 1, saveKey: body.saveKey, clientKey: body.clientKey, mode: body.mode, replyTo: body.replyTo, partial: body.partial, updatedAt: Date.now() });
       state.drafts.set(d.id, d);
       state.lastDraftBody = body;
+      if (state.loseDraftAnswer) { state.loseDraftAnswer = false; req.socket.destroy(); return undefined; }
       return json(res, 200, { draft: draftOut(d) });
     }
     if (seg[0] === 'drafts' && /^\d+$/.test(seg[1] || '')) {
@@ -632,7 +649,10 @@ async function mailServer({ plugin = true, allowed = true, features = ['mail', '
       if (!d) return err(res, 404, 'not_found');
       if (req.method === 'GET' && seg.length === 2) return json(res, 200, { draft: draftOut(d) });
       if (req.method === 'DELETE' && seg.length === 2) { state.drafts.delete(d.id); return json(res, 200, { ok: true }); }
+      if (['PUT', 'POST'].includes(req.method) && draftConflict(d, body)) return err(res, 409, 'conflict', { draft: draftOut(d) });
       if (req.method === 'PUT' && seg.length === 2) {
+        Object.assign(d, { rev: d.rev + 1, saveKey: body.saveKey, updatedAt: Date.now() });
+        if (body.partial !== undefined) d.partial = body.partial;
         for (const k of ['accountId', 'to', 'cc', 'bcc', 'subject', 'html']) if (body[k] !== undefined) d[k] = body[k];
         d.warnings = [];
         if (body.attachments !== undefined) {
