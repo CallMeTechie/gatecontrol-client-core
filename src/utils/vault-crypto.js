@@ -105,6 +105,19 @@ function unwrap(key, data, ad) {
   }
 }
 
+/**
+ * The user key wrapped for the server with the master or the recovery key — never one overwritten by a lock, and opened
+ * again before anything is sent: after a recovery nothing else would hold it.
+ */
+function wrapUserKey(key, userKey, ad, nonce) {
+  const out = wrap(key, liveKey(userKey), ad, nonce);
+  const back = unwrap(key, out, ad);
+  const ok = back.length === KEY_BYTES && sodium.memcmp(back, userKey);
+  sodium.memzero(back);
+  if (!ok) throw new VaultCryptoError('invalid', 'user key');
+  return b64(out);
+}
+
 /** crypto_box_seal: only the holder of the recipient's secret key opens it. */
 const seal = (key, publicKey) => sodium.crypto_box_seal(liveKey(key), bytes(publicKey, 32, 'publicKey'));
 
@@ -252,8 +265,8 @@ function createAccount(password, personalName, opts = {}) {
   const n = rnd.nonces || [];
   const body = {
     kdf,
-    userKeyPw: b64(wrap(mk, userKey, AD.userKeyPw, n[0])),
-    userKeyRk: b64(wrap(recovery, userKey, AD.userKeyRk, n[1])),
+    userKeyPw: wrapUserKey(mk, userKey, AD.userKeyPw, n[0]),
+    userKeyRk: wrapUserKey(recovery, userKey, AD.userKeyRk, n[1]),
     publicKey: b64(pair.publicKey),
     privateKeyEnc: b64(wrap(userKey, pair.privateKey, AD.privateKey, n[2])),
     personal: {
@@ -300,7 +313,7 @@ function unlockWithRecovery(account, recoveryText) {
 function changePassword(account, keys, newPassword, opts = {}) {
   const kdf = opts.kdf || newKdf(opts);
   const mk = masterKey(newPassword, kdf);
-  const body = { rev: account.rev, kdf, userKeyPw: b64(wrap(mk, keys.userKey, AD.userKeyPw, opts.nonce)) };
+  const body = { rev: account.rev, kdf, userKeyPw: wrapUserKey(mk, keys.userKey, AD.userKeyPw, opts.nonce) };
   sodium.memzero(mk);
   return body;
 }
@@ -312,7 +325,7 @@ function changePassword(account, keys, newPassword, opts = {}) {
 function recover(account, keys, newPassword, opts = {}) {
   const body = changePassword(account, keys, newPassword, opts);
   const rk = opts.recoveryKey ? bytes(opts.recoveryKey, KEY_BYTES, 'recoveryKey').slice() : sodium.randombytes_buf(KEY_BYTES);
-  body.userKeyRk = b64(wrap(rk, keys.userKey, AD.userKeyRk, opts.rkNonce));
+  body.userKeyRk = wrapUserKey(rk, keys.userKey, AD.userKeyRk, opts.rkNonce);
   const recoveryKey = formatRecoveryKey(rk);
   sodium.memzero(rk);
   return { body, recoveryKey };
