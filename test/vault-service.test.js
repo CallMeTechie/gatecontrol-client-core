@@ -486,7 +486,6 @@ describe('VaultService: shared vaults and key changes', () => {
       srv.offline = true;
       await marc.save({ vaultId: fam.id, data: login('Wartet') });
       await marc.flush();
-      srv.offline = false;
       const real = fs.promises.readFile;
       let held = 2;
       tt.mock.method(fs.promises, 'readFile', (f, ...a) => (/vault-[0-9a-f]+\.json$/.test(String(f)) && held-- > 0
