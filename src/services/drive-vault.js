@@ -42,6 +42,7 @@ const os = require('os');
 const MessengerApi = require('./messenger-api');
 const drive = require('../utils/drive');
 const V = require('../utils/drive-vault');
+const { sure } = require('../utils/steady-store');
 
 const { MessengerError: DriveError } = MessengerApi;
 
@@ -173,7 +174,7 @@ class DriveVault {
       const all = (this.store && this.store.get(this.storeKey)) || {};
       const devices = all && typeof all.devices === 'object' && all.devices ? { ...all.devices } : {};
       devices[this._scopeKey()] = { pub, enc, at: this.now() };
-      this.store.set(this.storeKey, { v: 1, devices });
+      sure(this.store).set(this.storeKey, { v: 1, devices });
     } catch (err) {
       throw new DriveError(`device key not stored: ${err.message}`, { code: 'vault_unsupported' });
     }
