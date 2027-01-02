@@ -24,12 +24,13 @@ fn service(name: &str, rights: u32) -> Result<Handle, Failed> {
     }
 }
 
-fn stop(s: &Handle) -> Result<(), Failed> {
+/// Anhalten und warten, bis er wirklich weg ist
+pub fn stop(s: SC_HANDLE) -> Result<(), Failed> {
     let mut now = SERVICE_STATUS::default();
-    let _ = unsafe { ControlService(s.0, SERVICE_CONTROL_STOP, &mut now) };
+    let _ = unsafe { ControlService(s, SERVICE_CONTROL_STOP, &mut now) };
     let until = Instant::now() + ENDS;
     loop {
-        unsafe { QueryServiceStatus(s.0, &mut now) }.map_err(failed("service"))?;
+        unsafe { QueryServiceStatus(s, &mut now) }.map_err(failed("service"))?;
         if now.dwCurrentState == SERVICE_STOPPED {
             return Ok(());
         }
@@ -48,7 +49,7 @@ pub fn run() -> Result<bool, Failed> {
         let _ = unsafe { StartServiceW(filters.0, None) };
     }
     let s = service(SERVICE, SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG);
-    let stopped = s.as_ref().map_err(|f| *f).and_then(stop);
+    let stopped = s.as_ref().map_err(|f| *f).and_then(|s| stop(s.0));
     // Zuerst merken: Sonst stellte der Dienst sie wieder her, gleich oder nach dem nächsten Hochfahren
     let kept = folder::place().ok().map(|dir| Store::new(&dir)).is_some_and(|s| s.remember(&Memory { suspended: true, ..s.memory() }).is_ok());
     if let (false, Ok(s)) = (kept, &s) {

@@ -2,6 +2,10 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Die Nummer dieser Fassung: Der Installer der App setzt sie, größer heißt neuer (src/setup.rs)
+    println!("cargo:rerun-if-env-changed=GC_VPN_NUMBER");
+    let number = std::env::var("GC_VPN_NUMBER").ok().filter(|n| n.parse::<u64>().is_ok_and(|n| n > 0)).unwrap_or("1".into());
+    println!("cargo:rustc-env=GC_VPN_NUMBER={number}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -12,6 +16,7 @@ fn main() {
     // Der Notausgang braucht Administratorrechte und die Fenster von Windows; alles andere nimmt, was es bekommt.
     resources("", "GateControl – Dienst für das VPN", "gc-vpn-service.exe", "asInvoker");
     resources("gc-vpn-unblock", "GateControl: Internetsperre aufheben", "gc-vpn-unblock.exe", "requireAdministrator");
+    resources("gc-vpn-setup", "GateControl – Dienst für das VPN einrichten", "gc-vpn-setup.exe", "requireAdministrator");
 }
 
 /// `only`: für dieses Programm; leer: für alle anderen

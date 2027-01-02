@@ -85,10 +85,22 @@ mod win {
     }
 
     pub fn adapter() {
-        let r = gc_vpn::win::tunnel::like_the_app(|| {
-            println!("\"up\"");
-            let _ = io::stdin().read_to_end(&mut Vec::new());
-        });
+        // Richtet Windows gerade noch den Adapter des Dienstes ein, lehnt es einen zweiten mit ERROR_TRANSACTIONAL_CONFLICT ab. Die App
+        // versucht es dann nach einem Moment wieder; hier ebenso, und nur dabei.
+        const CONFLICT: u32 = 6800;
+        let mut tries = 0;
+        let r = loop {
+            let r = gc_vpn::win::tunnel::like_the_app(|| {
+                println!("\"up\"");
+                let _ = io::stdin().read_to_end(&mut Vec::new());
+            });
+            tries += 1;
+            if r != Err(CONFLICT) || tries == 20 {
+                break r;
+            }
+            eprintln!("adapter: {CONFLICT}, again");
+            std::thread::sleep(Duration::from_millis(500));
+        };
         if let Err(code) = r {
             println!("{code}");
         }
