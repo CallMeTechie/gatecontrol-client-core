@@ -155,6 +155,19 @@ describe('a server behind a firewall for a while', () => {
     assert.equal(next._refusedAll().length, 1, 'and they cannot throw it away');
   });
 
+  it('what was refused cannot be stored now (the settings file is held): it stays in its queue', async () => {
+    const { g, svc, store, add } = await notes();
+    g.blocked = PAGE;
+    await add('Brot', 'waits-00001');
+    store.sure = { set() { throw new Error('EPERM'); } };
+    g.blocked = [400, '{"code":"invalid"}', { 'Content-Type': 'application/json' }];
+    await svc._shopFlush();
+    assert.equal(svc.unsent(), 1);
+    delete store.sure;
+    await svc._shopFlush();
+    assert.deepEqual([svc.unsent(), svc.refused().shop.map((x) => x.op.text)], [0, ['Brot']]);
+  });
+
   it('single lines the server did not take are kept as well; a tick of something that is gone is not', async () => {
     const { g, svc, on } = await notes();
     g.blocked = PAGE;

@@ -408,6 +408,15 @@ describe('DriveService: vault folders', () => {
     assert.deepEqual((await fresh.svc.folder(made.node.id)).items.map((n) => n.name), ['neu.txt']);
   });
 
+  it('the device key cannot be stored now (the settings file is held): no vault is made with it', async () => {
+    const { srv } = await setup();
+    const store = createMemoryStore();
+    store.sure = { set() { throw new Error('EPERM'); } };
+    const { svc } = await service(srv, { store });
+    await assert.rejects(svc.vaultCreate(1, 'X'), (e) => e.code === 'vault_unsupported' && /not stored/.test(e.message));
+    assert.equal(srv.state.requests.some((r) => r.path.endsWith('/api/vaults') && r.method === 'POST'), false);
+  });
+
   it('without safeStorage no vault; Drives without the feature are not asked', async () => {
     const { srv } = await setup();
     const none = await service(srv, { protect: { available: () => false, encrypt() { throw new Error('x'); }, decrypt() { throw new Error('x'); } } });

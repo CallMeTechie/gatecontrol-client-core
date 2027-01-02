@@ -78,6 +78,7 @@ const { openExternalSafely } = require('../utils/external-url');
 const { dialogPath: defaultDialogPath } = require('../utils/user-folders');
 const { accountJob, accountChanged, sharedCheck, ownerOf, storedOwner, whose, whyUnsure } = require('../utils/account-job');
 const Kind = require('../utils/answer-kind');
+const { sure } = require('../utils/steady-store');
 
 const { MessengerError: NotesError } = MessengerApi;
 const NV = NotesVault.crypto;
@@ -773,9 +774,10 @@ class NotesService extends EventEmitter {
     })).filter((g) => g.shop.length || g.events.length);
   }
 
-  _saveRefused(all) {
+  /** `must`: only what is certainly stored may leave its queue. */
+  _saveRefused(all, { must = false } = {}) {
     this._refusedHere = all;
-    try { this.store?.set(REFUSED_KEY, all); } catch (err) { this.log.warn(`Notizen: what was refused is not stored: ${err.message}`); return false; }
+    try { (must ? sure(this.store) : this.store)?.set(REFUSED_KEY, all); } catch (err) { this.log.warn(`Notizen: what was refused is not stored: ${err.message}`); return false; }
     return true;
   }
 
@@ -800,7 +802,7 @@ class NotesService extends EventEmitter {
     const owner = this._ownerFor(shop.length ? SHOP_QUEUE_KEY : EVENT_QUEUE_KEY);
     const same = all.filter((g) => (owner && g.owner ? whose(g.owner, owner) === 'same' : !owner && !g.owner && g.scope === this._scopeNow()));
     if (same.reduce((n, g) => n + g.shop.length + g.events.length, 0) + shop.length + events.length > REFUSED_MAX) return false;
-    if (!this._saveRefused([...all, { scope: this._scopeNow(), owner, at: this.now(), code, shop, events }])) return false;
+    if (!this._saveRefused([...all, { scope: this._scopeNow(), owner, at: this.now(), code, shop, events }], { must: true })) return false;
     this.emit('refused', this.refused());
     return true;
   }
