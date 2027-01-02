@@ -72,6 +72,7 @@ class NotesVault extends DriveVault {
       if (this._still(scope)) {
         this._learn(id, { keyVersion: 1, tk, deviceId: dev.id, recoveryPub: body.recoveryPub, now: true });
         this._current.set(id, 1);
+        this._asked.set(id, this.now());
       }
       // locked meanwhile: it is made and its recovery key is shown, but it stays closed
       if (this._locks === locks) {

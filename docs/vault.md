@@ -568,8 +568,14 @@ confirmed.
 The vault's key of now makes the ones before it *earlier* keys: they only open. Names the server one of them again (a backup
 was put in on the server), a person is asked once (`check: 'key'`, `checkKind` / `kind`: `'earlier'`; a key not seen before:
 `'new'`; the personal vault, when the record is gone: `'personal'`, with
-`entries: { total, opens }` — every entry here and every waiting change tried with that key alone; it is accepted only when all open). Drive and Notes do the same per vault (`top` in the record of
+`entries: { total, opens, titles, seen }` — every entry here and every waiting change tried with that key alone. None opens:
+refused. Only some: the person looks at their titles; what does not open stays, a waiting change like that is not sent.
+`confirmKeys` takes `seen`, which stands for exactly that answer). Drive and Notes do the same per vault (`top` in the record of
 known keys). A key made for a change whose answer never came is forgotten before the next attempt.
+
+Before anything waiting is sent, the app looks whether the vaults still have the keys known here: the server compares the
+generation alone, and after a backup another key can have the same one. Drive and Notes ask for a vault's keys again before a
+write when that was more than 30 s ago, and once more after an upload (`sure()`).
 
 Older keys stay known, so a save made before a key change goes out after a lock, and a **backup brought back** reads as
 before. Is the server's state older than the copy (`epoch` of the sync changed, or its counter or a key generation went

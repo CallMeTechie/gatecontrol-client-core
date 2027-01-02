@@ -213,6 +213,40 @@ for (const [name, Class, F] of [['Drive', DriveVault, V], ['Notizen', NotesVault
       assert.deepEqual([s.checkOf(x.id), s.current(x.id).keyVersion], [null, 2]);
     });
 
+    it('another key of the same generation by now: looked at before anything is written, also after a long upload; nothing goes out with the old one', async () => {
+      const x = await pc(Class, F);
+      const before = structuredClone(x.srv.keys);
+      await x.s.open(x.id);
+      x.add(true);
+      await x.s.open(x.id, { fresh: true });
+      const mine = x.s.current(x.id).tk;
+      assert.equal(await x.s.withCurrent(x.id, async (cur) => cur.keyVersion), 2);
+      // a backup, and another change: generation 2 again, with another key
+      const other = () => {
+        x.srv.keys = structuredClone(before);
+        x.srv.keyVersion = 1;
+        x.add(true);
+      };
+      other();
+      let t = Date.now() + 60000;
+      x.s.now = () => t;
+      const sent = [];
+      await assert.rejects(x.s.withCurrent(x.id, async (cur) => { sent.push(cur.tk); }), code('vault_key_check'));
+      await assert.rejects(x.s.approve(x.id, 'd', 'n'), code('vault_key_check'));
+      assert.deepEqual([sent.length, x.s.keyCheck(x.id).kind], [0, 'new']);
+      x.s.confirmKey(x.id, x.s.keyCheck(x.id).code);
+      await x.s.withCurrent(x.id, async (cur) => { assert.ok(!cur.tk.equals(mine)); });
+      // while a file goes up
+      const at = x.srv.keyVersion;
+      await assert.rejects(x.s.withCurrent(x.id, async (cur) => {
+        other();
+        t += 60000;
+        await x.s.sure(x.id, cur);
+        sent.push(cur.tk);
+      }), code('vault_key_check'));
+      assert.deepEqual([sent.length, x.srv.keyVersion], [0, at]);
+    });
+
     it('a record of a version before this one: nothing is asked at first, from then on an earlier key is', async () => {
       const x = await pc(Class, F);
       await x.s.open(x.id);

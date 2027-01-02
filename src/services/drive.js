@@ -2829,6 +2829,8 @@ class DriveService extends EventEmitter {
           signal: job.abort ? job.abort.signal : null,
         });
         this._live(job);
+        await this.vault.sure(vaultId, cur); // (a large file takes its time)
+        this._live(job);
         const { nameCipher } = this.vault.encryptName(vaultId, name, cur);
         return this.api.commit({ mediaId: up.mediaId, parentId: job.folderId, mtime: job.mtime, encrypted: { nameCipher, keyVersion: cur.keyVersion, name: opaque, onConflict: opaque ? 'version' : 'rename' } });
       });

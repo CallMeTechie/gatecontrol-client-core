@@ -48,6 +48,7 @@ const { MessengerError: DriveError } = MessengerApi;
 
 const STORE_KEY = 'driveVault';
 const RETRY_OPEN_MS = 30 * 1000;
+const KEYS_SURE_MS = 30 * 1000; // sure(): the keys asked for this long ago are asked for again before a write
 const NAMES_MAX = 20000;
 
 function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
@@ -88,6 +89,7 @@ class DriveVault {
     this._states = new Map();  // vaultId → { state, at }
     this._names = new Map();   // node id → { name, vaultId } (decrypted)
     this._opening = new Map();
+    this._asked = new Map();   // vaultId → when its keys were asked for last (sure())
     this._wraps = new Map();   // `${vaultId} ${keyVersion}` → the wrap its key in memory came from
     this._known = null;        // this server's known keys (_knownOf)
     this._locks = 0;           // +1 on every forget() / clear(): a flow of an earlier unlock stops
@@ -104,6 +106,7 @@ class DriveVault {
     for (const m of this._keys.values()) for (const k of m.values()) this.V.wipe(k);
     this._keys.clear();
     this._states.clear();
+    this._asked.clear();
     this._names.clear();
     this._opening.clear();
   }
@@ -115,6 +118,7 @@ class DriveVault {
     this._keys.clear();
     this._current.clear();
     this._states.clear();
+    this._asked.clear();
     this._names.clear();
     this._opening.clear();
     this._wraps.clear();
@@ -434,6 +438,7 @@ class DriveVault {
     const priv = this._private();
     try {
       this._addKeys(id, r.keys, priv, this._device.publicRaw);
+      this._asked.set(id, this.now());
     } finally {
       this.V.wipe(priv);
     }
@@ -471,8 +476,21 @@ class DriveVault {
     return { keyVersion: want, tk };
   }
 
+  /**
+   * Before something is written: are the keys here still the vault's? Asked again when that was a while ago — the server compares
+   * the generation only, and after a backup was put in there can be another key of the same one. `cur`: the key a longer write
+   * (an upload) began with; another one by now → 'stale_key', withCurrent() starts over.
+   */
+  async sure(vaultId, cur = null) {
+    if (this.isOpen(vaultId) && this.now() - (this._asked.get(vaultId) || 0) >= KEYS_SURE_MS) await this.open(vaultId, { fresh: true });
+    if (!cur) return;
+    const now = this.current(vaultId);
+    if (now.keyVersion !== cur.keyVersion || this.V.keyPrint(now.tk) !== this.V.keyPrint(cur.tk)) throw new DriveError('the vault has another key by now', { code: 'stale_key' });
+  }
+
   /** Runs `fn(current)` and, on 409 stale_key, once more after fetching the keys again. */
   async withCurrent(vaultId, fn) {
+    await this.sure(vaultId);
     try {
       return await fn(this.current(vaultId));
     } catch (err) {
@@ -579,6 +597,7 @@ class DriveVault {
       if (this._still(scope)) {
         this._learn(id, { keyVersion: 1, tk, deviceId: dev.id, recoveryPub: body.recoveryPub, now: true });
         this._current.set(id, 1);
+        this._asked.set(id, this.now());
       }
       // locked meanwhile: it is made and its recovery key is shown, but it stays closed
       if (this._locks === locks) {
@@ -625,6 +644,7 @@ class DriveVault {
    */
   async approve(vaultId, deviceId, safetyNumber) {
     const scope = this.scope();
+    await this.sure(vaultId);
     const h = this._hold(vaultId);
     try {
       const d = (await this.devices(vaultId)).find((x) => x.deviceId === deviceId);
@@ -687,6 +707,7 @@ class DriveVault {
       for (const [kv, tk] of keys) if (!m.has(kv)) m.set(kv, tk);
       this._keys.set(vaultId, m);
       this._judge(vaultId, []);
+      this._asked.set(vaultId, this.now());
       this._states.set(vaultId, { state: 'open', at: this.now() });
       // the versions the recovery key did not have (none, normally) come with the device's own keys
       await this.open(vaultId, { fresh: true }).catch(() => null);
@@ -707,6 +728,7 @@ class DriveVault {
    */
   async rotate(vaultId, { devices: shown = [], newRecovery = false } = {}) {
     const scope = this.scope();
+    await this.sure(vaultId);
     const h = this._hold(vaultId);
     const { keys } = h;
     const before = keys.get(h.keyVersion);

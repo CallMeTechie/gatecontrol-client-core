@@ -49,13 +49,13 @@
  *   vault:addMember        ({ vaultId, userId, role, safetyNumber }) → { ok, vault }
  *   vault:setRole          ({ vaultId, userId, role }) → { ok, vault }
  *   vault:removeMember     ({ vaultId, userId }) → { ok, vault }   (vault null after leaving)
- *   vault:keyCheck         ({ vaultId }) → { ok, check: null | 'key' | 'members', kind? ('new' | 'earlier' | 'personal'), entries? ({ total, opens }), code, denied, members: [{ userId, name, safetyNumber, changed }] }
+ *   vault:keyCheck         ({ vaultId }) → { ok, check: null | 'key' | 'members', kind? ('new' | 'earlier' | 'personal'), entries? ({ total, opens, titles, seen }), code, denied, members: [{ userId, name, safetyNumber, changed }] }
  *   vault:export:encrypted ({ password }) → { ok, path, count }   every entry as an encrypted file (Save dialog); vault:import:parse takes it with { password }
  *   vault:account:restore  ({ password }) → { ok, status }   status().gone 'none': the account set up again from the copy, this master password stays
  *   vault:account:drop-copy ({ confirmed: true }) → { ok, status }   status().gone: the copy on this device goes
  *   vault:lost:take        ({ vaultId }) → { ok, vaultId }   a vault the server does not list any more (vaults()[].lost): its entries into a new one
  *   vault:lost:remove      ({ vaultId, confirmed: true }) → { ok }   its copy here goes
- *   vault:confirmKeys      ({ vaultId, code, deny? } | { vaultId, members: [{ userId, safetyNumber }] }) → like keyCheck ('safety': not what was shown)
+ *   vault:confirmKeys      ({ vaultId, code, deny?, entries? (the `seen` of keyCheck's entries: the own vault) } | { vaultId, members: [{ userId, safetyNumber }] }) → like keyCheck ('safety': not what was shown)
  *   vault:emergency        () → { ok, granted, received }                       (granted: `check` — to be asked once)
  *   vault:emergencyChecked ({ id }) → { ok }                                    (not asked again)
  *   vault:emergencyAdd     ({ userId, waitHours, safetyNumber }) → { ok, emergency }
@@ -267,7 +267,7 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
     const members = Array.isArray(a.members) ? a.members.slice(0, 50) : null;
     if (!vault.isId(a.vaultId) || (members ? !members.every((m) => m && userId(m.userId) && typeof m.safetyNumber === 'string' && m.safetyNumber.length <= 80)
       : typeof a.code !== 'string' || !/^[0-9a-f]{16}$/.test(a.code))) return invalid();
-    return s.confirmKeys(a.vaultId, members ? { members } : { code: a.code, deny: a.deny === true });
+    return s.confirmKeys(a.vaultId, members ? { members } : { code: a.code, deny: a.deny === true, entries: typeof a.entries === 'string' && /^[0-9a-f]{16}$/.test(a.entries) ? a.entries : null });
   }));
 
   // emergency access

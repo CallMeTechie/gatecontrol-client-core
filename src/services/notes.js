@@ -1341,6 +1341,7 @@ class NotesService extends EventEmitter {
       if (patch.position !== undefined) body.position = patch.position;
       if (patch.name !== undefined) {
         if (vid) {
+          await this.vault.sure(vid);
           const c = this.vault.encryptName(vid, patch.name);
           body.nameCipher = c.nameCipher;
           this.vaultLock.touch();
@@ -1555,6 +1556,7 @@ class NotesService extends EventEmitter {
               try {
                 const enc = await NV.encryptFile(cur.tk, vid, cur.keyVersion, p, tmp);
                 const up = await this.api.upload({ path: tmp, size: enc.cipherSize, mime: 'application/octet-stream' });
+                await this.vault.sure(vid, cur); // (a large file takes its time)
                 return this.api.addAttachment({ kind, refId, mediaId: up.mediaId, nameCipher: NV.encryptName(cur.tk, vid, cur.keyVersion, name) });
               } finally {
                 await fs.promises.rm(tmp, { force: true }).catch(() => {});

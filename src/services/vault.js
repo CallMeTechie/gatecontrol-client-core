@@ -911,18 +911,23 @@ class VaultService extends EventEmitter {
   }
 
   /**
-   * For the question about the own vault: all its entries here and the changes still waiting, each tried now with the key that is
-   * asked about and with no other (that key never changes, and one entry that opens proves nothing) → { total, opens }.
+   * For the question about the own vault: every entry here, with a change of it that still waits, tried now with the key that is
+   * asked about and with no other → { total, opens, titles (of the ones it opens), seen }. `seen` stands for exactly this answer:
+   * the confirmation names it. One that does not open may be damaged, or the key somebody else's: the person looks at the titles.
    */
   _askEntries(v) {
     const key = this._askedKey(v);
-    const all = [
-      ...[...this._state.items.values()].filter((i) => i.vaultId === v.id && i.blob),
-      ...this._state.outbox.filter((o) => o.vaultId === v.id && o.blob).map((o) => ({ id: o.id, vaultId: o.vaultId, rev: o.baseRev + 1, blob: o.blob })),
-    ];
-    let opens = 0;
-    for (const i of all) { try { vc.decryptItem(key, i); opens++; } catch { /* another key's, or damaged */ } }
-    return { total: all.length, opens };
+    const entries = new Map(); // id → its title, null: not (all of it) opened
+    const put = (i) => {
+      let title = null;
+      try { title = String(vc.decryptItem(key, i).title || ''); } catch { /* another key's, or damaged */ }
+      entries.set(i.id, entries.get(i.id) === null ? null : title);
+    };
+    for (const i of this._state.items.values()) if (i.vaultId === v.id && i.blob) put(i);
+    for (const o of this._state.outbox) if (o.vaultId === v.id && o.blob) put({ id: o.id, vaultId: o.vaultId, rev: o.baseRev + 1, blob: o.blob });
+    const open = [...entries].filter(([, title]) => title !== null).sort((a, b) => a[1].localeCompare(b[1], 'de', { sensitivity: 'base' }) || (a[0] < b[0] ? -1 : 1));
+    const seen = crypto.createHash('sha256').update(JSON.stringify([trust.keyCode(key), entries.size, open])).digest('hex').slice(0, 16);
+    return { total: entries.size, opens: open.length, titles: open.map(([, title]) => title), seen };
   }
 
   /** What a person has to look at before this vault goes on: null | 'key' (a new key) | 'members' (before a key change). */
@@ -935,7 +940,7 @@ class VaultService extends EventEmitter {
   }
 
   /**
-   * What is asked about a vault → { check: null | 'key' | 'members', kind? ('new' | 'earlier' | 'personal', with 'key'), entries? ('personal': { total, opens }, _askEntries()), code, denied, members: [{ userId, name, safetyNumber,
+   * What is asked about a vault → { check: null | 'key' | 'members', kind? ('new' | 'earlier' | 'personal', with 'key'), entries? ('personal': { total, opens, titles, seen }, _askEntries()), code, denied, members: [{ userId, name, safetyNumber,
    * changed }] }. 'key': the vault got a new key that this app cannot place (changed by an older app); until a person
    * confirms it, entries stay readable and changes wait on this device (`denied`: a person said that nobody made it —
    * the same, and the page keeps warning). 'members': the vault needs a new key, and these
@@ -952,10 +957,10 @@ class VaultService extends EventEmitter {
   }
 
   /**
-   * A person confirmed what keyCheck() showed: { code } the new key ({ code, deny: true }: nobody made it), or { members: [{ userId, safetyNumber }] } the
+   * A person confirmed what keyCheck() showed: { code } the new key (the own vault: with `entries`, the `seen` of its entries; { code, deny: true }: nobody made it), or { members: [{ userId, safetyNumber }] } the
    * members' numbers — exactly what was shown, anything else is refused ('safety').
    */
-  async confirmKeys(vaultId, { code = null, deny = false, members = null } = {}) {
+  async confirmKeys(vaultId, { code = null, deny = false, members = null, entries = null } = {}) {
     await this._ensureLoaded();
     this._needKeys();
     const v = this._vault(vaultId);
@@ -966,7 +971,7 @@ class VaultService extends EventEmitter {
       if (code !== trust.keyCode(key)) throw fail('safety');
       if (v.kind === 'personal' && !deny) {
         const n = this._askEntries(v);
-        if (n.opens !== n.total) throw fail('safety');
+        if (entries !== n.seen || (n.total && !n.opens)) throw fail('safety');
       }
       if (deny) trust.deny(this._trust, v.id, key);
       else trust.confirm(this._trust, v.id, vault.wantedKeyRev(v), key);
@@ -2063,7 +2068,11 @@ class VaultService extends EventEmitter {
     return [...new Set(outbox.map((o) => o.vaultId))].every((id) => {
       const here = this._vault(id);
       const there = page.vaults.find((v) => v.id === id);
-      return !here || (!!there && !(here.created && there.created && here.created !== there.created));
+      if (!here) return true;
+      if (!there || (here.created && there.created && here.created !== there.created)) return false;
+      // another key of the same generation by now (the server compares that alone, and would take it): what it is comes first
+      const keys = (v) => [v, v.pending].filter(Boolean);
+      return here.kind === 'personal' || !keys(here).some((a) => keys(there).some((b) => a.keyRev === b.keyRev && a.sealedKey !== b.sealedKey));
     });
   }
 
@@ -2150,7 +2159,7 @@ class VaultService extends EventEmitter {
     for (let round = 0; round < 60 && this._keys && this._state.outbox.length; round++) {
       this._rekeyOutbox();
       // a vault whose new key a person still has to confirm: its saves wait here
-      const ready = this._state.outbox.filter((o) => { const v = this._vault(o.vaultId); return (!v || (this._writeKey(v) && !(this._state.back || []).includes(v.id))) && !held.has(o.id); });
+      const ready = this._state.outbox.filter((o) => { const v = this._vault(o.vaultId); return (!v || (this._writeKey(v) && !(this._state.back || []).includes(v.id) && !this._shut(v, o))) && !held.has(o.id); });
       if (!ready.length) break;
       const [batch] = vault.batches(ready);
       const results = vault.parseSaveResults(await this._req('POST', 'items', { body: { items: batch, device: this.deviceName } }));
@@ -2257,6 +2266,13 @@ class VaultService extends EventEmitter {
     this._rebuild();
     this._emit();
     return stale;
+  }
+
+  /** A waiting change of the own vault that its key does not open (the person took the key all the same): it stays here, nobody could read it. */
+  _shut(v, o) {
+    const w = v.kind === 'personal' ? this._writeKey(v) : null;
+    if (!w || o.keyRev !== w.keyRev) return false;
+    try { vc.decryptItem(w.key, { id: o.id, vaultId: o.vaultId, rev: o.baseRev + 1, blob: o.blob }); return false; } catch { return true; }
   }
 
   /** Is this save encrypted with `key` (not only with one of the same generation)? */

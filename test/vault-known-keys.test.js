@@ -501,6 +501,37 @@ describe('Vault: older keys stay on the device', () => {
     }
   });
 
+  it('a change that waits, a backup and another key change of the same generation: asked before it goes out, also without `epoch`', async () => {
+    for (const ep of [true, false]) {
+      const { srv, anna, marc, fam } = await family();
+      if (ep) srv.epoch = 'a';
+      for (const d of [anna, marc]) await d.sync();
+      const backup = copyOf(srv);
+      await anna.removeMember(fam, 4);
+      await anna.sync();
+      await marc.sync();
+      srv.offline = true;
+      const { id } = await marc.save({ vaultId: fam, data: login('Wartet') });
+      await marc.sync();
+      srv.offline = false;
+      assert.equal(marc._state.outbox.length, 1);
+      Object.assign(srv, structuredClone(backup), ep ? { epoch: 'b' } : {});
+      srv.seq += 1e6;
+      await anna.sync();
+      await anna.confirmKeys(fam, { code: (await anna.keyCheck(fam)).code });
+      await anna.removeMember(fam, 4);
+      await anna.sync();
+      await marc.sync();
+      assert.equal(srv.items.get(id), undefined, `epoch ${ep}`);
+      assert.equal((await marc.keyCheck(fam)).kind, 'new');
+      await marc.confirmKeys(fam, { code: (await marc.keyCheck(fam)).code });
+      await marc.sync();
+      const now = anna._open(srv.vaults.get(fam).members.get(2).sealedKey);
+      assert.ok(opens(now, { ...srv.items.get(id), id, vaultId: fam }));
+      assert.equal(marc.status().pending, 0);
+    }
+  });
+
   it('an answer from before a key change that comes after it: no question', async () => {
     const { srv, anna, marc, fam } = await family();
     const req = marc._req.bind(marc);
@@ -754,13 +785,14 @@ describe('vault-trust: the record', () => {
       s.lock();
     }
     s = await open(device(srv, 2, 'pc', anna.dir));
-    await s.confirmKeys(pid, { code: (await s.keyCheck(pid)).code });
+    const own = await s.keyCheck(pid);
+    await s.confirmKeys(pid, { code: own.code, entries: own.entries.seen });
     await s.save({ vaultId: pid, data: login('Wieder') });
     await s.sync();
     assert.deepEqual([s.status().pending, await titles(s, pid)], [0, ['Eigenes', 'Wieder']]);
   });
 
-  it('the own vault, its key not remembered any more: accepted only when it opens every entry here, tried with that key alone', async () => {
+  it('the own vault, its key not remembered any more: tried on every entry here with that key alone; what was shown counts, and only that', async () => {
     const srv = vaultServer();
     const anna = await setUp(device(srv, 2));
     const pid = personal(anna);
@@ -773,7 +805,8 @@ describe('vault-trust: the record', () => {
     forget();
     const s = await open(device(srv, 2, 'pc', anna.dir));
     const q = await s.keyCheck(pid);
-    assert.deepEqual([q.check, q.kind, q.entries], ['key', 'personal', { total: 2, opens: 2 }]);
+    assert.deepEqual([q.check, q.kind, { ...q.entries, seen: null }], ['key', 'personal', { total: 2, opens: 2, titles: ['Eins', 'Zwei'], seen: null }]);
+    await assert.rejects(s.confirmKeys(pid, { code: q.code }), code('safety'));
     // another key named by the server, and one entry made with it: the others are read with keys known here, but not with that one
     const key = vc.newVaultKey();
     srv.vaults.get(pid).members.get(2).sealedKey = vc.sealKey(key, srv.accounts.get(2).publicKey);
@@ -785,9 +818,47 @@ describe('vault-trust: the record', () => {
     await s.sync();
     const bad = await s.keyCheck(pid);
     assert.notEqual(bad.code, q.code);
-    assert.deepEqual(bad.entries, { total: 2, opens: 1 });
-    await assert.rejects(s.confirmKeys(pid, { code: bad.code }), code('safety'));
+    assert.deepEqual([bad.entries.total, bad.entries.opens, bad.entries.titles], [2, 1, ['Eins']]);
+    await assert.rejects(s.confirmKeys(pid, { code: bad.code, entries: q.entries.seen }), code('safety'));
     assert.equal((await view(s, pid)).check, 'key');
+    // none opens: refused
+    it.blob = vc.encryptItem(vc.newVaultKey(), { vaultId: pid, itemId: a.id, rev: ++it.rev }, { v: 1, ...login('Eins') });
+    it.seq = ++srv.seq;
+    await s.sync();
+    const none = await s.keyCheck(pid);
+    assert.deepEqual([none.entries.total, none.entries.opens], [2, 0]);
+    await assert.rejects(s.confirmKeys(pid, { code: none.code, entries: none.entries.seen }), code('safety'));
+  });
+
+  it('the own vault with one damaged entry: taken after a look at the others; the damaged one and a waiting change like it stay here', async () => {
+    const srv = vaultServer();
+    const anna = await setUp(device(srv, 2));
+    const pid = personal(anna);
+    const a = await anna.save({ vaultId: pid, data: login('Eins') });
+    const b = await anna.save({ vaultId: pid, data: login('Zwei') });
+    await anna.sync();
+    const it = srv.items.get(a.id);
+    it.blob = vc.encryptItem(vc.newVaultKey(), { vaultId: pid, itemId: a.id, rev: ++it.rev }, { v: 1, ...login('Eins') });
+    it.seq = ++srv.seq;
+    await anna.sync();
+    await anna.flush();
+    anna.lock();
+    fs.rmSync(path.join(anna.dir, fs.readdirSync(anna.dir).find((f) => f.startsWith('known-'))));
+    const s = await open(device(srv, 2, 'pc', anna.dir));
+    const rev = srv.items.get(b.id).rev;
+    s._setState({ ...s._state, outbox: [{ id: b.id, vaultId: pid, keyRev: 1, baseRev: rev, blob: vc.encryptItem(vc.newVaultKey(), { vaultId: pid, itemId: b.id, rev: rev + 1 }, { v: 1, ...login('Zwei', 'neu') }) }] });
+    const both = await s.keyCheck(pid);
+    assert.deepEqual([both.entries.total, both.entries.opens], [2, 0], 'an entry counts once, and only with its waiting change');
+    const c = { id: 'eintrag-nummer-drei', vaultId: pid, keyRev: 1, baseRev: 0 };
+    s._setState({ ...s._state, outbox: [{ ...c, blob: vc.encryptItem(vc.newVaultKey(), { vaultId: pid, itemId: c.id, rev: 1 }, { v: 1, ...login('Drei') }) }] });
+    const q = await s.keyCheck(pid);
+    assert.deepEqual([q.entries.total, q.entries.opens, q.entries.titles], [3, 1, ['Zwei']]);
+    assert.equal((await s.confirmKeys(pid, { code: q.code, entries: q.entries.seen })).check, null);
+    await s.save({ vaultId: pid, data: login('Vier') });
+    await s.sync();
+    await s.sync();
+    assert.deepEqual([srv.items.has(c.id), s._state.outbox.map((o) => o.id), s._state.items.has(a.id), srv.items.size], [false, [c.id], true, 3]);
+    assert.deepEqual(await titles(s, pid), ['Vier', 'Zwei']);
   });
 
   it('nothing readable on disk; gone with the account', async () => {

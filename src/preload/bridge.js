@@ -564,7 +564,7 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       removeMember:     (vaultId, userId) => ipcRenderer.invoke('vault:removeMember', { vaultId, userId }),
       // a shared vault's new key: what to look at ({ check, code, members }) and what the person confirmed
       keyCheck:         (vaultId) => ipcRenderer.invoke('vault:keyCheck', { vaultId }),
-      confirmKeys:      (vaultId, shown) => ipcRenderer.invoke('vault:confirmKeys', { vaultId, code: shown && shown.code, deny: !!(shown && shown.deny), members: shown && shown.members }),
+      confirmKeys:      (vaultId, shown) => ipcRenderer.invoke('vault:confirmKeys', { vaultId, code: shown && shown.code, deny: !!(shown && shown.deny), entries: shown && shown.entries, members: shown && shown.members }),
       emergency:        () => ipcRenderer.invoke('vault:emergency'),
       emergencyAdd:     (userId, waitHours, safetyNumber) => ipcRenderer.invoke('vault:emergencyAdd', { userId, waitHours, safetyNumber }),
       emergencyRemove:  (id) => ipcRenderer.invoke('vault:emergencyRemove', { id }),
