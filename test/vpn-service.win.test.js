@@ -562,12 +562,12 @@ describe('the VPN service', { skip: BIN ? false : 'GC_VPN_BIN is not set' }, () 
       const { stats } = await by.tunnel.stats();
       assert.ok(stats.connected && stats.rxBytes > 0 && stats.txBytes > 0, JSON.stringify(stats));
       assert.deepEqual(await by.tunnel.disconnect(), ok);
-      assert.deepEqual([(await by.tunnel.stats()).stats, await by.killSwitch.disable()], [null, { ok: true, enabled: false }]);
-      assert.deepEqual(await by.killSwitch.want({ on: false }), { ok: true, enabled: false });
+      assert.deepEqual([(await by.tunnel.stats()).stats, await by.killSwitch.disable()], [null, { ok: true, enabled: false, why: 'with_tunnel' }]);
+      assert.deepEqual(await by.killSwitch.want({ on: false }), { ok: true, enabled: false, why: null });
       const began = Date.now();
       assert.deepEqual(await by.tunnel.connect(), ok);
       console.log(`connect through the pipe: ${Date.now() - began} ms`);
-      assert.deepEqual([(await by.tunnel.stats()).stats.connected, await by.killSwitch.enable()], [true, { ok: true, enabled: true }]);
+      assert.deepEqual([(await by.tunnel.stats()).stats.connected, await by.killSwitch.enable()], [true, { ok: true, enabled: true, why: null }]);
       assert.deepEqual(await ask({ order: 'nothing' }), refused('invalid'));
 
       // an older app knows nothing of this and puts up its own: the service gives way, also with what it blocks

@@ -32,7 +32,8 @@
  *     want({ on })                  → { ok, enabled }   the switch of the person. Only the service keeps it; else nothing happens here
  *     state()                       → { ok, enabled, active }   active: also left from an earlier run
  *     codes: off (no configuration) · source · bad_config · endpoint (its name cannot be resolved) · firewall; with `detail`, a text
- *     enabled: the firewall blocks because of it, also after an order that failed.
+ *     enabled: the firewall blocks because of it, also after an order that failed. Only from the service: why, when it is wanted and
+ *     does not block: 'with_tunnel' | 'suspended' | 'windows' (vpn-by-service.js).
  *     The app uses it through services/killswitch-control.js.
  *
  *   system.tunnel       the WireGuard tunnel: adapter, address, DNS, routes; wireguard-native.js
@@ -52,7 +53,7 @@
  *                                     When it fails or breaks off, the app leads on
  *     codes: service (it does already) · other (another app of this PC is at it) · unknown · left (something of ours is still there)
  *     As long as the service runs it, the orders of tunnel and killSwitch go to it (vpn-by-service.js), with more codes:
- *     policy · admin_needed · session · waiting · too_many · gone (the service does not answer).
+ *     policy · admin_needed · session · waiting · too_many · suspended · gone (the service does not answer).
  *     tunnel.connect and killSwitch.enable answer service, other, unknown as well: nothing
  *     has been changed then.
  *

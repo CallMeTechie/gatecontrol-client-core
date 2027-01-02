@@ -8,6 +8,7 @@
  *   await killSwitch.disable();            the same
  *   await killSwitch.want(on)              the person turned it on or off; the same
  *   killSwitch.enabled                     as the last answer said; no question is asked
+ *   killSwitch.why                         wanted and not blocking: why, or null (system/vpn-by-service.js); only from the service
  *   await killSwitch.recoverStaleState({ keepActive })   → 'none' | 'kept' | 'cleaned'   (lifecycle/killswitch-startup.js)
  *   await killSwitch.isActive()
  */
@@ -21,10 +22,12 @@ class KillSwitchControl {
   get enabled() { return this._enabled; }
 
   _take(answer) {
-    if (typeof answer.enabled === 'boolean') this._enabled = answer.enabled;
+    if (typeof answer.enabled === 'boolean') { this._enabled = answer.enabled; this._why = answer.why || null; }
     if (!answer.ok) throw Object.assign(new Error(answer.detail || `Kill-Switch: ${answer.code}`), { code: answer.code });
     return answer;
   }
+
+  get why() { return this._why || null; }
 
   async enable() { this._take(await this._area.enable()); }
 
