@@ -30,7 +30,7 @@ class NotesVault extends DriveVault {
     if (m && v.nameCipher) { try { name = NV.decryptName(m, v.id, v.nameCipher); } catch { name = null; } }
     if (v.keyVersion) this._current.set(v.id, Math.max(this._current.get(v.id) || 0, v.keyVersion));
     return {
-      id: v.id, notebookId: v.notebookId, area: v.area, name, keyVersion: v.keyVersion, needsRotation: v.needsRotation,
+      id: v.id, notebookId: v.notebookId, area: v.area, name, keyVersion: v.keyVersion, check: this.checkOf(v.id), denied: this.isOpen(v.id) && this.keyCheck(v.id).denied, needsRotation: v.needsRotation,
       pending: v.pending, recoveryHolder: v.recoveryHolder, createdAt: v.createdAt,
       state: this.isOpen(v.id) ? 'open' : mine ? (mine.state === 'approved' ? (this.isUnlocked() ? 'approved' : 'locked') : mine.state) : 'none',
     };
@@ -69,6 +69,7 @@ class NotesVault extends DriveVault {
         wrap: NV.wrapKey(tk, this._device.publicRaw, id, 1),
       };
       const r = await this.api.createVault(body);
+      this._learn(id, { keyVersion: 1, tk, deviceId: dev.id, recoveryPub: body.recoveryPub });
       this._keys.set(id, new Map([[1, Buffer.from(tk)]]));
       this._current.set(id, 1);
       this._states.set(id, { state: 'open', at: this.now() });

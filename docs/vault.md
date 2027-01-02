@@ -12,6 +12,7 @@ Everything is end-to-end encrypted: the server only ever sees ciphertext.
 | `VaultService` (`src/services/vault.js`) | Availability via `GET /api/v1/client/plugins`, account (setup, unlock, recovery, new password, delete), sync with an offline outbox, entries, vaults / members / roles, key changes, emergency access, import, tags (index, rename / remove across vaults), backup codes (paste, files, PDF, ticks, conflicts of ticks merged), auto-lock, "remember unlock", clipboard, pushes |
 | `registerBaseHandlers(…, { vault })` | IPC `vault:*` (`src/ipc/vault-handlers.js` lists arguments and answers) and the events `vault:state`, `vault:push` |
 | `createBridgeApi()` → `window.gatecontrol.vault` | Renderer API |
+| `src/utils/vault-trust.js` | The keys of the vaults this app knows, see "Known keys" |
 | `vaultUtil` (`src/utils/vault.js`) | Pure helpers: server JSON, merge of the offline copy, entry JSON v1, TOTP (RFC 6238), password generator / strength, matching by web address, import (Bitwarden JSON; CSV of Chrome / Edge, Bitwarden, 1Password, KeePass, Firefox, Vault's own export), CSV export, API keys (formats, expiry, notes with keys), tags (cleaning, index, suggestions, filter, renaming), backup codes (normalising, reading text and PDF lines, target, merge, CSV line), push context |
 | `wifiScan` (`src/services/wifi-scan.js`) | Wi-Fi networks nearby for Wi-Fi entries (Windows Native Wifi API via koffi), see below |
 | `totpQr` (`src/services/totp-qr.js`), `totpQrUtil` (`src/utils/totp-qr.js`) | 2FA keys from QR codes (screen, clipboard, image file) for the entry editor, see below |
@@ -28,11 +29,21 @@ No new runtime dependency (libsodium-wrappers-sumo is already there for `vaultCr
 - **Offline copy**: the server's encrypted records (account, vaults, entries)
   and the outbox of unsent saves in `<dir>/vault-<owner>.json` (owner: a hash of
   server URL + device token), written atomically. Never plaintext, never a key.
+  A save leaves the outbox only when the server has it or a copy "(Konflikt)"
+  took its place: the entry deleted for good elsewhere → a copy in the same
+  vault; writing not allowed any more → one in the personal vault. The notice
+  `kept` names both vaults. Its id is made with the user key: one copy, also
+  with several devices; it holds only what this person wrote. Everything
+  else refused (the vault is full) stays queued, is told once (`notices`) and
+  tried again with every sync. `restoreAccount()` / `dropCopy()` while the
+  account is there again: `account_back`.
 - **Remember unlock**: only when the person turns it on — the user key
   protected by DPAPI (Electron `safeStorage`) in `<dir>/remember-<owner>.bin`.
 - **Windows Hello unlock**: only when the person turns it on — the user key
   wrapped by a key only a Windows Hello signature gives, the record
   DPAPI-protected in `<dir>/hello-<owner>.bin` (see below).
+- **Known keys**: the vault keys this app knows, wrapped with the user key, in
+  `<dir>/known-<hash of the public key>.bin` (see below).
 - **Settings** (auto-lock minutes): `<dir>/settings.json`.
 - **Renderer**: lists get titles, user names and metadata; secrets only through
   `entry()`, `history()` and `copy()` (main writes the clipboard and clears it
@@ -523,3 +534,80 @@ limit; the app's `MAX_FAILS` only moves the person to the master password.
 - On a real Windows PC (manual): turn on (both prompts in front of the app),
   unlock, cancel ×3 → master password, Hello reset / PIN removed →
   `hello_invalid`, Remote Desktop → unavailable, quick search (Strg+Alt+P).
+
+## Known keys
+
+The app remembers the keys of the vaults (`utils/vault-trust.js`, local only: no part of the plugin's format).
+Everything is readable with whatever key opens it; **written** is only with a known key:
+
+- the key a vault was made with here, or had when it came to this device (for a copy of an earlier version: as the
+  copy held it);
+- a new key made by a holder of the one before. The sealed key is a `crypto_box_seal` like any other; its one-time key
+  pair comes from `HMAC-SHA256(key before, "gcv1:next:<vaultId>:<rev>:" ‖ recipient's public key ‖ new key)`
+  (`sealNext`, `follows`; vectors `test/fixtures/vault-next-key-vectors.json`, the same for every app);
+- a key a person confirmed (`keyCheck(vaultId)` → `check: 'key'` with its `code`, `confirmKeys(vaultId, { code })`). Until
+  then entries stay readable and changes wait in the outbox (`vaults()[].check`). `confirmKeys(vaultId, { code, deny:
+  true })`: nobody made it — remembered (`denied`), the page keeps warning.
+
+After a confirmation only that key and those that follow it may be written with; the key it replaced still opens entries,
+also to encrypt them anew, but no other key follows it. Is the record of known keys not readable for a moment, the app
+only reads and tries again; damaged or gone although there was one (`hadKeys` in the copy), nothing is learned: a
+person is asked. `before` in the copy keeps the vaults as an earlier version left them until the first unlock.
+
+`addMember(vaultId, userId, role, safetyNumber)` and `emergencyAdd(userId, waitHours, safetyNumber)` need the number
+that was shown and compared; another key by now: error `safety`.
+
+The personal vault keeps its key and its kind. A key change (someone left) gives the new key only to members whose
+safety number was compared here: added on this device, or confirmed (`check: 'members'`, `confirmKeys(vaultId, {
+members })`). A change that was interrupted goes on only with a key made by a holder of the vault's key of now, or one
+confirmed.
+
+Older keys stay known, so a save made before a key change goes out after a lock, and a **backup brought back** reads as
+before. Is the server's state older than the copy (`epoch` of the sync changed, or its counter or a key generation went
+back), `_catchUp()` takes the server's entries, sends entries it does not have and keeps different ones as a copy
+"(Konflikt)" — once, also with several devices. An unsent change of this device goes first, on top of the server's entry
+or as a new one. As long as a question about a vault's key is open (or the record is not readable), its entries here
+stay as they are and nothing of it is sent (`back` in the copy: the vaults still to be compared).
+
+### The server does not know the account
+
+"No account", or an account with another key, never removes the copy: `status().gone` = `'none'` | `'other'`, the copy
+stays readable with its own master password, also after a restart. Is the account there again, all goes on.
+
+- While `gone` is set nothing but `GET` goes out (`account_gone`), and before the account is changed or deleted the app asks
+  whether it is still this one.
+- `restoreAccount(password)` (`'none'`, unlocked): the record this password opens and personal vault are set up again, so the master password and
+  the recovery key stay; the entries follow, shared vaults stay as below. Emergency access has to be set up anew.
+- `dropCopy({ confirm: true })`: the copy on this device goes, after the page asked. Only this and `deleteAccount()` remove it.
+- `exportEncrypted(password)`: every entry (the trash left out) as a `.gcvault` file, encrypted with the master password
+  (Argon2id, XChaCha20-Poly1305, AD `gcv1:export`); `importParse(text, { password })` reads it. The page offers it before the copy goes.
+- A record of the same account that replaces the one that last opened here keeps that one beside it (`kept`); it opens the
+  copy as long as the server's is not newer. With a newer one the old password never opens the copy: it was probably changed
+  on another device (`password_changed`, the page asks for the new one). The copy and the older record stay on disk.
+
+### A vault the server does not list any more
+
+`GET sync` names the vaults that ended for this person (`ended: [{ id, created, at }]`, plugin 1.8.2: deleted, or no member any
+more). Those go from the copy; changes never sent stay until the person has seen them (only these, nothing else of the
+vault). It counts only for the very vault known here: the same `created`, seen with a key known here (`sure` in
+the copy). Another vault under a known id is left out. Limit: a copy that never saw the
+time a vault was made (`created`) cannot tell the two apart by it. Waiting changes then go
+to the vault listed now. A vault missing **without** that (a backup from before it was made) stays: `lost` in the copy,
+`vaults()[].lost` = `{ ended, unsent, taking }`, its entries readable, not writable. Is it listed again, it goes back to
+its place and is compared (`back`).
+
+Limit: a plugin before 1.8.2 does not say what ended. There a missing vault stays only when the app sees that a backup was
+brought back (the counter or `epoch`); if the counter has passed the old value again by then, the vault goes as before.
+Changes never sent stay in any case. A refusal without a code of the plugin (a blocked address, a maintenance page) is a
+disturbance: it never counts as "no account", "missing" or "ended".
+
+- `takeLost(vaultId)` → `{ vaultId }`: its entries, unsent changes first, into a new vault of this person. Id and key
+  of the new vault come from the person's user key and the old id, the ids of the entries from both, so a second try,
+  an interruption or another device of the person ends in the same vault with the same entries. Only a vault with exactly
+  that key is written to. An entry leaves the old copy once the server has it in the new vault.
+- `removeLost(vaultId)`: the copy goes, after the page asked.
+
+Drive's vault folders and Tresor notebooks (`services/drive-vault.js` "known keys", DPAPI, prints of the keys only) follow
+the same rules: a wrap that follows the key before (`wrapNext`, `follows`), `keyCheck` / `confirmKey`, error
+`vault_key_check`. `rotate()` gives a new key only to devices approved on this PC or confirmed in the call
+(`vault_devices_check` with what to confirm).

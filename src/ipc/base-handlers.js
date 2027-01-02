@@ -41,6 +41,7 @@ const { registerPlacesHandlers } = require('./places-handlers');
 const MapService = require('../services/map-service');
 const { createUserFolders } = require('../utils/user-folders');
 const { sameOrigin, isRedirected } = require('../utils/same-origin');
+const { sure } = require('../utils/steady-store');
 
 // Server error codes of POST /api/v1/client/enroll → i18n keys
 const ENROLL_ERRORS = {
@@ -438,10 +439,11 @@ function registerBaseHandlers(electronIpc, ctx) {
     const before = keys.map((k) => store.get(k));
     beforeServerChange();
     try {
-      store.set('server.url', serverUrl);
-      store.set('server.apiKey', apiKey);
-      if (before[2]) store.set('server.scopeUrl', '');
-      store.set('server.peerId', String(peerId));
+      const s = sure(store); // all of it or nothing
+      s.set('server.url', serverUrl);
+      s.set('server.apiKey', apiKey);
+      if (before[2]) s.set('server.scopeUrl', '');
+      s.set('server.peerId', String(peerId));
     } catch (err) {
       // what was not set before is empty again
       keys.forEach((k, n) => { if (before[n] !== undefined || store.get(k) !== undefined) { try { store.set(k, before[n] === undefined ? '' : before[n]); } catch { /* the first error counts */ } } });

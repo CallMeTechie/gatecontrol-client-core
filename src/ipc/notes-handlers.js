@@ -36,13 +36,17 @@
  *   notes:vault:status · notes:vault:unlock ({ vaultId? }) · notes:vault:lock · notes:vault:settings ({ patch })
  *   notes:vault:info · notes:vault:open · notes:vault:request · notes:vault:devices ({ vaultId })
  *   notes:vault:approve ({ vaultId, deviceId, safetyNumber }) · notes:vault:decline ({ vaultId, deviceId })
- *   notes:vault:recover ({ vaultId, text }) · notes:vault:rotate ({ vaultId })
+ *   notes:vault:recover ({ vaultId, text }) · notes:vault:rotate ({ vaultId, devices?, newRecovery? }) · notes:vault:key-check
+ *   ({ vaultId }) · notes:vault:key-confirm ({ vaultId, code, deny? })   — all as in Drive
  *   notes:mstodo:accounts · notes:mstodo:consent ({ accountId }) · notes:mstodo:poll ({ accountId, deviceId })
  *   notes:mstodo:open ({ uri }) · notes:mstodo:preview ({ accountId }) · notes:mstodo:start ({ accountId, lists, doneDays, twoWay })
  *   notes:job ({ id }) · notes:mstodo:links · notes:mstodo:unlink ({ id })
  *   notes:dsnote:pick · notes:dsnote:import ({ password?, area }) · notes:dsnote:cancel
  *
- * Events to the main window: notes:state, notes:changed, notes:vault, notes:vault-lock, notes:import.
+ *   notes:refused:list · notes:refused:retry · notes:refused:discard { id? } → { count, shop: [{ id, op, code, at }], events: [{ id, op, code, at }] }
+ *   (changes made without a connection that the server then did not take: kept until the person decides)
+ *
+ * Events to the main window: notes:state, notes:changed, notes:vault, notes:vault-lock, notes:import, notes:refused (the same).
  */
 
 const crypto = require('crypto');
@@ -55,10 +59,13 @@ const NOTES_EVENTS = {
   vault: 'notes:vault',
   vaultLock: 'notes:vault-lock',
   import: 'notes:import',
+  refused: 'notes:refused',
 };
 
 function fail(err) {
   const out = { ok: false, code: N.errorCode(err), error: (err && err.message) || 'failed', status: (err && err.status) || null };
+  // a new key of a Tresor: the devices a person confirms first
+  if (out.code === 'vault_devices_check' && err.check) out.check = err.check;
   const b = err && err.body;
   if (b && typeof b === 'object') {
     if (typeof b.field === 'string') out.field = b.field.slice(0, 60);
@@ -193,6 +200,10 @@ function registerNotesHandlers(handle, { notes: s, getMainWindow, log }) {
   on('notes:yesterday', async (a) => (a.area == null || N.areaOf(a.area) ? s.yesterday({ area: a.area || undefined }) : invalid('area')));
   on('notes:yesterday:decide', async (a) => { const b = N.yesterdayArg(a); return b ? s.decideYesterday(b) : invalid('action'); });
   // shopping lists (plugin 1.4.0): the ids of new lists and items are made here, never by the server
+  on('notes:refused:list', async () => ({ ok: true, ...s.refused() }));
+  on('notes:refused:retry', async () => s.retryRefused());
+  // without an id: all of it; anything else than an id throws nothing away
+  on('notes:refused:discard', async (a) => (a.id === undefined ? s.discardRefused() : /^[0-9a-f]{32}$/.test(String(a.id)) ? s.discardRefused(String(a.id)) : invalid('id')));
   on('notes:shopping', async (a) => s.shopping({ full: a.full === true }));
   on('notes:shopping:ops', async (a) => { const ops = N.shopOps(a.ops, () => crypto.randomUUID()); return ops ? s.shoppingOps(ops) : invalid('ops'); });
   on('notes:shopping:family', async (a) => (N.shopIdOf(a.id) && typeof a.on === 'boolean' ? s.shoppingFamily(a.id, a.on) : invalid('id')));
@@ -298,7 +309,14 @@ function registerNotesHandlers(handle, { notes: s, getMainWindow, log }) {
     ? s.vaultApprove(a.vaultId, a.deviceId, a.safetyNumber) : invalid('safetyNumber')));
   on('notes:vault:decline', async (a) => (VID(a.vaultId) && VID(a.deviceId) ? s.vaultDecline(a.vaultId, a.deviceId) : invalid('deviceId')));
   on('notes:vault:recover', async (a) => (VID(a.vaultId) && typeof a.text === 'string' && a.text.length <= 200 ? s.vaultRecover(a.vaultId, a.text) : invalid('text')));
-  on('notes:vault:rotate', async (a) => (VID(a.vaultId) ? s.vaultRotate(a.vaultId) : invalid('vaultId')));
+  on('notes:vault:rotate', async (a) => {
+    const devices = Array.isArray(a.devices) ? a.devices.slice(0, 500) : [];
+    if (!VID(a.vaultId)) return invalid('vaultId');
+    return devices.every((d) => d && VID(d.deviceId) && typeof d.safetyNumber === 'string' && d.safetyNumber.length <= 30)
+      ? s.vaultRotate(a.vaultId, { devices, newRecovery: a.newRecovery === true }) : invalid('devices');
+  });
+  on('notes:vault:key-check', async (a) => (VID(a.vaultId) ? s.vaultKeyCheck(a.vaultId) : invalid('vaultId')));
+  on('notes:vault:key-confirm', async (a) => (VID(a.vaultId) && typeof a.code === 'string' && a.code.length <= 16 ? s.vaultConfirmKey(a.vaultId, a.code, { deny: a.deny === true }) : invalid('code')));
 
   // moving over
   on('notes:mstodo:accounts', async () => s.msAccounts());

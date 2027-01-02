@@ -66,15 +66,18 @@ const EventEmitter = require('events');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const MessengerApi = require('./messenger-api');
 const { PLUGINS_PATH } = require('../utils/messenger');
 const vc = require('../utils/vault-crypto');
 const vault = require('../utils/vault');
+const trust = require('../utils/vault-trust');
 const vh = require('../utils/vault-hello');
 const vpdf = require('../utils/vault-pdf');
 const vkeys = require('../utils/vault-keys');
 const { t } = require('../i18n');
 const { accountJob } = require('../utils/account-job');
+const Kind = require('../utils/answer-kind');
 
 const { MessengerError } = MessengerApi;
 
@@ -111,6 +114,17 @@ async function atomicWrite(file, data) {
   await fs.promises.writeFile(tmp, data, { mode: 0o600 });
   await fs.promises.rename(tmp, file);
 }
+
+const SUFFIXES = ['de', 'en'].map((l) => require(`../i18n/locales/${l}.json`).vault.conflictSuffix);
+/** The title of a conflict copy without its suffix, in either language. */
+const withoutSuffix = (title) => {
+  const s = String(title || '');
+  const x = SUFFIXES.find((y) => s.endsWith(y));
+  return x ? s.slice(0, -x.length).trim() : s;
+};
+
+/** An entry id made from `parts`, only with the key: the same on every device that has it. */
+const keyedId = (key, ...parts) => vc.b64(crypto.createHmac('sha256', key).update(`gcv1:${JSON.stringify(parts)}`).digest().subarray(0, 16));
 
 class VaultService extends EventEmitter {
   /**
@@ -185,7 +199,11 @@ class VaultService extends EventEmitter {
     this._state = vault.emptyState();
 
     this._keys = null;            // { userKey, publicKey, secretKey } while unlocked
-    this._vaultKeys = new Map();  // vault id → Map(keyRev → key)
+    this._trust = null;           // while unlocked: the keys this app knows (utils/vault-trust.js)
+    this._trustMem = new Map();   // file name → its text (without a folder: tests, this run only)
+    this._misses = new Map();     // entry id → how often the server did not know it (a save on top of it)
+    this._sealed = new Map();     // sealed key → the opened key or null (this unlock)
+    this._asks = new Map();       // vault id → members whose key a person has to compare before a key change
     this._decrypted = new Map();  // entry id → { blob, data }
     this._entries = [];           // decrypted, trash included
     this._views = [];             // vaults with their names
@@ -193,6 +211,8 @@ class VaultService extends EventEmitter {
     this._dataRev = 0;
     this._recovering = false;
     this._pendingSetup = null;    // createAccount() result until confirmSetup()
+    this._made = new Set();
+    this._told = new Set();       // refused saves the person was told about (id|blob)
     this._emergency = new Map();  // emergency id → opened view (decrypted, while unlocked)
     this._importDraft = null;
     this._keysDraft = null;       // signing keys being checked: { files: [read file], secrets: Map rowId → typed passwords }
@@ -310,7 +330,8 @@ class VaultService extends EventEmitter {
    *   hello (Windows Hello unlock on), helloAvailable, helloReason (null | 'unknown' | 'unsupported_os' |
    *   'remote_session' | 'not_set_up' | 'no_protect' | 'error'), helloBlocked (too many tries: master password),
    *   helloBusy (a Hello prompt is open),
-   *   lastLock: { reason, at } | null, notices: [{ code: 'conflict'|'limit'|'refused', at }]
+   *   lastLock: { reason, at } | null, notices: [{ code: 'conflict'|'limit'|'refused', at }
+   *   | { code: 'kept', why: 'deleted'|'read_only', from, into (vault ids: where the change was, where its copy is), at }]
    * }
    */
   status() {
@@ -323,6 +344,7 @@ class VaultService extends EventEmitter {
     return {
       ...this._avail,
       account,
+      gone: s.gone || null, // 'none' | 'other': the server does not know this account, the copy here stays
       unlocked: !!this._keys,
       recovering: this._recovering,
       setupPending: !!this._pendingSetup,
@@ -355,8 +377,8 @@ class VaultService extends EventEmitter {
     this.emit('state', st);
   }
 
-  _notice(code) {
-    this._notices = [...this._notices, { code, at: this.now() }].slice(-MAX_NOTICES);
+  _notice(code, more = {}) {
+    this._notices = [...this._notices, { code, at: this.now(), ...more }].slice(-MAX_NOTICES);
   }
 
   clearNotices() {
@@ -389,7 +411,7 @@ class VaultService extends EventEmitter {
       if (err && err.status === 404) {
         this._retry = 0;
         this._setAvail('unavailable', 'unsupported', null);
-      } else if (err && (err.status === 401 || err.status === 403)) {
+      } else if (Kind.isRefusal(err)) {
         this._setAvail('unavailable', err.status === 401 ? 'auth' : 'forbidden', null);
       } else if (err && err.code === 'not_configured') {
         this._setAvail('unavailable', 'not_configured', null);
@@ -397,7 +419,7 @@ class VaultService extends EventEmitter {
         // Network / 5xx: keep "available" (the page stays, the offline copy works).
         const keep = this._avail.state === 'available';
         this._setAvail(keep ? 'available' : 'error', (err && err.code) || 'network', this._avail.version);
-        next = Math.min(this.timing.retryMaxMs, this.timing.retryMinMs * (2 ** this._retry));
+        next = Kind.retryMs(this.timing, this._retry, err);
         this._retry = Math.min(this._retry + 1, 10);
       }
     }
@@ -422,7 +444,9 @@ class VaultService extends EventEmitter {
     return typeof this.api.scope === 'function' ? this.api.scope() : '';
   }
 
-  _req(method, p, { body, params } = {}) {
+  _req(method, p, { body, params, restore = false } = {}) {
+    // the server does not know this account (status().gone): nothing of ours goes into another one
+    if (this._state.gone && method !== 'GET' && !restore) return Promise.reject(fail('account_gone'));
     return this.api._call(method, vault.API_BASE + p, { body, params });
   }
 
@@ -472,7 +496,7 @@ class VaultService extends EventEmitter {
   }
 
   _setState(s) {
-    this._state = s;
+    this._state = this._trust ? this._settled(s) : s;
     this._persist();
     this._emit();
   }
@@ -600,34 +624,247 @@ class VaultService extends EventEmitter {
     return this._state.vaults.find((v) => v.id === id) || null;
   }
 
-  /** The vault's keys (current and, during a key change, the new one), opened once per unlock. */
+  /** A sealed key → the key, or null (not ours). Opened once per unlock. */
+  _open(sealedKey) {
+    if (!this._keys || !sealedKey) return null;
+    if (!this._sealed.has(sealedKey)) {
+      let key = null;
+      try { key = vc.openSealed(sealedKey, this._keys.publicKey, this._keys.secretKey); } catch { /* not ours */ }
+      this._sealed.set(sealedKey, key);
+    }
+    return this._sealed.get(sealedKey);
+  }
+
+  /** The vault's keys to read with: Map keyRev → [keys] — those remembered, and what the server hands out now. */
   _keysOf(v) {
-    if (!this._keys || !v) return new Map();
-    let m = this._vaultKeys.get(v.id);
-    if (!m) {
-      m = new Map();
-      this._vaultKeys.set(v.id, m);
-    }
-    const { publicKey, secretKey } = this._keys;
-    if (!m.has(v.keyRev)) { try { m.set(v.keyRev, vc.openSealed(v.sealedKey, publicKey, secretKey)); } catch { /* not ours */ } }
-    if (v.pending && v.pending.sealedKey && !m.has(v.pending.keyRev)) {
-      try { m.set(v.pending.keyRev, vc.openSealed(v.pending.sealedKey, publicKey, secretKey)); } catch { /* not ours */ }
-    }
+    const m = new Map();
+    if (!this._keys || !v) return m;
+    const put = (rev, key, first) => {
+      if (!key) return;
+      const l = m.get(rev) || [];
+      if (l.some((k) => trust.same(k, key))) return;
+      if (first) l.unshift(key); else l.push(key);
+      m.set(rev, l);
+    };
+    for (const k of trust.keysOf(this._trust, v.id)) put(k.rev, k.key, true);
+    // the personal vault has the one key its owner made: nothing else is ever used for it
+    if (v.kind === 'personal' && m.size) return m;
+    put(v.keyRev, this._open(v.sealedKey), true);
+    if (v.pending) put(v.pending.keyRev, this._open(v.pending.sealedKey), true);
     return m;
   }
 
-  _putKey(vaultId, keyRev, key) {
-    let m = this._vaultKeys.get(vaultId);
-    if (!m) {
-      m = new Map();
-      this._vaultKeys.set(vaultId, m);
+  /** Runs `fn(key)` with the keys of generation `keyRev` until one works → its result, or null. `own`: only keys known here. */
+  _with(v, keyRev, fn, own = false) {
+    for (const key of this._keysOf(v).get(keyRev) || []) {
+      if (own && !trust.source(this._trust, v.id, keyRev, key)) continue;
+      try { return fn(key); } catch { /* the next */ }
     }
-    m.set(keyRev, Uint8Array.from(key));
+    return null;
+  }
+
+  // ── Known keys (utils/vault-trust.js) ────────────────────
+  //
+  // Everything is readable with whatever key opens it. Written is only with a key this app knows: made here, there
+  // when the vault came to this device, handed on by a holder of the key before (vc.follows), or confirmed by a person
+  // (confirmKeys). The personal vault keeps the key and the kind it has.
+
+  _trustFile() { return trust.fileName(this._keys.publicKey); }
+
+  _loadTrust() {
+    const name = this._trustFile();
+    let text = this._trustMem.get(name) || null;
+    if (this.dir) {
+      for (let i = 0; ; i++) {
+        try {
+          text = fs.readFileSync(path.join(this.dir, name), 'utf8');
+          break;
+        } catch (err) {
+          if (err && err.code === 'ENOENT') break;
+          // held by another program for a moment (a virus scanner): nothing is learned or written until it is there
+          if (i < 4) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); continue; }
+          this.log.warn(`Vault: known keys not readable now (${err && err.code}), reading only`);
+          this._trust = { ...trust.empty(), hold: true };
+          return;
+        }
+      }
+    }
+    const t0 = text ? trust.open(text, this._keys.userKey) : null;
+    this._trust = t0 || trust.empty();
+    if (t0) { this._noteTrust(); return; }
+    // damaged, or gone although there was one: nothing is taken for known, a person is asked
+    const lost = !!text || this._state.hadKeys === true;
+    if (lost) this.log.warn('Vault: known keys damaged or gone, asked again');
+    // the first time: from the copy as an earlier version left it
+    for (const v of this._state.before && !lost ? this._state.before : []) this._learn(v, { items: this._state.items });
+    if (lost) for (const v of this._state.vaults) this._learn(v, { doubt: true });
+    this._saveTrust();
+  }
+
+  /** The copy remembers that there is a record of the known keys. */
+  _noteTrust() {
+    if (!this._state.hadKeys || this._state.before) this._state = { ...this._state, hadKeys: true, before: null };
+  }
+
+  /** Written at once (before anything is encrypted with a new key, and before the copy that needs an old one). */
+  _saveTrust() {
+    if (!this._keys || !this._trust || this._trust.hold) return;
+    this._noteTrust();
+    const name = this._trustFile();
+    const text = trust.seal(this._trust, this._keys.userKey);
+    this._trustMem.set(name, text);
+    if (!this.dir) return;
+    const file = path.join(this.dir, name);
+    try {
+      fs.mkdirSync(this.dir, { recursive: true });
+      fs.writeFileSync(`${file}.tmp`, text, { mode: 0o600 });
+      fs.renameSync(`${file}.tmp`, file);
+    } catch (err) {
+      this.log.warn(`Vault: known keys not written (${err.code || err.message})`);
+    }
+  }
+
+  /**
+   * A vault this app sees for the first time: its key of now is remembered, to write with unless entries here say
+   * otherwise (none of them opens with it) or `doubt` → true when something was added.
+   */
+  _learn(v, { items = null, doubt = false } = {}) {
+    const tr = this._trust;
+    if (tr.hold || tr.vaults.has(v.id)) return false;
+    const key = this._open(v.sealedKey);
+    if (!key) return false;
+    const mine = items ? [...items.values()].filter((i) => i.vaultId === v.id && i.blob) : [];
+    const fits = !mine.length || mine.some((i) => { try { vc.decryptItem(key, i); return true; } catch { return false; } });
+    trust.add(tr, v.id, v.keyRev, key, fits && !doubt ? 1 : 0);
+    if (v.kind === 'personal' && !tr.personal) {
+      tr.personal = v.id;
+      tr.me = v.ownerId || null;
+    }
+    return true;
+  }
+
+  /** The state with every vault as this app knows it; new vaults and proven keys are remembered. */
+  _settled(s) {
+    const tr = this._trust;
+    if (tr.hold) return s;
+    let dirty = false;
+    // the personal vault first: another one that calls itself personal is then a shared one
+    for (const v of s.vaults) if (v.kind === 'personal' && !tr.personal && !tr.vaults.has(v.id)) dirty = this._learn(v, { items: s.items }) || dirty;
+    const vaults = s.vaults.map((v) => {
+      if (tr.personal && v.id === tr.personal) {
+        const k = trust.latest(tr, v.id) || { rev: v.keyRev };
+        if (!tr.me && v.ownerId) {
+          tr.me = v.ownerId;
+          dirty = true;
+        }
+        const me = tr.me;
+        if (v.kind === 'personal' && v.role === 'manage' && !v.pending && !v.needsRekey && v.keyRev === k.rev && v.ownerId === me && v.members.every((m) => m.userId === me)) return v;
+        this.log.warn('Vault: the personal vault stays as it is known here');
+        return { ...v, kind: 'personal', role: 'manage', ownerId: me, keyRev: k.rev, pending: null, needsRekey: false, members: v.members.filter((m) => m.userId === me) };
+      }
+      const x = v.kind === 'personal' ? { ...v, kind: 'shared' } : v;
+      dirty = this._learn(x, { items: s.items }) || dirty;
+      return x;
+    });
+    for (const v of vaults) if (v.kind !== 'personal') for (const p of [v, v.pending]) dirty = (p && this._proven(v.id, p.keyRev, p.sealedKey)) || dirty;
+    if (dirty) this._saveTrust();
+    let noted = s.hadKeys && !s.before ? s : { ...s, hadKeys: true, before: null };
+    const marks = vaults.filter((v) => v.created && this._writeKey(v)).map(vault.vaultMark).filter((m) => !(s.sure || []).includes(m));
+    if (marks.length) noted = { ...noted, sure: [...(s.sure || []), ...marks].slice(-1000) };
+    return vaults.every((v, i) => v === s.vaults[i]) ? noted : { ...noted, vaults };
+  }
+
+  /** A key handed on by a holder of the one before is remembered → true when it is new here. */
+  _proven(id, rev, sealedKey) {
+    const key = this._trust.hold ? null : this._open(sealedKey);
+    if (!key || trust.keysOf(this._trust, id).some((k) => k.rev === rev && trust.same(k.key, key))) return false;
+    const ok = trust.keysOf(this._trust, id).some((k) => (k.use === 1 || k.use === 2) && k.rev === rev - 1 && vc.follows(sealedKey, key, this._keys.publicKey, k.key, id, rev));
+    return ok && trust.add(this._trust, id, rev, key);
+  }
+
+  /** The key a save must use now → { keyRev, key }, or null while this app does not know it (a person is asked). */
+  _writeKey(v) {
+    if (!this._keys || !this._trust || !v) return null;
+    if (v.kind === 'personal') {
+      const k = trust.latest(this._trust, v.id);
+      return k && { keyRev: k.rev, key: k.key };
+    }
+    const keyRev = vault.wantedKeyRev(v);
+    const key = this._open(v.pending ? v.pending.sealedKey : v.sealedKey);
+    return key && trust.usable(this._trust, v.id, keyRev, key) ? { keyRev, key } : null;
+  }
+
+  /** The key a save would have to use now, known or not. */
+  _askedKey(v) { return this._open(v.pending ? v.pending.sealedKey : v.sealedKey); }
+
+  /** Did a person say that nobody made the vault's new key? */
+  _denied(v) { return this._checkOf(v) === 'key' && trust.isDenied(this._trust, v.id, this._askedKey(v)); }
+
+  /** What a person has to look at before this vault goes on: null | 'key' (a new key) | 'members' (before a key change). */
+  _checkOf(v) {
+    if (v.lost) return null;
+    if (this._trust && this._trust.hold) return null;
+    if (this._askedKey(v) && !this._writeKey(v)) return 'key';
+    if (v.kind === 'personal') return null;
+    return this._asks.has(v.id) && v.needsRekey && vault.canManage(v) ? 'members' : null;
+  }
+
+  /**
+   * What is asked about a vault → { check: null | 'key' | 'members', code, denied, members: [{ userId, name, safetyNumber,
+   * changed }] }. 'key': the vault got a new key that this app cannot place (changed by an older app); until a person
+   * confirms it, entries stay readable and changes wait on this device (`denied`: a person said that nobody made it —
+   * the same, and the page keeps warning). 'members': the vault needs a new key, and these
+   * members' keys were never compared here (or are others than before).
+   */
+  async keyCheck(vaultId) {
+    await this._ensureLoaded();
+    this._needKeys();
+    const v = this._vault(vaultId);
+    if (!v) throw fail('not_found');
+    const check = this._checkOf(v);
+    if (check === 'key') return { check, code: trust.keyCode(this._askedKey(v)), denied: this._denied(v), members: [] };
+    return { check, code: null, denied: false, members: check === 'members' ? this._asks.get(v.id).map(({ publicKey, ...m }) => ({ ...m })) : [] };
+  }
+
+  /**
+   * A person confirmed what keyCheck() showed: { code } the new key ({ code, deny: true }: nobody made it), or { members: [{ userId, safetyNumber }] } the
+   * members' numbers — exactly what was shown, anything else is refused ('safety').
+   */
+  async confirmKeys(vaultId, { code = null, deny = false, members = null } = {}) {
+    await this._ensureLoaded();
+    this._needKeys();
+    const v = this._vault(vaultId);
+    if (!v) throw fail('not_found');
+    const check = this._checkOf(v);
+    if (check === 'key') {
+      const key = this._askedKey(v);
+      if (code !== trust.keyCode(key)) throw fail('safety');
+      if (deny) trust.deny(this._trust, v.id, key);
+      else trust.confirm(this._trust, v.id, vault.wantedKeyRev(v), key, v.pending ? this._open(v.sealedKey) : null);
+    } else if (check === 'members') {
+      const shown = new Map((Array.isArray(members) ? members : []).map((m) => [m && m.userId, m && m.safetyNumber]));
+      const asked = this._asks.get(v.id);
+      if (!asked.every((m) => shown.get(m.userId) === m.safetyNumber)) throw fail('safety');
+      for (const m of asked) trust.setPerson(this._trust, v.id, m.userId, m.publicKey);
+      this._asks.delete(v.id);
+    } else {
+      return this.keyCheck(vaultId);
+    }
+    this._saveTrust();
+    this._rebuild();
+    this._emit();
+    this.syncSoon();
+    return this.keyCheck(vaultId);
   }
 
   _opened(keys, { recovering = false } = {}) {
-    if (this._keys && this._keys !== keys) vc.wipe(this._keys);
+    if (this._keys && this._keys !== keys) {
+      vc.wipe(this._keys);
+      this._wipeVaultKeys();
+    }
     this._keys = keys;
+    if (!this._trust) this._loadTrust();
+    this._state = this._settled(this._state);
     this._recovering = recovering;
     this._lastLock = null;
     this._helloFails = 0;
@@ -644,8 +881,7 @@ class VaultService extends EventEmitter {
     const was = !!this._keys;
     if (this._keys) vc.wipe(this._keys);
     this._keys = null;
-    for (const m of this._vaultKeys.values()) for (const k of m.values()) vc.wipe(k);
-    this._vaultKeys.clear();
+    this._wipeVaultKeys();
     this._decrypted.clear();
     this._emergency.clear();
     this._importDraft = null;
@@ -661,6 +897,14 @@ class VaultService extends EventEmitter {
     this._emit();
   }
 
+  _wipeVaultKeys() {
+    trust.wipe(this._trust);
+    this._trust = null;
+    for (const k of this._sealed.values()) if (k) vc.wipe(k);
+    this._sealed.clear();
+    this._asks.clear();
+  }
+
   _wipeSetup() {
     if (this._pendingSetup) {
       vc.wipe(this._pendingSetup.keys);
@@ -670,15 +914,10 @@ class VaultService extends EventEmitter {
 
   // ── Decrypted view ───────────────────────────────────────
 
-  _decryptBlob(v, id, rev, keyRev, blob) {
-    const key = this._keysOf(v).get(keyRev);
-    if (!key || !blob) return null;
-    try {
-      // an entry of a later version's type is kept (shown read-only), not dropped as unreadable
-      return vault.normalizeEntry(vc.decryptItem(key, { id, vaultId: v.id, rev, blob }), { keepUnknown: true });
-    } catch {
-      return null;
-    }
+  _decryptBlob(v, id, rev, keyRev, blob, own = false) {
+    if (!blob) return null;
+    // an entry of a later version's type is kept (shown read-only), not dropped as unreadable
+    return this._with(v, keyRev, (key) => vault.normalizeEntry(vc.decryptItem(key, { id, vaultId: v.id, rev, blob }), { keepUnknown: true }), own);
   }
 
   /** Redoes the decrypted lists from the copy (unchanged blobs are not decrypted again). */
@@ -692,16 +931,21 @@ class VaultService extends EventEmitter {
       return;
     }
     const s = this._state;
-    const byId = new Map(s.vaults.map((v) => [v.id, v]));
+    // vaults the server does not list any more: to read, not to change; what was taken over shows in the new vault
+    const lost = (s.lost || []).map((l) => ({ ...l, vault: this._lostVault(l) }));
+    const there = new Set([...s.items.keys(), ...s.outbox.map((o) => o.id)]);
+    const left = (l, id) => !there.has(id) && !(l.take && there.has(l.take.sent[id]));
+    const allItems = [...s.items.values(), ...lost.flatMap((l) => l.items.filter((i) => left(l, i.id)))];
+    const allSaves = [...s.outbox, ...lost.flatMap((l) => l.outbox.filter((o) => left(l, o.id)))];
+    const allVaults = [...s.vaults, ...lost.map((l) => l.vault)];
+    const byId = new Map(allVaults.map((v) => [v.id, v]));
     const views = [];
-    for (const v of s.vaults) {
-      const key = this._keysOf(v).get(v.keyRev);
-      if (!key) continue;
-      let name = null;
-      try { name = vc.decryptName(key, v.id, v.nameEnc); } catch { /* shown as … */ }
-      views.push({ vault: v, name });
+    for (const v of allVaults) {
+      if (!this._keysOf(v).has(v.keyRev)) continue;
+      // null: shown as …
+      views.push({ vault: v, name: this._with(v, v.keyRev, (key) => vc.decryptName(key, v.id, v.nameEnc)) });
     }
-    const pending = new Map(s.outbox.map((o) => [o.id, o]));
+    const pending = new Map(allSaves.map((o) => [o.id, o]));
     const out = [];
     const seen = new Set();
     let unreadable = 0;
@@ -712,7 +956,7 @@ class VaultService extends EventEmitter {
       if (data) this._decrypted.set(id, { blob, data });
       return data;
     };
-    for (const item of s.items.values()) {
+    for (const item of allItems) {
       if (item.state === 'purged' || !byId.has(item.vaultId)) continue;
       seen.add(item.id);
       const p = pending.get(item.id);
@@ -728,7 +972,7 @@ class VaultService extends EventEmitter {
         updatedAt: item.updatedAt, updatedBy: item.updatedBy, device: item.device, data, pending: !!p,
       });
     }
-    for (const p of s.outbox) {
+    for (const p of allSaves) {
       if (seen.has(p.id)) continue;
       const v = byId.get(p.vaultId);
       if (!v) continue;
@@ -755,8 +999,8 @@ class VaultService extends EventEmitter {
     return {
       id: v.id, kind: v.kind, personal: v.kind === 'personal', name: x.name, role: v.role,
       canWrite: vault.canWrite(v), canManage: vault.canManage(v), ownerId: v.ownerId, keyRev: v.keyRev,
-      needsRekey: v.needsRekey, rekeying: !!v.pending, members: v.members.map((m) => ({ ...m })),
-      updatedAt: v.updatedAt, count, trash,
+      needsRekey: v.needsRekey, rekeying: !!v.pending, check: this._checkOf(v), denied: this._denied(v), members: v.members.map((m) => ({ ...m })),
+      updatedAt: v.updatedAt, count, trash, lost: v.lost || null,
     };
   }
 
@@ -820,24 +1064,108 @@ class VaultService extends EventEmitter {
     await this._ensureLoaded();
     const a = vault.parseAccountAnswer(await this._req('GET', 'account'));
     if (!a) throw fail('invalid_answer');
-    if (!a.account) this._accountGone();
-    else this._setState({ ...this._state, account: a.account, known: true });
+    this._takeAccount(a.account);
     return this.status();
   }
 
-  _accountGone() {
-    const had = !!this._state.account;
-    // nothing to lock when there never was an account (e.g. a check while the person is setting up: that setup
-    // and the recovery key on screen must stay)
-    if (had) this.lock('account');
-    this._setState({ ...vault.emptyState(), known: true });
-    if (had && this._owner && this.dir) {
-      fs.promises.rm(this._rememberFile(this._owner), { force: true }).catch(() => {});
-      this._rememberOn = false;
-      this._forgetHello(this._owner).catch(() => {});
+/**
+   * The server's answer about the account → true: it is ours. "No account", or one with another key, never touches the
+   * copy: `gone` ('none' | 'other'), the page shows a hint (restoreAccount(), dropCopy()). A record of ours that
+   * replaces the one that opened here: that one is kept beside it (unlock()).
+   */
+  _takeAccount(account) {
+    const s = this._state;
+    const mine = s.account;
+    if (!mine) {
+      this._setState({ ...s, account, known: true, gone: null });
+      return !!account;
     }
-    this._rebuild();
+    const gone = !account ? 'none' : account.publicKey !== mine.publicKey ? 'other' : null;
+    if (gone) {
+      if (s.gone !== gone) {
+        this.log.warn(`Vault: the server has ${gone === 'none' ? 'no' : 'another'} account, the copy here stays`);
+        this._setState({ ...s, gone });
+        this._emit();
+      }
+      return false;
+    }
+    const rec = (a) => JSON.stringify([a.kdf.alg, a.kdf.m, a.kdf.t, a.kdf.p, a.kdf.salt, a.userKeyPw, a.userKeyRk, a.privateKeyEnc]);
+    const same = rec(account) === rec(mine);
+    this._setState({ ...s, account, known: true, gone: null, kept: same ? s.kept || null : s.kept || mine });
+    if (s.gone) this._emit();
+    return true;
+  }
+
+  /**
+   * The server has no account (a backup from before it was made): set up again from the copy — the record `password` opens
+   * (never an older one than the server's last), so this master password and the recovery key stay, and the personal vault with the key known here;
+   * its entries follow (_catchUp()), shared vaults stay to be taken over.
+   */
+  async restoreAccount(password) {
+    await this._ensureLoaded();
+    const keys = this._needKeys();
+    const { account: a, gone } = this._state;
+    const p = this._state.vaults.find((v) => v.kind === 'personal');
+    if (!gone && a) throw fail('account_back');
+    if (gone !== 'none' || !a || !p) throw fail('exists');
+    if (typeof password !== 'string' || !password) throw fail('invalid');
+    await this._ready;
+    let own = null;
+    try { own = this._anyRecord(a, (x) => { vc.wipe(vc.unlock(x, password)); return x; }, { older: true }); } catch { throw fail(this._newerThanKept(password) ? 'password_changed' : 'wrong_password'); }
+    const k = this._writeKey(p);
+    if (!k || this._trust.hold) throw fail('locked');
+    const name = this._with(p, p.keyRev, (key) => vc.decryptName(key, p.id, p.nameEnc)) || t('vault.personalName');
+    const body = {
+      kdf: own.kdf, userKeyPw: own.userKeyPw, userKeyRk: own.userKeyRk, publicKey: own.publicKey, privateKeyEnc: own.privateKeyEnc,
+      personal: { id: p.id, nameEnc: vc.encryptName(k.key, p.id, name), sealedKey: vc.sealKey(k.key, keys.publicKey) },
+    };
+    let account;
+    try {
+      account = vault.parseAccount((await this._req('POST', 'account', { body, restore: true })).account);
+    } catch (err) {
+      if (err && err.code === 'exists') await this.refreshAccount().catch(() => {});
+      throw err;
+    }
+    if (this._keys !== keys) throw fail('locked');
+    if (!account || !this._takeAccount(account)) throw fail('invalid_answer');
+    // what lies in the trash goes up like the rest and then back into it
+    const trashed = [];
+    const items = new Map(this._state.items);
+    for (const i of items.values()) if (i.vaultId === p.id && i.state === 'trash') { trashed.push(i.id); items.set(i.id, { ...i, state: 'live', trashedAt: null }); }
+    this._setState({ ...this._state, items, kept: null, seq: 0, back: this._state.vaults.map((v) => v.id) });
     this._emit();
+    await this.sync().catch(() => {});
+    for (const id of trashed) if (this._confirmed(p.id, id)) await this._req('POST', `items/${this._seg(id)}/trash`).catch(() => {});
+    if (trashed.length) await this.sync().catch(() => {});
+    return this.status();
+  }
+
+  /** Is the account on the server still ours? Before anything that changes or deletes it. */
+  async _ours() {
+    const a = vault.parseAccountAnswer(await this._req('GET', 'account'));
+    if (!a) throw fail('invalid_answer');
+    if (!this._takeAccount(a.account)) throw fail('account_gone');
+  }
+
+  /** "Kopie entfernen" while the server does not know this account: everything of it on this device goes. */
+  async dropCopy({ confirm } = {}) {
+    await this._ensureLoaded();
+    if (confirm !== true) throw fail('invalid');
+    if (!this._state.gone) throw fail('account_back');
+    await this._wipeCopy();
+    await this.refreshAccount().catch(() => {});
+    this._emit();
+    return this.status();
+  }
+
+  async _wipeCopy() {
+    const owner = this._owner;
+    const known = this._state.account && trust.fileName(vc.unb64(this._state.account.publicKey));
+    this.lock('account');
+    this._setState({ ...vault.emptyState(), known: true });
+    await this._forgetCopy(owner);
+    if (known) this._trustMem.delete(known);
+    if (known && this.dir) await fs.promises.rm(path.join(this.dir, known), { force: true }).catch(() => {});
   }
 
   /**
@@ -880,15 +1208,37 @@ class VaultService extends EventEmitter {
     this._pendingSetup = null;
     const { userKey, publicKey, secretKey, personalKey } = p.keys;
     this._setState({ ...vault.emptyState(), account, known: true });
-    this._putKey(p.body.personal.id, 1, personalKey);
+    this._keys = { userKey, publicKey, secretKey };
+    this._trust = trust.empty();
+    this._trust.personal = p.body.personal.id;
+    trust.add(this._trust, p.body.personal.id, 1, personalKey);
     vc.wipe(personalKey);
-    this._opened({ userKey, publicKey, secretKey });
+    this._saveTrust();
+    this._opened(this._keys);
     return this.status();
   }
 
   cancelSetup() {
     this._wipeSetup();
     this._emit();
+  }
+
+  /** fn() on the server's record, else on the one that last opened here; `older`: only when the server's is not newer. */
+  _anyRecord(account, fn, { older = false } = {}) {
+    try {
+      return fn(account);
+    } catch (err) {
+      const { kept } = this._state;
+      if (!kept || (older && account.rev > kept.rev)) throw err;
+      return fn(kept);
+    }
+  }
+
+  /** The password was right here before the server had a newer record: changed on another device, it seems. Opens nothing. */
+  _newerThanKept(password) {
+    const { account, kept } = this._state;
+    if (!account || !kept || account.rev <= kept.rev) return false;
+    try { vc.wipe(vc.unlock(kept, password)); return true; } catch { return false; }
   }
 
   async _accountForUnlock() {
@@ -905,19 +1255,28 @@ class VaultService extends EventEmitter {
     let account = await this._accountForUnlock();
     try {
       this._opened(vc.unlock(account, password));
+      if (this._state.kept) this._setState({ ...this._state, kept: null });
       return this.status();
     } catch (err) {
-      if (!(err instanceof vc.VaultCryptoError) || err.code !== 'decrypt') throw fail('invalid');
+      if (!this._state.kept && (!(err instanceof vc.VaultCryptoError) || err.code !== 'decrypt')) throw fail('invalid');
+    }
+    // the server's record is not newer than the one that last opened here (a backup): that one still opens the copy
+    const kept = this._state.kept;
+    if (kept && account.rev <= kept.rev) {
+      try {
+        this._opened(vc.unlock(kept, password));
+        return this.status();
+      } catch { /* the wrong password */ }
     }
     // changed on another device meanwhile? ask once
     const before = account.rev;
     try { await this.refreshAccount(); } catch { /* offline: the copy decides */ }
     account = this._state.account;
-    if (!account || account.rev === before) throw fail('wrong_password');
+    if (!account || account.rev === before) throw fail(this._newerThanKept(password) ? 'password_changed' : 'wrong_password');
     try {
       this._opened(vc.unlock(account, password));
     } catch {
-      throw fail('wrong_password');
+      throw fail(this._newerThanKept(password) ? 'password_changed' : 'wrong_password');
     }
     return this.status();
   }
@@ -937,7 +1296,7 @@ class VaultService extends EventEmitter {
     const userKey = Uint8Array.from(buf);
     buf.fill(0);
     try {
-      this._opened(vc.keysFrom(account, userKey));
+      this._opened(this._anyRecord(account, (a) => vc.keysFrom(a, userKey)));
     } catch {
       vc.wipe(userKey);
       await this.setSettings({ remember: false }).catch(() => {});
@@ -1182,7 +1541,7 @@ class VaultService extends EventEmitter {
     }
     let keys;
     try {
-      keys = vc.keysFrom(account, userKey);
+      keys = this._anyRecord(account, (a) => vc.keysFrom(a, userKey));
     } catch {
       vc.wipe(userKey);
       this.log.warn('Vault: Windows Hello key belongs to another account, turned off');
@@ -1197,7 +1556,7 @@ class VaultService extends EventEmitter {
   async recover({ recoveryKey } = {}) {
     const account = await this._accountForUnlock();
     try {
-      this._opened(vc.unlockWithRecovery(account, recoveryKey), { recovering: true });
+      this._opened(this._anyRecord(account, (a) => vc.unlockWithRecovery(a, recoveryKey), { older: true }), { recovering: true });
     } catch (err) {
       throw fail(err && err.code === 'recovery_key' ? 'recovery_key' : 'wrong_password');
     }
@@ -1238,6 +1597,7 @@ class VaultService extends EventEmitter {
 
   async _updateAccount(make) {
     for (let i = 0; i < 2; i++) {
+      await this._ours();
       const keys = this._needKeys();
       const account = this._state.account;
       if (!account) throw fail('no_account');
@@ -1245,13 +1605,14 @@ class VaultService extends EventEmitter {
       try {
         const a = vault.parseAccount((await this._req('PUT', 'account', { body })).account);
         if (!a) throw fail('invalid_answer');
-        this._setState({ ...this._state, account: a });
+        if (!this._takeAccount(a)) throw fail('invalid_answer');
+        this._setState({ ...this._state, kept: null });
         return extra;
       } catch (err) {
         // another device changed it meanwhile: take theirs and do it again on top
         const cur = err && err.code === 'conflict' && err.body ? vault.parseAccount(err.body.account) : null;
         if (!cur) throw err;
-        this._setState({ ...this._state, account: cur });
+        if (!this._takeAccount(cur)) throw fail('account_gone');
       }
     }
     throw fail('conflict');
@@ -1262,11 +1623,10 @@ class VaultService extends EventEmitter {
     await this._ensureLoaded();
     this._needKeys();
     if (confirm !== 'DELETE') throw fail('invalid');
-    await this._req('POST', 'account/delete', { body: { confirm: 'DELETE' } });
-    const owner = this._owner;
-    this.lock('account');
-    this._setState({ ...vault.emptyState(), known: true });
-    await this._forgetCopy(owner);
+    await this._ours();
+    const r = await this._req('POST', 'account/delete', { body: { confirm: 'DELETE' } });
+    if (!r || r.account !== null) throw fail('invalid_answer');
+    await this._wipeCopy();
     this._emit();
     return this.status();
   }
@@ -1321,18 +1681,44 @@ class VaultService extends EventEmitter {
     return run;
   }
 
+  /**
+   * Before saves go out: are their vaults on the server still the ones known here? Otherwise the pull comes first and sorts
+   * it out (a vault missing, another one under its id, a backup brought back); the outbox follows at the end of the sync.
+   */
+  async _listFits() {
+    const { outbox, seq, epoch } = this._state;
+    if (!outbox.length || !this._keys) return true;
+    const page = vault.parseSync(await this._req('GET', 'sync', { params: { since: seq, limit: 1 } }));
+    if (!page) throw fail('invalid_answer');
+    if (page.seq < seq || (epoch && page.epoch && page.epoch !== epoch)) return false;
+    return [...new Set(outbox.map((o) => o.vaultId))].every((id) => {
+      const here = this._vault(id);
+      const there = page.vaults.find((v) => v.id === id);
+      return !here || (!!there && !(here.created && there.created && here.created !== there.created));
+    });
+  }
+
   async _syncLocked() {
-    if (!this._state.account) {
+    this._misses.forEach((n, id) => { if (!this._state.outbox.some((o) => o.id === id)) this._misses.delete(id); });
+    if (this._trust && this._trust.hold) {
+      this._loadTrust();
+      this._setState(this._state);
+      this._rebuild();
+    }
+    if (!this._state.account || this._state.gone) {
       const a = vault.parseAccountAnswer(await this._req('GET', 'account'));
       if (!a) throw fail('invalid_answer');
-      if (!a.account) {
-        this._accountGone();
-        return;
-      }
-      this._setState({ ...this._state, account: a.account, known: true });
+      if (!this._takeAccount(a.account)) return;
     }
-    await this._flushLocked();
+    try {
+      if (await this._listFits()) await this._flushLocked();
+    } catch (err) {
+      if (!err || err.code !== 'no_account') throw err;
+      this._takeAccount(null);
+      return;
+    }
     if (!(await this._pull(null, this._state.seq))) return;
+    await this._catchUp();
     // a vault shared with this person since: all its entries (they are older than our counter). mergePage keeps
     // such vaults in `fresh` (in the copy) until fetched, so an interrupted sync or a restart does not skip them.
     for (const id of [...this._state.fresh]) {
@@ -1343,6 +1729,10 @@ class VaultService extends EventEmitter {
     this._rebuild();
     // the outbox again: saves made while fetching, saves to encrypt again with a new key
     await this._flushLocked();
+    if (this._keys && this._state.lost.some((l) => l.take)) {
+      await this._settleTaken();
+      this._rebuild();
+    }
   }
 
   /** Every page of GET sync from `since`; false when the account is gone. */
@@ -1356,14 +1746,26 @@ class VaultService extends EventEmitter {
         raw = await this._req('GET', 'sync', { params });
       } catch (err) {
         if (err && err.code === 'no_account') {
-          this._accountGone();
+          this._takeAccount(null);
           return false;
         }
         throw err;
       }
       const page = vault.parseSync(raw);
       if (!page) throw fail('invalid_answer');
-      let s = vault.mergePage(this._state, page, this.now());
+      if (page.account && !this._takeAccount(page.account)) return false;
+      // our personal vault is not among them: is it still our account?
+      const own = this._state.vaults.find((v) => v.kind === 'personal');
+      if (own && !page.vaults.some((v) => v.id === own.id)) {
+        const a = vault.parseAccountAnswer(await this._req('GET', 'account'));
+        if (!a) throw fail('invalid_answer');
+        if (!this._takeAccount(a.account)) return false;
+      }
+      // an older state than before (a backup brought back): _catchUp(), once unlocked
+      const gens = new Map(page.vaults.map((v) => [v.id, v.keyRev]));
+      const back = (page.epoch && this._state.epoch && page.epoch !== this._state.epoch) || page.seq < this._state.seq || this._state.vaults.some((v) => v.kind === 'shared' && gens.get(v.id) < v.keyRev);
+      // (set before this page goes in: nothing of it lies over what is here)
+      let s = vault.mergePage(back ? { ...this._state, back: this._state.vaults.map((v) => v.id) } : this._state, page, this.now());
       if (!page.more && !vaultId) s = { ...s, seq: page.next };
       this._setState(s);
       if (!page.more) return true;
@@ -1374,12 +1776,24 @@ class VaultService extends EventEmitter {
 
   /** POST items for the outbox in requests ≤ ~48 KB / ≤ 100 entries. Only while unlocked (conflicts need the keys). */
   async _flushLocked() {
+    const held = new Set();
+    this._made = new Set(); // copies made in this run: one that is refused too waits, it makes no further one
     for (let round = 0; round < 60 && this._keys && this._state.outbox.length; round++) {
       this._rekeyOutbox();
-      const [batch] = vault.batches(this._state.outbox);
+      // a vault whose new key a person still has to confirm: its saves wait here
+      const ready = this._state.outbox.filter((o) => { const v = this._vault(o.vaultId); return (!v || (this._writeKey(v) && !(this._state.back || []).includes(v.id))) && !held.has(o.id); });
+      if (!ready.length) break;
+      const [batch] = vault.batches(ready);
       const results = vault.parseSaveResults(await this._req('POST', 'items', { body: { items: batch, device: this.deviceName } }));
       if (!results) throw fail('invalid_answer');
-      if (this._applyResults(batch, results)) break;
+      // an entry or a vault the server does not know (any more): perhaps its data came back from a backup — the pull tells
+      const gone = results.filter((x) => !x.ok && x.code === 'not_found' && !this._misses.has(x.id) && batch.some((b) => b.id === x.id && this._vault(b.vaultId)));
+      for (const x of gone) { this._misses.set(x.id, true); held.add(x.id); }
+      const before = new Map(this._state.outbox.map((o) => [o.id, o]));
+      if (this._applyResults(batch, results.filter((x) => !gone.includes(x)))) break;
+      // refused and still waiting: not again in this run
+      const no = new Set(results.filter((x) => !x.ok).map((x) => x.id));
+      for (const o of this._state.outbox) if (no.has(o.id) && before.get(o.id) === o) held.add(o.id);
     }
   }
 
@@ -1388,7 +1802,8 @@ class VaultService extends EventEmitter {
     let changed = false;
     const outbox = this._state.outbox.map((o) => {
       const v = this._vault(o.vaultId);
-      if (!v || o.keyRev === vault.wantedKeyRev(v) || !this._keysOf(v).has(vault.wantedKeyRev(v))) return o;
+      const w = v && this._writeKey(v);
+      if (!w || (o.keyRev === w.keyRev && this._opens(w.key, o))) return o;
       const again = this._reencrypt(o, o.baseRev);
       if (!again) return o;
       changed = true;
@@ -1427,15 +1842,16 @@ class VaultService extends EventEmitter {
         });
         if (changedAgain) {
           // its blob is bound to the old revision (AD): encrypt again on top of the new one; locked meanwhile
-          // (no keys): it stays as it is — never dropped (at worst a conflict copy once unlocked)
+          // (no keys), or not to be encrypted anew: it stays as it is — never dropped (at worst a conflict copy once unlocked)
           const again = this._reencrypt(queued, rev);
-          if (again || this._keys) outbox = outbox.filter((o) => o.id !== sent.id).concat(again ? [again] : []);
+          if (again) outbox = outbox.filter((o) => o.id !== sent.id).concat([again]);
         } else if (queued) {
           outbox = outbox.filter((o) => o.id !== sent.id);
         }
       } else if (res.code === 'conflict' && res.current) {
         // 1.8.0: only backup codes ticked on both sides (a shared vault): both merged and sent again, no copy
-        const merged = !rekey && this._keys ? this._backupMerged(sent, queued, res.current, items.get(sent.id)) : null;
+        const taken = !rekey && this._state.lost.some((l) => l.take && Object.values(l.take.sent).includes(sent.id)); // (_settleTaken() sees to ours)
+        const merged = !rekey && !taken && this._keys && this._sameAs(queued || sent, res.current) ? { save: null } : !rekey && this._keys ? this._backupMerged(sent, queued, res.current, items.get(sent.id)) : null;
         // both versions stay: the server's as the entry, ours as a copy
         items.set(sent.id, res.current);
         if (merged) {
@@ -1446,19 +1862,24 @@ class VaultService extends EventEmitter {
         // (a key change's save conflicting: just the newer version; a queued change of it meets it on its own)
         // locked meanwhile (no keys for the copy): ours stays queued and meets the conflict again once unlocked
         if (!rekey && this._keys) {
-          outbox = outbox.filter((o) => o.id !== sent.id);
-          const copy = this._conflictCopy(queued || sent);
-          if (copy) {
-            outbox = [...outbox, copy];
-            this._notice('conflict');
-          }
+          const copy = taken || this._made.has(sent.id) ? null : this._conflictCopy(queued || sent);
+          // (no copy possible: ours stays queued)
+          if (copy || taken) outbox = outbox.filter((o) => o.id !== sent.id).concat(copy ? [copy] : []);
+          if (copy) { this._made.add(copy.id); this._notice('conflict'); }
         }
       } else if (res.code === 'stale_key') {
         // the vault got a new key: the pull brings it, the next flush encrypts again
         stale = true;
       } else if (!rekey && queued) {
-        outbox = outbox.filter((o) => o.id !== sent.id);
-        this._notice(res.code === 'limit' ? 'limit' : 'refused');
+        const taken = this._state.lost.some((l) => l.take && Object.values(l.take.sent).includes(sent.id)); // (its source is still there)
+        const copy = taken || this._made.has(sent.id) ? null : this._refusedCopy(queued, res.code);
+        if (copy) this._made.add(copy.id);
+        if (copy || taken) outbox = outbox.filter((o) => o.id !== sent.id).concat(copy ? [copy] : []);
+        // else it stays queued and is tried again with every sync; told once
+        const mark = `${queued.id}|${queued.blob}`;
+        if (copy && !(res.code === 'not_found' && queued.baseRev === 0)) this._notice('kept', { why: res.code === 'forbidden' ? 'read_only' : 'deleted', from: queued.vaultId, into: copy.vaultId });
+        else if (!copy && (taken || !this._told.has(mark))) this._notice(res.code === 'limit' ? 'limit' : 'refused');
+        if (!copy && !taken) this._told.add(mark);
       }
       s = { ...s, items, outbox };
     }
@@ -1466,6 +1887,17 @@ class VaultService extends EventEmitter {
     this._rebuild();
     this._emit();
     return stale;
+  }
+
+  /** Is this save encrypted with `key` (not only with one of the same generation)? */
+  _opens(key, save) {
+    if ((this._keysOf(this._vault(save.vaultId)).get(save.keyRev) || []).length < 2) return true;
+    try {
+      vc.decryptItem(key, { id: save.id, vaultId: save.vaultId, rev: save.baseRev + 1, blob: save.blob });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   _plainOf(save) {
@@ -1487,7 +1919,7 @@ class VaultService extends EventEmitter {
       const v = this._vault(mineSave.vaultId);
       if (!v || !vault.canWrite(v)) return null;
       const mine = this._plainOf(mineSave);
-      const theirs = this._decryptBlob(v, current.id, current.rev, current.keyRev, current.blob);
+      const theirs = this._decryptBlob(v, current.id, current.rev, current.keyRev, current.blob, true);
       if (!mine || !theirs || (mine.backup === undefined && theirs.backup === undefined)) return null;
       const base = baseItem && baseItem.rev === mineSave.baseRev && baseItem.blob
         ? this._decryptBlob(v, baseItem.id, baseItem.rev, baseItem.keyRev, baseItem.blob) : null;
@@ -1503,12 +1935,119 @@ class VaultService extends EventEmitter {
     }
   }
 
-  _conflictCopy(save) {
+  /** Does the server's version hold exactly what this save would write? */
+  _sameAs(save, current) {
+    const v = this._vault(current.vaultId);
+    const mine = this._plainOf(save);
+    const theirs = v && current.vaultId === save.vaultId && current.blob ? this._decryptBlob(v, current.id, current.rev, current.keyRev, current.blob) : null;
+    if (!mine || !theirs) return false;
+    // (a copy another device made in another language: the same but for "(Konflikt)" / "(conflict)")
+    const plain = (d) => (save.baseRev === 0 ? { ...d, title: withoutSuffix(d.title) } : d);
+    return vault.sameEntry(plain(mine), plain(theirs));
+  }
+
+  /**
+   * The server holds an older state than this device (a backup was brought back): its entries count again, and nothing
+   * this device has beyond them is lost — an entry the server does not have is sent anew, one that differs is kept as a
+   * copy "(Konflikt)". The copy's id comes from its content, so several devices make one copy together.
+   */
+  async _catchUp() {
+    const ready = () => new Set((this._state.back || []).filter((id) => {
+      const v = this._vault(id);
+      // a question about its key is open: what is here stays as it is until it is answered
+      return v && this._keys && !this._trust.hold && this._checkOf(v) !== 'key';
+    }));
+    if (!ready().size) return;
+    const theirs = new Map();
+    let from = 0;
+    for (let guard = 0; guard < 200; guard++) {
+      const page = vault.parseSync(await this._req('GET', 'sync', { params: { since: from, limit: vault.SYNC_LIMIT } }));
+      if (!page) throw fail('invalid_answer');
+      for (const i of page.items) theirs.set(i.id, i);
+      if (!page.more) break;
+      from = page.next;
+    }
+    const now = ready();
+    if (!now.size) return;
+    const items = new Map(this._state.items);
+    let outbox = this._state.outbox;
+    let copies = 0;
+    // an unsent change of this device goes on top of what the server has now, or as a new entry
+    const queued = new Set();
+    for (const q of this._state.outbox) {
+      const s = theirs.get(q.id);
+      if (!now.has(q.vaultId) || q.baseRev === 0 || (s && s.state === 'purged')) continue;
+      const data = this._plainOf(q);
+      if (!data) continue;
+      const save = this._encryptSave(this._vault(q.vaultId), q.id, s ? s.rev : 0, data);
+      if (!save) continue;
+      if (s) items.set(q.id, s); else items.delete(q.id);
+      outbox = outbox.map((o) => (o === q ? save : o));
+      queued.add(q.id);
+      this._misses.delete(q.id);
+    }
+    for (const it of [...items.values()]) {
+      if (queued.has(it.id) || !now.has(it.vaultId)) continue;
+      const s = theirs.get(it.id);
+      if (s ? s.rev === it.rev && s.blob === it.blob : it.state !== 'live') continue;
+      const v = this._vault(it.vaultId);
+      const data = v ? this._decryptBlob(v, it.id, it.rev, it.keyRev, it.blob, true) : null;
+      const there = s && s.blob && this._vault(s.vaultId) ? this._decryptBlob(this._vault(s.vaultId), s.id, s.rev, s.keyRev, s.blob) : null;
+      let keep = !!s && !!data && !!there && vault.sameEntry(data, there);
+      if (!keep && data && vault.canWrite(v) && vault.isKnownType(data.type)) {
+        // (made with the vault's key: every member's device gets the same one, the server learns nothing from it)
+        const id = s ? this._with(v, it.keyRev, (key) => { vc.decryptItem(key, it); return keyedId(key, 'copy', it.id, it.rev, JSON.stringify(data)); }) : it.id;
+        items.delete(it.id);
+        this._state = { ...this._state, items };
+        const save = this._encryptSave(v, id, 0, s ? { ...data, title: `${data.title} ${t('vault.conflictSuffix')}`.trim() } : data);
+        if (save) {
+          outbox = [...outbox.filter((o) => o.id !== id), save];
+          if (s) copies++;
+          keep = true;
+        } else items.set(it.id, it);
+      }
+      // readable, but not to be encrypted anew here: it stays
+      if (!keep && !data && v && this._decryptBlob(v, it.id, it.rev, it.keyRev, it.blob)) continue;
+      // (not readable or read-only here: the server's version when it has one)
+      if (s && (keep || !data || !vault.canWrite(v))) {
+        if (s.state === 'purged') items.delete(it.id); else items.set(it.id, s);
+      }
+    }
+    for (const s of theirs.values()) if (now.has(s.vaultId) && !items.has(s.id) && s.state !== 'purged' && this._vault(s.vaultId) && !outbox.some((o) => o.id === s.id)) items.set(s.id, s);
+    if (copies) this._notice('conflict');
+    this.log.info(`Vault: the server has an older state, taken over (${copies} copies)`);
+    this._setState({ ...this._state, items, outbox, back: this._state.back.filter((id) => !now.has(id)) });
+    this._rebuild();
+  }
+
+  /**
+   * A save the server refuses for good → what this person wrote, as an entry of its own: the entry was deleted for good
+   * elsewhere (into the same vault), or this person may not write there any more (into the personal vault). null: keep it queued.
+   */
+  _refusedCopy(save, code) {
     const v = this._vault(save.vaultId);
+    const data = this._plainOf(save);
+    if (!data) return null;
+    // never on the server as far as this device knows, and its id was deleted for good there (a copy made by another
+    // device): under the next id, with the title it has
+    if (code === 'not_found' && v && save.baseRev === 0) return this._encryptSave(v, keyedId(this._keys.userKey, 'next', save.id), 0, data);
+    // the same change gives the same id on all devices of this person, also after an interrupted sync: one copy
+    const id = keyedId(this._keys.userKey, 'kept', save.id, save.baseRev, JSON.stringify(data));
+    if (code === 'not_found' && save.baseRev > 0) return this._conflictCopy(save, { id });
+    // (into the personal vault with baseRev > 0: moved there out of a vault this person may only read now)
+    if (code !== 'forbidden' || !v || (v.kind === 'personal' && !save.baseRev)) return null;
+    const into = this._state.vaults.find((x) => x.kind === 'personal');
+    return into ? this._conflictCopy(save, { id, into }) : null;
+  }
+
+  /** What this save would write (never the server's version) as an entry of its own. */
+  _conflictCopy(save, { into = null, id = vc.newId() } = {}) {
+    const v = into || this._vault(save.vaultId);
     const data = this._plainOf(save);
     if (!v || !data) return null;
     try {
-      return this._encryptSave(v, vc.newId(), 0, { ...data, title: `${data.title} ${t('vault.conflictSuffix')}`.trim() });
+      const suffix = t('vault.conflictSuffix');
+      return this._encryptSave(v, id, 0, { ...data, title: withoutSuffix(data.title) !== String(data.title || '') ? data.title : `${data.title} ${suffix}`.trim() });
     } catch {
       return null;
     }
@@ -1525,13 +2064,191 @@ class VaultService extends EventEmitter {
     }
   }
 
-  /** The save of `data` as entry `id` on top of `baseRev`, encrypted with the key a save must use now; null without it. */
+  /**
+   * The save of `data` as entry `id` on top of `baseRev`, encrypted with the key a save must use now; while that one is
+   * not known here, with the newest known one (the save waits in the outbox and is encrypted again). null without any.
+   */
   _encryptSave(v, id, baseRev, data) {
-    const keyRev = vault.wantedKeyRev(v);
-    const key = this._keysOf(v).get(keyRev);
-    if (!key) return null;
-    const blob = vc.encryptItem(key, { vaultId: v.id, itemId: id, rev: baseRev + 1 }, data);
-    return { id, vaultId: v.id, blob, keyRev, baseRev };
+    let w = this._writeKey(v);
+    if (!w) {
+      const k = trust.latest(this._trust, v.id);
+      w = k && { keyRev: k.rev, key: k.key };
+    }
+    if (!w) return null;
+    // an entry that only a key not known here opens is not written anew with another one
+    const was = this._state.items.get(id);
+    const from = was && was.blob ? this._vault(was.vaultId) : null;
+    if (from && !this._with(from, was.keyRev, (key) => vc.decryptItem(key, was), true)) return null;
+    const blob = vc.encryptItem(w.key, { vaultId: v.id, itemId: id, rev: baseRev + 1 }, data);
+    return { id, vaultId: v.id, blob, keyRev: w.keyRev, baseRev };
+  }
+
+  // ── A vault the server does not list any more ────────────
+
+  /** As the page sees it: to read only. `lost`: { ended, unsent, unreadable, taking }. */
+  _lostVault(l) {
+    return {
+      ...l.vault, role: 'read', needsRekey: false,
+      lost: { ended: l.ended, unsent: l.outbox.length, taking: !!l.take },
+    };
+  }
+
+  _setLost(id, next) {
+    this._setState({ ...this._state, lost: this._state.lost.map((l) => (l.vault.id === id ? next : l)).filter(Boolean) });
+  }
+
+  /**
+   * "Übernehmen": its entries, with the changes never sent, into a new vault of this person → { vaultId }. Id and key of the
+   * new one come from the person's own key and the old id, the ids of its entries from both: done twice, after an
+   * interruption, or on another device of the person it is the same vault with the same entries. Nothing here goes
+   * before the server has confirmed an entry (_settleTaken()).
+   */
+  async takeLost(vaultId) {
+    await this._ensureLoaded();
+    this._needKeys();
+    if (!this._taking) {
+      this._taking = this._takeLost(vaultId).finally(() => { this._taking = null; });
+      return this._taking;
+    }
+    await this._taking.catch(() => {});
+    return this._state.lost.some((l) => l.vault.id === vaultId) ? this.takeLost(vaultId) : { vaultId: null };
+  }
+
+  async _takeLost(vaultId) {
+    const keys = this._needKeys();
+    if (this._trust.hold) throw fail('locked');
+    const alive = () => { if (this._keys !== keys) throw fail('locked'); };
+    const l = this._state.lost.find((x) => x.vault.id === vaultId);
+    if (!l) throw fail('not_found');
+    const old = this._lostVault(l);
+    const name = this._with(old, old.keyRev, (key) => vc.decryptName(key, old.id, old.nameEnc)) || t('vault.lostName');
+    const from = (what) => crypto.createHmac('sha256', keys.userKey).update(`gcv1:take-${what}:${vaultId}`).digest();
+    let id = vc.b64(from('id').subarray(0, 16));
+    let key = from('key');
+    const began = l.take && trust.keysOf(this._trust, l.take.id).find((k) => k.rev === 1);
+    if (began) { id = l.take.id; key = began.key; }
+    for (let tries = 0; ; tries++) {
+      // known before the server answers, and the only one: whatever key was seen under this id before opens at most
+      trust.confirm(this._trust, id, 1, key);
+      this._saveTrust();
+      if (!this._vault(id)) {
+        try {
+          const body = { id, nameEnc: vc.encryptName(key, id, name), sealedKey: vc.sealKey(key, keys.publicKey) };
+          const v = vault.parseVault((await this._req('POST', 'vaults', { body })).vault);
+          alive();
+          if (!v) throw fail('invalid_answer');
+          this._applyVault(v);
+        } catch (err) {
+          if (!err || err.code !== 'exists') throw err;
+          await this.sync(); // made by an earlier try, or by another device of this person
+          alive();
+        }
+      }
+      const v = this._vault(id);
+      const is = v && this._open(v.sealedKey);
+      if (v && is && v.keyRev === 1 && trust.same(is, key) && vault.canWrite(v)) break;
+      if (v && v.keyRev > 1 && began && l.take.id === id && this._writeKey(v) && vault.canWrite(v)) break; // begun here, shared and changed since
+      if (tries) throw fail('exists');
+      id = vc.newId();
+      key = vc.newVaultKey();
+    }
+    this._queueTaken(vaultId, id);
+    this._rebuild();
+    this._emit();
+    await this.sync().catch(() => {}); // (offline: the entries wait in the outbox)
+    return { vaultId: id };
+  }
+
+  /** Every entry of the lost vault not in the new one yet → the outbox, its unsent change first. */
+  _queueTaken(vaultId, id) {
+    const l = this._state.lost.find((x) => x.vault.id === vaultId);
+    const v = this._vault(id);
+    if (!l || !v) return;
+    const sent = l.take && l.take.id === id ? { ...l.take.sent } : {};
+    let outbox = this._state.outbox;
+    const has = (x) => outbox.some((o) => o.id === x);
+    const idOf = (...p) => keyedId(this._keys.userKey, 'take', id, ...p);
+    for (const oldId of new Set([...l.outbox, ...l.items].map((x) => x.id))) {
+      if (sent[oldId] && has(sent[oldId])) continue;
+      const data = this._lostData(l, oldId);
+      if (data && sent[oldId] && this._confirmed(id, sent[oldId]) && this._sameTaken(id, sent[oldId], data)) continue;
+      if (!data) continue; // (not readable: stays where it is)
+      let to = idOf(oldId);
+      let what = data;
+      const cur = this._state.items.get(to);
+      if (cur) {
+        // another device took it over already: the same → done, else ours next to it
+        const now = this._decryptBlob(v, cur.id, cur.rev, cur.keyRev, cur.blob);
+        if (!now || !vault.sameEntry(now, data)) {
+          to = idOf(oldId, JSON.stringify(data));
+          what = this._takenCopy(data);
+        }
+      }
+      if (!has(to) && !this._state.items.has(to)) {
+        const save = this._encryptSave(v, to, 0, what);
+        if (!save) continue;
+        outbox = [...outbox, save];
+      }
+      sent[oldId] = to;
+    }
+    this._setState({ ...this._state, outbox });
+    this._setLost(vaultId, { ...l, take: { id, sent } });
+  }
+
+  /** The server has this entry, in that vault, and it opens with the vault's key. */
+  _confirmed(vaultId, id) {
+    const it = this._state.items.get(id);
+    const v = this._vault(vaultId);
+    return !!(it && v && it.vaultId === vaultId && it.state !== 'purged' && !this._state.outbox.some((o) => o.id === id) && this._decryptBlob(v, it.id, it.rev, it.keyRev, it.blob, true));
+  }
+
+  /** An entry of a lost vault as it is here, its unsent change first. */
+  _lostData(l, id) {
+    const old = this._lostVault(l);
+    const o = l.outbox.find((x) => x.id === id);
+    const it = o ? null : l.items.find((x) => x.id === id);
+    return o ? this._decryptBlob(old, o.id, o.baseRev + 1, o.keyRev, o.blob) : it ? this._decryptBlob(old, it.id, it.rev, it.keyRev, it.blob) : null;
+  }
+
+  /** What the server has in the new vault is this very entry (or our copy of it, by its title). */
+  _sameTaken(vaultId, to, data) {
+    const it = this._state.items.get(to);
+    const now = it && this._decryptBlob(this._vault(vaultId), it.id, it.rev, it.keyRev, it.blob, true);
+    return !!now && (vault.sameEntry(now, data) || vault.sameEntry(now, this._takenCopy(data)));
+  }
+
+  _takenCopy(data) { return { ...data, title: `${data.title} ${t('vault.conflictSuffix')}`.trim() }; }
+
+  /** What was taken over and is confirmed leaves the lost vault; the last one takes it along. */
+  async _settleTaken() {
+    for (const x of this._state.lost) {
+      if (!x.take) continue;
+      const is = (l, id) => { const d = this._lostData(l, id); return !!d && this._confirmed(l.take.id, l.take.sent[id]) && this._sameTaken(l.take.id, l.take.sent[id], d); };
+      // the server has another version under that id (another device was first): ours goes next to it, then it counts
+      if (Object.keys(x.take.sent).some((id) => this._lostData(x, id) && this._confirmed(x.take.id, x.take.sent[id]) && !is(x, id))) {
+        this._queueTaken(x.vault.id, x.take.id);
+        await this._flushLocked();
+      }
+      const l = this._state.lost.find((y) => y.vault.id === x.vault.id);
+      const done = new Set(Object.keys(l.take.sent).filter((id) => is(l, id)));
+      if (!done.size) continue;
+      const trashed = l.items.filter((i) => done.has(i.id) && i.state === 'trash' && !l.outbox.some((o) => o.id === i.id)).map((i) => l.take.sent[i.id]);
+      const items = l.items.filter((i) => !done.has(i.id));
+      const outbox = l.outbox.filter((o) => !done.has(o.id));
+      this._setLost(l.vault.id, items.length || outbox.length ? { ...l, items, outbox } : null);
+      // what lay in the trash goes there again
+      for (const x of trashed) await this._req('POST', `items/${this._seg(x)}/trash`).catch(() => {});
+    }
+  }
+
+  /** "Kopie entfernen": only after the person confirmed it. */
+  async removeLost(vaultId) {
+    await this._ensureLoaded();
+    this._needKeys();
+    if (!this._state.lost.some((l) => l.vault.id === vaultId)) throw fail('not_found');
+    this._setLost(vaultId, null);
+    this._rebuild();
+    this._emit();
   }
 
   // ── Entries ──────────────────────────────────────────────
@@ -1565,7 +2282,7 @@ class VaultService extends EventEmitter {
     } catch (err) {
       throw fail(err && err.code === 'too_large' ? 'too_large' : 'invalid');
     }
-    if (!save) throw fail('locked');
+    if (!save) throw fail(this._state.vaults.some((x) => (x.id === vaultId || (item && x.id === item.vaultId)) && this._checkOf(x) === 'key') ? 'key_check' : 'locked');
     this._setState(vault.queueSave(this._state, save));
     this._rebuild();
     this._emit();
@@ -1675,9 +2392,6 @@ class VaultService extends EventEmitter {
     const s = this._state;
     const items = new Map([...s.items].filter(([, it]) => it.vaultId !== vaultId));
     this._setState({ ...s, vaults: s.vaults.filter((v) => v.id !== vaultId), items, outbox: s.outbox.filter((o) => o.vaultId !== vaultId) });
-    const m = this._vaultKeys.get(vaultId);
-    if (m) for (const k of m.values()) vc.wipe(k);
-    this._vaultKeys.delete(vaultId);
     this._rebuild();
     this._emit();
   }
@@ -1693,16 +2407,28 @@ class VaultService extends EventEmitter {
     const keys = this._needKeys();
     const n = this._name(name);
     await this._ready;
+    if (this._trust.hold) throw fail('locked'); // (its key could not be remembered now)
     const id = vc.newId();
     const key = vc.newVaultKey();
     try {
-      const v = vault.parseVault((await this._req('POST', 'vaults', { body: { id, nameEnc: vc.encryptName(key, id, n), sealedKey: vc.sealKey(key, keys.publicKey) } })).vault);
+      const body = { id, nameEnc: vc.encryptName(key, id, n), sealedKey: vc.sealKey(key, keys.publicKey) };
+      // known before the server answers (a refused one is never seen again)
+      trust.add(this._trust, id, 1, key);
+      this._saveTrust();
+      const v = vault.parseVault((await this._req('POST', 'vaults', { body })).vault);
       if (!v) throw fail('invalid_answer');
-      if (this._keys === keys) this._putKey(id, v.keyRev, key);
       return this._applyVault(v);
     } finally {
       vc.wipe(key);
     }
+  }
+
+  /** The vault's key of now, when this app knows it (else the person is asked first: 'key_check'). */
+  _knownKey(v) {
+    if (v.pending) throw fail('rekeying');
+    const w = this._writeKey(v);
+    if (!w) throw fail(this._checkOf(v) === 'key' ? 'key_check' : 'locked');
+    return w.key;
   }
 
   async renameVault(vaultId, name) {
@@ -1711,8 +2437,7 @@ class VaultService extends EventEmitter {
     const n = this._name(name);
     const v = this._vault(vaultId);
     if (!v) throw fail('not_found');
-    const key = this._keysOf(v).get(v.keyRev);
-    if (!key) throw fail('locked');
+    const key = this._knownKey(v);
     const nv = vault.parseVault((await this._req('PUT', `vaults/${this._seg(vaultId)}`, { body: { nameEnc: vc.encryptName(key, vaultId, n) } })).vault);
     if (!nv) throw fail('invalid_answer');
     return this._applyVault(nv);
@@ -1724,7 +2449,8 @@ class VaultService extends EventEmitter {
     const v = this._vault(vaultId);
     if (!v) throw fail('not_found');
     if (v.kind === 'personal') throw fail('forbidden');
-    await this._req('DELETE', `vaults/${this._seg(vaultId)}`);
+    const r = await this._req('DELETE', `vaults/${this._seg(vaultId)}`);
+    if (!r || r.removed !== vaultId) throw fail('invalid_answer'); // (a page in between is no answer)
     this._dropVault(vaultId);
   }
 
@@ -1743,27 +2469,32 @@ class VaultService extends EventEmitter {
     });
   }
 
-  async _person(userId) {
+  /** The person whose number was shown and compared (`safetyNumber` of people()); another key now: 'safety'. */
+  async _person(userId, safetyNumber) {
     if (!Number.isSafeInteger(userId) || userId <= 0) throw fail('invalid');
     if (!this._people.has(userId)) await this.people();
     const p = this._people.get(userId);
     if (!p) throw fail('not_found');
     if (!p.publicKey) throw fail('no_account');
+    if (!safetyNumber || vc.safetyNumber(p.publicKey) !== safetyNumber) throw fail('safety');
     return p;
   }
 
-  /** Adds a person: the vault key sealed to their public key (from the last people()) → view. */
-  async addMember(vaultId, userId, role) {
+  /** Adds a person: the vault key sealed to their public key; `safetyNumber`: the one shown and compared → view. */
+  async addMember(vaultId, userId, role, safetyNumber) {
     await this._ensureLoaded();
     this._needKeys();
     if (!vault.ROLES.includes(role)) throw fail('invalid');
     const v = this._vault(vaultId);
     if (!v) throw fail('not_found');
-    const person = await this._person(userId);
-    const key = this._keysOf(v).get(v.keyRev);
-    if (!key) throw fail('locked');
+    if (v.kind === 'personal') throw fail('forbidden');
+    const person = await this._person(userId, safetyNumber);
+    const key = this._knownKey(v);
     let sealedKey;
     try { sealedKey = vc.sealKey(key, person.publicKey); } catch { throw fail('invalid'); }
+    // the person compared this key's number (people()): a later key change uses this one only
+    trust.setPerson(this._trust, vaultId, userId, person.publicKey);
+    this._saveTrust();
     const nv = vault.parseVault((await this._req('POST', `vaults/${this._seg(vaultId)}/members`, { body: { userId, role, sealedKey } })).vault);
     if (!nv) throw fail('invalid_answer');
     return this._applyVault(nv);
@@ -1784,7 +2515,9 @@ class VaultService extends EventEmitter {
     this._needKeys();
     if (!Number.isSafeInteger(userId) || userId <= 0) throw fail('invalid');
     const r = await this._req('DELETE', `vaults/${this._seg(vaultId)}/members/${userId}`);
+    if (!r || typeof r !== 'object' || !Object.prototype.hasOwnProperty.call(r, 'vault')) throw fail('invalid_answer');
     const nv = r.vault ? vault.parseVault(r.vault) : null;
+    if (r.vault && !nv) throw fail('invalid_answer');
     let view = null;
     if (!nv || userId === this._myUserId()) this._dropVault(vaultId);
     else view = this._applyVault(nv);
@@ -1817,45 +2550,73 @@ class VaultService extends EventEmitter {
     // lock() zeroes the keys this run holds (newKey too): after any await, stop unless still the same unlock
     const alive = () => this._keys === keys;
     let newRev;
-    if (v.pending && this._keysOf(v).has(v.pending.keyRev)) {
-      newRev = v.pending.keyRev;
+    let newKey;
+    if (v.kind === 'personal') return false;
+    const cur = this._open(v.sealedKey);
+    if (!cur || !(v.pending ? trust.source : trust.usable)(this._trust, vaultId, v.keyRev, cur)) return false;
+    if (v.pending) {
+      // going on with a change: only with a key that a holder of the vault's key of now made, or that a person confirmed
+      const w = this._writeKey(v);
+      if (!w || !(trust.confirmed(this._trust, vaultId, w.keyRev, w.key) || vc.follows(v.pending.sealedKey, w.key, keys.publicKey, cur, vaultId, w.keyRev))) return false;
+      newRev = w.keyRev;
+      newKey = w.key;
     } else {
       const people = vault.parsePeople(await this._req('GET', 'people'));
       const me = this._myUserId();
       if (!people || me == null || !alive()) return false;
       const pks = new Map(people.map((p) => [p.id, p.publicKey]));
-      const key = vc.newVaultKey();
-      try {
-        const sealed = [];
-        for (const m of v.members) {
-          const pk = m.userId === me ? keys.publicKey : pks.get(m.userId);
-          if (!pk) return false;
-          sealed.push({ userId: m.userId, sealedKey: vc.sealKey(key, pk) });
-        }
-        newRev = v.keyRev + 1;
-        const nv = vault.parseVault((await this._req('POST', `vaults/${this._seg(vaultId)}/rekey/start`, { body: { keyRev: newRev, keys: sealed } })).vault);
-        if (!nv) throw fail('invalid_answer');
-        if (!alive()) return false;
-        this._putKey(vaultId, newRev, key);
-        this._applyVault(nv);
-        v = nv;
-      } finally {
-        vc.wipe(key);
+      // the new key goes only to members whose key a person here compared
+      const ask = [];
+      for (const m of v.members) {
+        if (m.userId === me) continue;
+        const publicKey = pks.get(m.userId);
+        if (!publicKey) return false;
+        const known = trust.personOf(this._trust, vaultId, m.userId);
+        if (known !== publicKey) ask.push({ userId: m.userId, name: m.name, safetyNumber: vc.safetyNumber(publicKey), changed: !!known, publicKey });
       }
+      if (ask.length) {
+        const before = JSON.stringify(this._asks.get(vaultId) || null);
+        this._asks.set(vaultId, ask);
+        // the page reads the vaults again (the question is part of them)
+        if (JSON.stringify(ask) !== before) this._rebuild();
+        this._emit();
+        return false;
+      }
+      this._asks.delete(vaultId);
+      const key = vc.newVaultKey();
+      newRev = v.keyRev + 1;
+      const sealed = v.members.map((m) => ({ userId: m.userId, sealedKey: vc.sealNext(key, m.userId === me ? keys.publicKey : pks.get(m.userId), cur, vaultId, newRev) }));
+      // remembered before it is sent: an interrupted change goes on with it
+      trust.add(this._trust, vaultId, newRev, key);
+      this._saveTrust();
+      let nv;
+      try {
+        nv = vault.parseVault((await this._req('POST', `vaults/${this._seg(vaultId)}/rekey/start`, { body: { keyRev: newRev, keys: sealed } })).vault);
+      } catch (err) {
+        if (alive() && err && err.status) {
+          trust.remove(this._trust, vaultId, newRev, key);
+          this._saveTrust();
+        }
+        vc.wipe(key);
+        throw err;
+      }
+      vc.wipe(key);
+      if (!nv) throw fail('invalid_answer');
+      if (!alive()) return false;
+      this._applyVault(nv);
+      v = this._vault(vaultId);
+      const w = v && v.pending && v.pending.keyRev === newRev ? this._writeKey(v) : null;
+      if (!w) return false;
+      newKey = w.key;
     }
-    const newKey = this._keysOf(v).get(newRev);
-    if (!newKey) return false;
     for (let round = 0; round < 10; round++) {
       if (!alive()) return false;
       const left = [...this._state.items.values()].filter((it) => it.vaultId === vaultId && it.state !== 'purged' && it.keyRev !== newRev);
       if (!left.length) break;
-      const old = this._keysOf(v);
       const saves = [];
       for (const it of left) {
-        const key = old.get(it.keyRev);
-        if (!key || !it.blob) continue;
-        let obj;
-        try { obj = vc.decryptItem(key, it); } catch { continue; }
+        const obj = it.blob ? this._with(v, it.keyRev, (key) => vc.decryptItem(key, it), true) : null;
+        if (!obj) continue;
         // the JSON as it is (unknown types and keys too), bound to the next revision
         const blob = vc.encryptItemBytes(newKey, { vaultId, itemId: it.id, rev: it.rev + 1 }, new Uint8Array(Buffer.from(JSON.stringify(obj), 'utf8')));
         saves.push({ id: it.id, vaultId, blob, keyRev: newRev, baseRev: it.rev });
@@ -1871,10 +2632,8 @@ class VaultService extends EventEmitter {
       if (!(await this._pull(null, this._state.seq))) return false;
       v = this._vault(vaultId) || v;
     }
-    const cur = alive() ? this._keysOf(v).get(v.keyRev) : null;
-    if (!cur) return false;
-    let name;
-    try { name = vc.decryptName(cur, vaultId, v.nameEnc); } catch { return false; }
+    const name = alive() ? this._with(v, v.keyRev, (key) => vc.decryptName(key, vaultId, v.nameEnc)) : null;
+    if (name === null) return false;
     const done = vault.parseVault((await this._req('POST', `vaults/${this._seg(vaultId)}/rekey/finish`, { body: { nameEnc: vc.encryptName(newKey, vaultId, name) } })).vault);
     if (!done) throw fail('invalid_answer');
     this._applyVault(done);
@@ -1892,11 +2651,11 @@ class VaultService extends EventEmitter {
   }
 
   /** Names a trusted person: the user key sealed to them, released after waitHours (1–720) → Emergency. */
-  async emergencyAdd(userId, waitHours) {
+  async emergencyAdd(userId, waitHours, safetyNumber) {
     await this._ensureLoaded();
     const keys = this._needKeys();
     if (!Number.isSafeInteger(waitHours) || waitHours < 1 || waitHours > 720) throw fail('invalid');
-    const person = await this._person(userId);
+    const person = await this._person(userId, safetyNumber);
     let sealedKey;
     try { sealedKey = vc.sealForEmergency(keys, person.publicKey); } catch { throw fail('invalid'); }
     const e = vault.parseEmergency((await this._req('POST', 'emergency', { body: { granteeId: userId, waitHours, sealedKey } })).emergency);
@@ -1988,6 +2747,19 @@ class VaultService extends EventEmitter {
   async importParse(text, opts = {}) {
     await this._ensureLoaded();
     this._needKeys();
+    const own = vault.encryptedExport(text);
+    if (own) {
+      // the app's own encrypted export: opened with the password it was made with
+      if (!opts.password) throw fail('import_password');
+      await this._ready;
+      let list;
+      try { list = vc.exportOpen(own, opts.password); } catch { throw fail('wrong_password'); }
+      const entries = list.map((x) => (x && x.data ? vault.normalizeEntry(x.data) : null)).filter(Boolean);
+      if (!entries.length) throw fail('import_unknown');
+      this._importDraft = { source: 'Vault', entries, tagsFrom: [], recycledFlags: [] };
+      const { password: _password, ...rest } = opts;
+      return this.importPreview(rest);
+    }
     const r = vault.parseImport(text);
     // 1.8.0 'import_backup_codes': no export, but a file of backup codes — the page opens the backup code import
     if (!r.ok) throw fail(r.code === 'encrypted' ? 'import_encrypted' : r.code === 'backup_codes' ? 'import_backup_codes' : 'import_unknown');
@@ -2117,6 +2889,7 @@ class VaultService extends EventEmitter {
     let saved = 0;
     let queued = 0;
     let failed = 0;
+    const waits = (c) => { const v = this._vault(c.vaultId); return !!v && !this._writeKey(v); };
     const enqueue = (save) => {
       this._setState(vault.queueSave(this._state, save));
       queued++;
@@ -2137,7 +2910,7 @@ class VaultService extends EventEmitter {
       for (const c of todo) {
         const x = encrypt(c);
         if (!x || !x.save) failed++;
-        else if (x.queued) enqueue(x.save); // its earlier change is still unsent: this one goes on top of it
+        else if (x.queued || waits(c)) enqueue(x.save); // its earlier change is still unsent: this one goes on top of it
         else direct.push(x.save);
       }
       const redo = [];
@@ -2667,6 +3440,33 @@ class VaultService extends EventEmitter {
     return { path: r.filePath };
   }
 
+  /**
+   * Every entry readable here (the trash left out) as an encrypted file, saved where the person picks → { path, count }.
+   * `password`: this account's master password (checked); it opens the file again (importParse()).
+   */
+  async exportEncrypted(password) {
+    await this._ensureLoaded();
+    this._needKeys();
+    if (typeof password !== 'string' || !password) throw fail('invalid');
+    if (!this.dialog || typeof this.dialog.showSaveDialog !== 'function') throw fail('unsupported');
+    await this._ready;
+    try {
+      this._anyRecord(this._state.account, (a) => vc.wipe(vc.unlock(a, password)), { older: true });
+    } catch {
+      throw fail(this._newerThanKept(password) ? 'password_changed' : 'wrong_password');
+    }
+    const names = new Map(this._views.map((x) => [x.vault.id, x.name || '']));
+    const entries = this._entries.filter((e) => !e.trashed).map((e) => ({ vaultName: names.get(e.vaultId) || '', data: e.data }));
+    if (!entries.length) throw fail('empty');
+    const text = vc.exportSeal(entries, password, this.kdfOpts);
+    const win = this.getMainWindow();
+    const opts = { defaultPath: `Vault-${new Date(this.now()).toISOString().slice(0, 10)}.gcvault`, filters: [{ name: '.gcvault', extensions: ['gcvault'] }, { name: t('vault.backupFileAll'), extensions: ['*'] }] };
+    const r = win ? await this.dialog.showSaveDialog(win, opts) : await this.dialog.showSaveDialog(opts);
+    if (!r || r.canceled || !r.filePath) throw fail('cancelled');
+    try { await fs.promises.writeFile(r.filePath, text, { mode: 0o600 }); } catch { throw fail('failed'); }
+    return { path: r.filePath, count: entries.length };
+  }
+
   strength(password) {
     return {
       strength: vault.passwordStrength(password),
@@ -2746,6 +3546,7 @@ class VaultService extends EventEmitter {
     if (!vault.SHARE_TARGETS.includes(target) || !(vault.SHARE_DURATIONS.includes(duration) || duration === 'keep')) throw fail('invalid');
     const { e, w } = this._wifiEntry(id);
     if (e.trashed) throw fail('conflict');
+    if (this._state.outbox.some((o) => o.id === id)) await this.sync(); // (saved a moment ago: the server has to know it)
     const r = await this._req('POST', 'wifi-shares', { body: { itemId: id, target, duration, ssid: w.ssid, security: w.security, password: w.password, hidden: w.hidden } });
     const share = vault.parseShare(r && r.share);
     if (!share) throw fail('invalid_answer');

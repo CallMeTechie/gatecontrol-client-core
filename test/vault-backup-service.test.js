@@ -67,8 +67,8 @@ async function family() {
   await setUp(marc);
   await setUp(lena);
   const fam = await anna.createVault('Familie');
-  await anna.addMember(fam.id, 3, 'write');
-  await anna.addMember(fam.id, 4, 'read');
+  await anna.addMember(fam.id, 3, 'write', (await anna.people()).find((p) => p.id === 3).safetyNumber);
+  await anna.addMember(fam.id, 4, 'read', (await anna.people()).find((p) => p.id === 4).safetyNumber);
   return { srv, anna, marc, lena, fam };
 }
 

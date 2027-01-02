@@ -76,6 +76,7 @@ const SC = require('../utils/scan');
 const { unsafeToOpen, visibleName, openForeign, openFolder, markInternet, markedStream } = require('../utils/foreign-file');
 const { userPath } = require('../utils/user-folders');
 const { accountJob, accountChanged, personOf, sharedCheck, whose } = require('../utils/account-job');
+const Kind = require('../utils/answer-kind');
 
 const { GateDropError } = GateDropApi;
 
@@ -461,14 +462,14 @@ class GateDropService extends EventEmitter {
       if (err && err.code === 'server_changed') throw err;
       if (err && err.status === 404) {
         this._setState({ state: 'unavailable', reason: 'unsupported', version: null, checkedAt: this.now() });
-      } else if (err && (err.status === 401 || err.status === 403)) {
+      } else if (Kind.isRefusal(err)) {
         this._setState({ state: 'unavailable', reason: err.status === 401 ? 'auth' : 'forbidden', version: null, checkedAt: this.now() });
       } else if (err && err.code === 'not_configured') {
         this._setState({ state: 'unavailable', reason: 'not_configured', version: null, checkedAt: this.now() });
       } else {
         const keep = this._state.state === 'available';
         this._setState({ ...this._state, state: keep ? 'available' : 'error', reason: (err && err.code) || 'network', checkedAt: this.now() });
-        next = Math.min(this.timing.retryMaxMs, this.timing.retryMinMs * (2 ** this._retry));
+        next = Kind.retryMs(this.timing, this._retry, err);
         this._retry = Math.min(this._retry + 1, 10);
       }
     }

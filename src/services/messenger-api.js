@@ -17,7 +17,8 @@
  * Every failure is thrown as a MessengerError { status, code, message }:
  * `code` is the plugin's code (`not_found`, `edit_window`, …), the host's
  * upload codes (`too_large`, `unsupported_type`, `quota_exceeded`, …),
- * 'network' (no answer), 'timeout' or `http_<status>`.
+ * 'network' (no answer, or a 401 / 403 that is none of GateControl: `blocked`, utils/answer-kind.js), 'timeout' or
+ * `http_<status>`.
  */
 
 const {
@@ -27,6 +28,7 @@ const {
 const scan = require('../utils/scan');
 const { isRedirected } = require('../utils/same-origin');
 const { jobOf } = require('../utils/account-job');
+const Kind = require('../utils/answer-kind');
 
 const JSON_TIMEOUT_MS = 15000;
 // POST bridges/:network/login/:process/:step waits at the server for the phone (up to 15 s per call).
@@ -76,6 +78,12 @@ function toMessengerError(err) {
     let data = res.data;
     if (Buffer.isBuffer(data) || data instanceof ArrayBuffer) {
       try { data = JSON.parse(Buffer.from(data).toString('utf8')); } catch { data = null; }
+    }
+    // a block of the address, a firewall, the page of a proxy: nobody has refused anything, the server was not reached
+    if (Kind.isForeign(res.status, data, res.headers)) {
+      const e = new MessengerError(`HTTP ${res.status}, not an answer of GateControl`, { code: 'network' });
+      Object.defineProperty(e, 'blocked', { value: true, enumerable: false });
+      return e;
     }
     const code = data && typeof data === 'object' && typeof data.code === 'string' ? data.code
       : (data && typeof data === 'object' && typeof data.error === 'string' && /^[a-z_]{2,40}$/.test(data.error) ? data.error : `http_${res.status}`);
@@ -164,20 +172,28 @@ class MessengerApi {
     return a.serverUrl && a.apiKey ? `${String(a.scopeUrl || a.serverUrl).replace(/\/+$/, '')}\n${a.apiKey}` : '';
   }
 
-  async _call(method, path, { body, params, timeout = JSON_TIMEOUT_MS, headers = null } = {}) {
+  /**
+   * `reads`: a POST that only asks (a search, a question to the AI, a check before a change). Its answer is compared with the
+   * access of now like that of a GET; for another account it counts for nothing ('server_changed').
+   * A POST that changes something is not marked: the server of before has carried it out, and the services keep the books by its
+   * answer. Were it an error, they would take it for failed – and send it again for the account of now, or ask the person to.
+   * `strict` (chat, mail) compares those as well; the error says so then (`done`), and nobody sends them again.
+   */
+  async _call(method, path, { body, params, timeout = JSON_TIMEOUT_MS, headers = null, reads = false } = {}) {
     const client = this._client();
     const scope = this.scope();
-    const reads = method === 'GET' || this.strict;
+    const asks = method === 'GET' || reads === true;
+    const compare = asks || this.strict;
     try {
       const res = await client.request({ method, url: path, data: body, params, timeout, ...(headers ? { headers } : {}) });
       const data = res.data;
-      if (reads) this._same(scope, method !== 'GET');
+      if (compare) this._same(scope, !asks);
       if (data && typeof data === 'object' && data.ok === false) {
         throw new MessengerError(typeof data.error === 'string' ? data.error : 'refused', { status: res.status, code: data.code || 'failed', body: data });
       }
       return data && typeof data === 'object' ? data : {};
     } catch (err) {
-      if (reads && !(err instanceof MessengerError)) this._same(scope);
+      if (compare && !(err instanceof MessengerError)) this._same(scope);
       throw toMessengerError(err);
     }
   }

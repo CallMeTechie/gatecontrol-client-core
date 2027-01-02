@@ -89,6 +89,8 @@ const FEATURES = Object.freeze(['mail', 'ai', 'microsoft', 'drive', 'familyCalen
   'todoTasks',
   // Mail 1.21.0: GET search?stage=quick|text|far — the search while typing
   'searchLive',
+  // Mail 1.25.0: POST search — the fields of GET search in the body (searchBody)
+  'searchPost',
   // „Mit KI“: POST search/understand, search/answer; me.aiSearch says who gets what goes out
   'aiSearch']);
 const INVITES = Object.freeze(['request', 'cancel', 'reply', 'counter']);
@@ -817,6 +819,14 @@ function searchQuery(q = {}) {
   return p;
 }
 
+/** What searchQuery gave as the body of POST search: the choice as an object, the marks as true. */
+function searchBody(p) {
+  const b = { ...p };
+  if (b.f) b.f = JSON.parse(b.f);
+  for (const k of ['attachments', 'unread', 'flagged']) if (b[k]) b[k] = true;
+  return b;
+}
+
 /** Recipients as typed ([{ name?, email }] or "a@b, Name <c@d>") → [{ name, email }] | null when one is invalid. */
 function recipients(v) {
   if (v === undefined || v === null || v === '') return [];
@@ -1456,6 +1466,7 @@ module.exports = {
   idList,
   listQuery,
   searchQuery,
+  searchBody,
   normalizeUnderstood,
   aiRecipients,
   normalizeAnswer,

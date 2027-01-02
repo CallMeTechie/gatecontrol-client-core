@@ -19,6 +19,7 @@ const fsSync = require('fs');
 const ElectronStore = require('electron-store');
 const Store = ElectronStore.default || ElectronStore;
 const { notificationsSchema } = require('./notify-schema');
+const { steadyStore } = require('./steady-store');
 
 /**
  * Create the two-tier store system.
@@ -93,7 +94,8 @@ function createStores({ userDataPath, log }) {
     },
   });
 
-  return { keyStore, store };
+  // the key store stays as it is: without a stored key nothing may be encrypted with it
+  return { keyStore, store: steadyStore(store, { log }) };
 }
 
 module.exports = { createStores, notificationsSchema };

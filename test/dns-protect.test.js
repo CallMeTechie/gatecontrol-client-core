@@ -544,7 +544,7 @@ describe('one page for a while (plugin 1.3.0)', () => {
 
   it('bodies: only the known fields, nothing half', () => {
     assert.deepEqual(dns.pageBody('allow', { domain: ' https://shop.example/x ', for: 60, x: 1 }), { domain: 'shop.example', for: 60 });
-    for (const x of ['https://me:geheim@shop.example:8443/reset?code=geheim#geheim', 'shop.example?code=geheim', ' shop.example/geheim ']) assert.deepEqual(dns.pageBody('check', { domain: x }), { domain: 'shop.example' }, x);
+    for (const x of ['https://me:geheim@shop.example:8443/reset?code=geheim#geheim', 'shop.example?code=geheim', ' shop.example/geheim ', 'shop.example\\geheim', 'https://shop.example\\@andere.example', 'https://shop.example?x=@andere.example']) assert.deepEqual(dns.pageBody('check', { domain: x }), { domain: 'shop.example' }, x);
     assert.deepEqual(dns.pageBody('allow', { domain: 'a.example', peerId: 30, danger: true, for: 60 }), { domain: 'a.example', peerId: 30, danger: true });
     assert.deepEqual(dns.pageBody('answer', { id: 3, allow: false, for: 15 }), { id: 3, allow: false });
     assert.deepEqual(dns.pageBody('answer', { id: 3, allow: true, for: 'morning' }), { id: 3, allow: true, for: 'morning' });

@@ -325,6 +325,7 @@
       "push_disabled": "Benachrichtigungen sind am Server ausgeschaltet. Neuer Versuch stündlich.",
       "direct_not_allowed": "Der Server erlaubt Push nur durch den Tunnel. Verbindet sich, sobald das VPN steht.",
       "auth": "Der Server hat den Zugang abgelehnt. Bitte den Server neu einrichten.",
+      "blocked": "Etwas zwischen diesem PC und dem Server lässt die Verbindung gerade nicht zu. Neuer Versuch folgt.",
       "rate_limited": "Zu viele Verbindungsversuche. Neuer Versuch in 15 Minuten.",
       "too_many_streams": "Der Server ist ausgelastet. Neuer Versuch folgt.",
       "insecure_url": "Push braucht eine HTTPS-Server-Adresse.",
@@ -2752,6 +2753,7 @@
   "vault": {
     "personalName": "Persönlich",
     "conflictSuffix": "(Konflikt)",
+    "lostName": "Übernommener Tresor",
     "backupFileFilter": "Backup-Codes (Text, PDF)",
     "backupFileAll": "Alle Dateien",
     "keysFileFilter": "Schlüssel (*.jks;*.keystore;*.p12;*.pfx;*.key;*.pub;*.pem;*.ppk)",

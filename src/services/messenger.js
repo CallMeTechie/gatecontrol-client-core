@@ -90,6 +90,7 @@ const {
 const { savedOf: driveSavedOf } = require('../utils/drive');
 const SC = require('../utils/scan');
 const { accountJob, sharedCheck } = require('../utils/account-job');
+const Kind = require('../utils/answer-kind');
 
 const { MessengerError } = MessengerApi;
 // Messenger 1.22: the levels of „Wer sieht dein Bild?“ in GateControl's profile
@@ -360,7 +361,7 @@ class MessengerService extends EventEmitter {
     } catch (err) {
       const e = MessengerApi.toMessengerError(err);
       if (e.code === 'server_changed') throw e;
-      if (e.status === 404 || e.status === 403) {
+      if (e.status === 404 || (e.status === 403 && Kind.isRefusal(e))) {
         // Plugin gone between the two calls, licence/kiosk refusal, token without owner.
         this._setAvail({ state: 'unavailable', reason: e.code || `http_${e.status}` });
         this._scheduleCheck(this.timing.recheckMs);

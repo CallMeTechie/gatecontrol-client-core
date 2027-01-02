@@ -72,6 +72,13 @@ function bytes(v, len, what) {
   return b;
 }
 
+/** A key to encrypt with or for: never one that was overwritten by a lock meanwhile. */
+function liveKey(v) {
+  const b = bytes(v, KEY_BYTES, 'key');
+  if (b.every((x) => x === 0)) throw new VaultCryptoError('invalid', 'key gone');
+  return b;
+}
+
 /** A new id for a vault or an entry: 16 random bytes, base64url (22 characters). */
 const newId = () => b64(sodium.randombytes_buf(16));
 
@@ -80,7 +87,7 @@ const newId = () => b64(sodium.randombytes_buf(16));
 /** 0x01 ‖ nonce ‖ ciphertext+tag. `nonce` only for test vectors. */
 function wrap(key, plaintext, ad, nonce) {
   const n = nonce ? bytes(nonce, NONCE_BYTES, 'nonce') : sodium.randombytes_buf(NONCE_BYTES);
-  const ct = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(plaintext, utf8(ad), null, n, bytes(key, KEY_BYTES, 'key'));
+  const ct = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(plaintext, utf8(ad), null, n, liveKey(key));
   const out = new Uint8Array(1 + NONCE_BYTES + ct.length);
   out[0] = VERSION;
   out.set(n, 1);
@@ -99,7 +106,7 @@ function unwrap(key, data, ad) {
 }
 
 /** crypto_box_seal: only the holder of the recipient's secret key opens it. */
-const seal = (key, publicKey) => sodium.crypto_box_seal(bytes(key, KEY_BYTES, 'key'), bytes(publicKey, 32, 'publicKey'));
+const seal = (key, publicKey) => sodium.crypto_box_seal(liveKey(key), bytes(publicKey, 32, 'publicKey'));
 
 function openSealed(sealed, publicKey, secretKey) {
   let out;
@@ -110,6 +117,44 @@ function openSealed(sealed, publicKey, secretKey) {
   }
   if (out.length !== KEY_BYTES) throw new VaultCryptoError('decrypt');
   return out;
+}
+
+/**
+ * A vault's new key (generation `rev`) sealed by someone who holds the key before it: a crypto_box_seal like any other
+ * (every app opens it), whose one-time key pair is not random but HMAC-SHA256(key before, "gcv1:next:<vaultId>:<rev>:" ‖
+ * recipient's public key ‖ new key). follows() works it out again — so an app that knows the key before sees that the
+ * new one comes from a holder of it.
+ */
+function nextSeed(before, next, vaultId, rev, publicKey) {
+  return Uint8Array.from(require('node:crypto').createHmac('sha256', liveKey(before))
+    .update(utf8(`gcv1:next:${vaultId}:${rev}:`)).update(publicKey).update(liveKey(next)).digest());
+}
+
+function sealNext(next, publicKey, before, vaultId, rev) {
+  const pk = bytes(publicKey, 32, 'publicKey');
+  const esk = nextSeed(before, next, vaultId, rev, pk);
+  const epk = sodium.crypto_scalarmult_base(esk);
+  const both = new Uint8Array(64);
+  both.set(epk);
+  both.set(pk, 32);
+  const box = sodium.crypto_box_easy(bytes(next, KEY_BYTES, 'key'), sodium.crypto_generichash(24, both, null), pk, esk);
+  sodium.memzero(esk);
+  const out = new Uint8Array(32 + box.length);
+  out.set(epk);
+  out.set(box, 32);
+  return b64(out);
+}
+
+/** Does `sealed` (opened: `next`) come from a holder of `before`? */
+function follows(sealed, next, publicKey, before, vaultId, rev) {
+  try {
+    const esk = nextSeed(before, next, vaultId, rev, bytes(publicKey, 32, 'publicKey'));
+    const ok = sodium.memcmp(sodium.crypto_scalarmult_base(esk), bytes(sealed, null, 'sealed').slice(0, 32));
+    sodium.memzero(esk);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 // ── master key ──────────────────────────────────────────────
@@ -364,9 +409,36 @@ function wipe(...keys) {
   }
 }
 
+// ── Encrypted export (a file of this person's entries) ───
+
+const EXPORT_AD = 'gcv1:export';
+
+/** { entries: [{ vaultName, data }] } → the file's text, opened with the password it was made with. */
+function exportSeal(entries, password, opts = {}) {
+  const kdf = newKdf(opts);
+  const mk = masterKey(password, kdf);
+  try {
+    return `${JSON.stringify({ gatecontrolVault: 1, kdf, data: b64(wrap(mk, utf8(JSON.stringify({ v: 1, entries })), EXPORT_AD)) })}\n`;
+  } finally {
+    sodium.memzero(mk);
+  }
+}
+
+/** The file's parsed JSON, kdf checked → entries; a wrong password or a damaged file: 'decrypt'. */
+function exportOpen({ kdf, data }, password) {
+  const mk = masterKey(password, kdf);
+  try {
+    const o = JSON.parse(Buffer.from(unwrap(mk, data, EXPORT_AD)).toString('utf8'));
+    return Array.isArray(o && o.entries) ? o.entries : [];
+  } finally {
+    sodium.memzero(mk);
+  }
+}
+
 module.exports = {
   ready, VaultCryptoError, AD, ITEM_TYPES, DEFAULT_KDF, KDF_BOUNDS,
-  b64, unb64, newId, wrap, unwrap, seal, openSealed,
+  exportSeal, exportOpen,
+  b64, unb64, newId, wrap, unwrap, seal, openSealed, sealNext, follows,
   newKdf, masterKey, formatRecoveryKey, parseRecoveryKey,
   createAccount, keysFrom, unlock, unlockWithRecovery, changePassword, recover,
   newVaultKey, sealKey, vaultKeys, encryptName, decryptName, safetyNumber,

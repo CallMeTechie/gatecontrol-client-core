@@ -46,8 +46,8 @@ class RemoteHostApi {
     this.http = http || new MessengerApi({ apiClient, log });
   }
 
-  _api(method, p, body) {
-    return this.http._call(method, API_BASE + p, body === undefined ? {} : { body });
+  _api(method, p, body, reads = false) {
+    return this.http._call(method, API_BASE + p, body === undefined ? {} : { body, reads });
   }
 
   /** The access of now, without the token itself: another server or token is another one. '' while none is set up. */
@@ -63,7 +63,7 @@ class RemoteHostApi {
   state(body) { return this._api('POST', 'host/state', body); }
   share(shareMode) { return this._api('PUT', 'host/share', { shareMode }); }
   unregister() { return this._api('DELETE', 'host'); }
-  code() { return this._api('POST', 'host/code', {}); }
+  code() { return this._api('POST', 'host/code', {}, true); }
 
   decide(requestId, decision, mode) {
     if (!REQUEST_RE.test(String(requestId || ''))) return Promise.reject(new RemoteHostError('invalid request', { code: 'invalid' }));
@@ -81,7 +81,7 @@ class RemoteHostApi {
   /** Stage 7: a single-use token (60 s) for the sending side of a relay ticket — GateControl's own route, not the plugin's. */
   screenToken(ref) {
     if (!REF_RE.test(String(ref || ''))) return Promise.reject(new RemoteHostError('invalid ref', { code: 'invalid' }));
-    return this.http._call('POST', '/api/v1/client/remote/screen-token', { body: { ref } });
+    return this.http._call('POST', '/api/v1/client/remote/screen-token', { body: { ref }, reads: true });
   }
 
   firewallReport(sessionKey, state, reason) {
