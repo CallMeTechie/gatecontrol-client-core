@@ -535,8 +535,8 @@ function createBridgeApi(ipcRenderer, i18n, { updateReadyChannel = 'update-ready
       entry:            (id, opts) => ipcRenderer.invoke('vault:entry', { id, emergencyId: opts && opts.emergencyId }),
       // { domain } (web address) or { app } → entries of that site, favourites first
       match:            (opts) => ipcRenderer.invoke('vault:match', opts && typeof opts === 'object' ? { domain: opts.domain, app: opts.app } : {}),
-      // { id?, vaultId, data: { type, title, fields, … } }
-      save:             (entry) => ipcRenderer.invoke('vault:save', entry && typeof entry === 'object' ? { id: entry.id, vaultId: entry.vaultId, data: entry.data } : {}),
+      // { id?, vaultId, data: { type, title, fields, … }, base? (of entry()), seen?, keep?: 'mine' | 'copy' }
+      save:             (entry) => ipcRenderer.invoke('vault:save', entry && typeof entry === 'object' ? { id: entry.id, vaultId: entry.vaultId, data: entry.data, base: entry.base, seen: entry.seen, keep: entry.keep } : {}),
       trash:            (id) => ipcRenderer.invoke('vault:trash', { id }),
       restore:          (id) => ipcRenderer.invoke('vault:restore', { id }),
       purge:            (id) => ipcRenderer.invoke('vault:purge', { id }),
