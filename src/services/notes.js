@@ -871,6 +871,30 @@ class NotesService extends EventEmitter {
     return { ok: true, ...this.refused() };
   }
 
+  /**
+   * The server of before (`scope`) has done these, and only then the access changed: they do not wait any more, neither in the
+   * queue it had nor put aside. Otherwise they would be told as not sent.
+   */
+  _sentBefore(scope, ops) {
+    if (!this.store || !ops.length) return;
+    // as stored the keys may stand in another order
+    const key = (op) => op.clientId || JSON.stringify(Object.entries(op).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : 1)));
+    const done = new Set(ops.map(key));
+    const rest = (all) => (Array.isArray(all) ? all.filter((op) => !done.has(key(op))) : []);
+    if (this._scope === scope) { // nobody has asked for anything since: the queues of before are still here
+      if (this._shopQueue) this._shopQueue = rest(this._shopQueue);
+      if (this._evQueue) this._evQueue = rest(this._evQueue);
+    }
+    for (const name of [SHOP_QUEUE_KEY, EVENT_QUEUE_KEY]) {
+      let v = null;
+      try { v = this.store.get(name); } catch { v = null; }
+      if (v && v.scope === scope) { try { this.store.set(name, { ...v, ops: rest(v.ops) }); } catch (err) { this.log.warn(`Notizen: what was sent still waits: ${err.message}`); } }
+    }
+    const left = this._left();
+    if (left.length) this._saveLeft(left.map((g) => ({ ...g, shop: rest(g.shop), events: rest(g.events) })).filter((g) => g.shop.length || g.events.length));
+    this._tellQuestion();
+  }
+
   /** Changes that wait for the server. */
   unsent() { return this._queue().length + this._eventQueue().length + this._left().reduce((n, g) => n + g.shop.length + g.events.length, 0); }
 
@@ -934,7 +958,7 @@ class NotesService extends EventEmitter {
         this._shop.loaded = false;
         continue;
       }
-      if (scope !== this._scopeNow()) break;
+      if (scope !== this._scopeNow()) { this._sentBefore(scope, batch.filter((op, i) => !r.rejected.some((x) => x.index === i))); break; }
       // kept before they leave the queue; without room they stay in it
       const stay = this._keepRejected(r.rejected.filter((x) => batch[x.index]).map((x) => ({ op: batch[x.index], code: x.code })));
       queue.splice(0, batch.length, ...stay);
@@ -1221,14 +1245,14 @@ class NotesService extends EventEmitter {
       try {
         if (op.what === 'event') {
           const r = await this.api.createEvent(op.body);
-          if (scope !== this._scopeNow()) break;
+          if (scope !== this._scopeNow()) { this._sentBefore(scope, [op]); break; }
           out.made.push({ clientId: op.clientId, event: r.event, items: r.items });
         } else {
           // offlineEdits (plugin 1.1.0): a task with a clientId is made once, whatever is sent again
           const body = { ...op.body };
           if (!this._offers('offlineEdits')) delete body.clientId;
           const r = await this.api.createTask(body);
-          if (scope !== this._scopeNow()) break;
+          if (scope !== this._scopeNow()) { this._sentBefore(scope, [op]); break; }
           out.asTask.push({ clientId: op.clientId, task: r.task });
         }
         q.shift();

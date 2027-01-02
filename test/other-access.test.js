@@ -155,7 +155,7 @@ describe('Notizen & Aufgaben', () => {
     }
   });
 
-  it('a change of the shopping list: not among the refused, not sent again — it waits with the account it belongs to', async () => {
+  it('a change of the shopping list: the server of before has done it: it does not wait, and nobody is told it was not sent', async () => {
     const { srv, svc, apiClient } = await setup();
     const id = '6f1c2a90-1111-4c1d-9a00-000000000001';
     const list = srv.addShopList({ id, name: 'Einkauf', items: [{ text: 'Milch' }] });
@@ -164,7 +164,7 @@ describe('Notizen & Aufgaben', () => {
     await svc.shoppingOps([{ op: 'item_check', id: list.items[0], checked: true }]).catch((e) => { if (!changed(e)) throw e; });
     assert.equal(seen.n, 1);
     assert.equal(svc.refused().count, 0);
-    assert.equal(svc.unsent(), 1, 'it waits, with its id: the server of before does it once, whatever is sent again');
+    assert.equal(svc.unsent(), 0);
     // another person is there now: nothing of it goes out, and that is told
     const dropped = [];
     svc.on('dropped', (d) => dropped.push(d.count));
@@ -172,7 +172,21 @@ describe('Notizen & Aufgaben', () => {
     await svc.check();
     await svc.shopping().catch(() => {});
     assert.equal(srv.state.requests.filter((r) => r.path.endsWith('/shopping/ops')).length, 1);
-    assert.deepEqual([svc.refused().count, svc.unsent(), dropped], [0, 0, [1]]);
+    assert.deepEqual([svc.refused().count, svc.unsent(), dropped], [0, 0, []]);
+  });
+
+  it('… but what it refused, and what came after, still waits with that account', async () => {
+    const { srv, svc, apiClient } = await setup();
+    const id = '6f1c2a90-1111-4c1d-9a00-000000000001';
+    srv.addShopList({ id, name: 'Einkauf', items: [{ text: 'Milch' }] });
+    await svc.shopping();
+    switchAt(apiClient, /shopping\/ops$/);
+    await svc.shoppingOps([
+      { op: 'item_add', id: 'sent-00001', listId: id, text: 'Brot' },
+      { op: 'item_add', id: 'sent-00002', listId: '6f1c2a90-1111-4c1d-9a00-0000000000ff', text: 'Salz' },
+    ]).catch((e) => { if (!changed(e)) throw e; });
+    assert.equal(svc.unsent(), 1);
+    assert.ok([...srv.state.shopItems.values()].some((i) => i.text === 'Brot'));
   });
 });
 
