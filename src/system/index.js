@@ -193,7 +193,7 @@ function killSwitch(log, edition, exePath, source, addresses, lead, byService, p
     const ks = service();
     try {
       const more = await run(ks, order);
-      return { ok: true, enabled: ks.enabled, ...more };
+      return { ok: true, enabled: ks.enabled, ...(ks.otherBlocks && !ks.enabled ? { why: 'other_blocks' } : {}), ...more };
     } catch (err) {
       return { ok: false, code: err.reason || 'firewall', detail: err.message, enabled: ks.enabled };
     } finally {

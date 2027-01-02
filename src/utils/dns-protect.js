@@ -29,6 +29,8 @@ const PAUSE_SCOPES = ['peer', 'user', 'all'];
 const REASONS = ['admins_only', 'profile', 'not_filtered', 'no_device', 'fallback', 'off', 'paused_for_all', 'internet_paused', 'children'];
 // „Eine Seite geht nicht?“ (plugin 1.3.0)
 const PAGE_REASONS = ['admins_only', 'profile', 'children', 'not_filtered', 'no_device'];
+// where this PC stands at home without the VPN (plugin 1.4.0)
+const HOME_STATES = ['gateway_old', 'filter_off', 'prove', 'behind_router', 'unassigned', 'requested', 'ready'];
 const PAGE_CAN = ['allow', 'ask', 'danger', 'no', 'wait'];
 const PAGE_FOR = [15, 60, 'morning'];
 const ASK_STATES = ['open', 'allowed', 'denied', 'expired'];
@@ -162,7 +164,8 @@ function normalizeStatus(raw) {
     top: normalizeTop(r.top),
     may: normalizeMay(r.may),
     // null: not offered here (an older plugin or server, switched off) — nothing is shown then
-    pages: normalizePages(r.pages),
+    // at home without the VPN (plugin 1.4.0) the own part is the one of the home network; null: in the VPN or away
+    ...withHome(normalizePages(r.pages), r.home),
     manage: r.manage === true,
     serverTime: msOf(r.serverTime),
   };
@@ -171,7 +174,8 @@ function normalizeStatus(raw) {
 const domainOf = (v) => (typeof v === 'string' && v.length <= 253 && DOMAIN_RE.test(v) ? v.toLowerCase() : null);
 const listOf = (v) => (typeof v === 'string' && /^[a-z0-9_-]{1,64}$/i.test(v) ? v : null);
 const byOf = (v) => (v && typeof v === 'object' && clean(v.name, 80) ? { userId: posInt(v.userId), name: clean(v.name, 80) } : null);
-const pageDevice = (v) => (v && typeof v === 'object' && posInt(v.peerId) ? { peerId: posInt(v.peerId), name: clean(v.name, 80) } : null);
+// a device of a home network has no peer id
+const pageDevice = (v) => (v && typeof v === 'object' && (posInt(v.peerId) || posInt(v.homeDevice)) ? { peerId: posInt(v.peerId), name: clean(v.name, 80) } : null);
 const many = (v, max, fn) => (Array.isArray(v) ? v.slice(0, max).map(fn).filter(Boolean) : []);
 
 /** A page that is open for a while: { id, domain, peerId, device, until (ms), danger, by, byMe } or null. */
@@ -208,6 +212,20 @@ function normalizePages(raw) {
   };
 }
 
+/**
+ * `status.home` (plugin 1.4.0) → { pages, home: { state, device } | null }. While this PC is at home without the VPN, what
+ * somebody may do on it is what holds there; the questions and devices of the children stay as they are.
+ */
+function withHome(pages, raw) {
+  const h = raw && typeof raw === 'object' && HOME_STATES.includes(raw.state) ? raw : null;
+  if (!h) return { pages, home: null };
+  const own = normalizePages(h);
+  const ready = h.state === 'ready';
+  const mine = ready ? { mode: own.mode, reason: own.reason, recent: own.recent, danger: own.danger, choices: own.choices, running: own.running.map((g) => ({ ...g, home: true })), asks: own.asks }
+    : { mode: null, reason: null, recent: false, danger: false, running: [], asks: [] };
+  return { pages: { ...(pages || own), ...mine }, home: { state: h.state, device: ready && h.device ? clean(h.device.name, 80) : null } };
+}
+
 /** GET pages/recent → [{ domain, agoSeconds, list, can, asked }]. An unknown `can` allows nothing. */
 function normalizeRecent(raw) {
   return many(raw && raw.entries, 50, (e) => {
@@ -234,6 +252,7 @@ function pageBody(op, args) {
   const a = args && typeof args === 'object' ? args : {};
   const peer = a.peerId === undefined || a.peerId === null ? {} : { peerId: posInt(a.peerId) };
   if (peer.peerId === null) return null;
+  if (op === 'request' || op === 'withdraw') return {};
   if (op === 'end') return posInt(a.id) ? { id: posInt(a.id) } : null;
   if (op === 'answer') {
     if (!posInt(a.id) || typeof a.allow !== 'boolean') return null;

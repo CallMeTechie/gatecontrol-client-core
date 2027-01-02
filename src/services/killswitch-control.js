@@ -8,7 +8,8 @@
  *   await killSwitch.disable();            the same
  *   await killSwitch.want(on)              the person turned it on or off; the same
  *   killSwitch.enabled                     as the last answer said; no question is asked
- *   killSwitch.why                         wanted and not blocking: why, or null (system/vpn-by-service.js); only from the service
+ *   killSwitch.why                         wanted and not blocking: why, or null (system/vpn-by-service.js); only from the service.
+ *                                          'other_blocks': turned off here, and the other edition of GateControl blocks on
  *   await killSwitch.recoverStaleState({ keepActive })   → 'none' | 'kept' | 'cleaned'   (lifecycle/killswitch-startup.js)
  *   await killSwitch.isActive()
  */

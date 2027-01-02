@@ -14,7 +14,8 @@
  *   dnsprotect:resume    () → { ok, resumed, snapshot }
  *   dnsprotect:pages-recent  () → { ok, entries }          what was last blocked on this device (kept nowhere)
  *   dnsprotect:pages-check   ({ domain, peerId? }) → { ok, page }
- *   dnsprotect:pages-change  ({ op: allow | end | ask | answer, … }) → { ok, stronger, snapshot }
+ *   dnsprotect:pages-change  ({ op: allow | end | ask | answer | request | withdraw, … }) → { ok, stronger, snapshot }
+ *   dnsprotect:prove         () → { ok, result, snapshot }   at home without the VPN: the gateway says which PC this is
  *   dnsprotect:watch     ({ on }) → { ok }   (the card is on screen: status is asked more often)
  *
  * Event to the main window: dnsprotect:change (snapshot()).
@@ -58,7 +59,8 @@ function registerDnsProtectHandlers(handle, { dnsProtect: s, getMainWindow, log 
   handle('dnsprotect:resume', wrap(async () => s.resume()));
   handle('dnsprotect:pages-recent', wrap(async () => s.recentPages()));
   handle('dnsprotect:pages-check', wrap(async (a) => s.checkPage({ domain: a.domain, peerId: a.peerId })));
-  handle('dnsprotect:pages-change', wrap(async (a) => s.changePage(a.op, { id: a.id, domain: a.domain, peerId: a.peerId, for: a.for, danger: a.danger, allow: a.allow })));
+  handle('dnsprotect:pages-change', wrap(async (a) => s.changePage(a.op, { id: a.id, domain: a.domain, peerId: a.peerId, for: a.for, danger: a.danger, allow: a.allow, home: a.home })));
+  handle('dnsprotect:prove', wrap(async () => ({ ok: true, result: await s.prove(), snapshot: s.snapshot() })));
   handle('dnsprotect:watch', wrap(async (a) => { s.watch(a.on === true); return { ok: true }; }));
 
   const send = (channel, payload) => {
