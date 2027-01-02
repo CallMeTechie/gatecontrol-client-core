@@ -460,6 +460,65 @@ describe('Vault: older keys stay on the device', () => {
     assert.deepEqual([(await view(marc, fam)).check, (await view(marc, fam)).denied], [null, false]);
   });
 
+  it('an entry nobody else has yet, a backup, another key change, and only then the answer here: it arrives everywhere', async () => {
+    for (const how of ['done', 'pending', 'restart']) {
+      const x = await family();
+      const { srv, anna, fam } = x;
+      let { marc } = x;
+      srv.epoch = 'a';
+      for (const d of [anna, marc]) await d.sync();
+      const backup = copyOf(srv);
+      await anna.removeMember(fam, 4);
+      await anna.sync();
+      await marc.sync();
+      await marc.save({ vaultId: fam, data: login('Nur bei Marc') });
+      await marc.sync();
+      Object.assign(srv, structuredClone(backup), { epoch: 'b' });
+      srv.seq += 1e6;
+      await anna.sync();
+      await anna.confirmKeys(fam, { code: (await anna.keyCheck(fam)).code });
+      const key = vc.newVaultKey();
+      if (how === 'pending') {
+        const cur = anna._open(srv.vaults.get(fam).members.get(2).sealedKey);
+        for (const [uid, m] of srv.vaults.get(fam).members) m.pendingKey = vc.sealNext(key, srv.accounts.get(uid).publicKey, cur, fam, 2);
+        srv.vaults.get(fam).pendingKeyRev = 2;
+        srv.seq++;
+      } else {
+        await anna.removeMember(fam, 4);
+        await anna.sync();
+      }
+      await marc.sync();
+      const q = await marc.keyCheck(fam);
+      assert.deepEqual([q.check, q.kind], ['key', 'new'], how);
+      await marc.confirmKeys(fam, { code: q.code });
+      if (how === 'restart') {
+        await marc.flush();
+        marc = await open(device(srv, 3, 'marc', marc.dir));
+      }
+      for (let i = 0; i < 2; i++) for (const s of [marc, anna]) await s.sync();
+      assert.deepEqual([await titles(marc, fam), await titles(anna, fam), marc.status().pending], [['Nur bei Marc', 'Router'], ['Nur bei Marc', 'Router'], 0], how);
+      assert.equal((await view(marc, fam)).check, null);
+    }
+  });
+
+  it('an answer from before a key change that comes after it: no question', async () => {
+    const { srv, anna, marc, fam } = await family();
+    const req = marc._req.bind(marc);
+    let late;
+    marc._req = async (m, p, o) => { const r = await req(m, p, o); if (m !== 'GET' && /vaults\/[^/]+$/.test(p) && !late) await new Promise((ok) => { late = ok; }); return r; };
+    const p = marc.renameVault(fam, 'Andere');
+    while (!late) await new Promise((ok) => { setTimeout(ok, 5); });
+    await anna.sync();
+    await anna.removeMember(fam, 4);
+    await anna.sync();
+    await marc.sync();
+    late();
+    await p;
+    assert.equal((await view(marc, fam)).check, null);
+    await marc.sync();
+    assert.deepEqual([marc._vault(fam).keyRev, srv.vaults.get(fam).keyRev, (await view(marc, fam)).name], [2, 2, 'Andere']);
+  });
+
   it('key changes without an answer: only the last attempt is remembered, the vault\'s key stays', async () => {
     const { srv, anna, fam } = await family();
     let on = true;

@@ -200,6 +200,19 @@ for (const [name, Class, F] of [['Drive', DriveVault, V], ['Notizen', NotesVault
       assert.ok(!later.current(x.id).tk.equals(first), 'the key the server has now');
     });
 
+    it('a key confirmed in a version before this one: not asked about again', async () => {
+      const x = await pc(Class, F);
+      await x.s.open(x.id);
+      x.add(false);
+      await x.s.open(x.id, { fresh: true });
+      const k = x.s._knownOf(x.id);
+      k.keys = { 2: [F.keyPrint(x.tks[2])] }; // as it left the record: a new list, `top` untouched
+      x.s._saveKnown();
+      const s = x.make();
+      await s.open(x.id);
+      assert.deepEqual([s.checkOf(x.id), s.current(x.id).keyVersion], [null, 2]);
+    });
+
     it('a record of a version before this one: nothing is asked at first, from then on an earlier key is', async () => {
       const x = await pc(Class, F);
       await x.s.open(x.id);

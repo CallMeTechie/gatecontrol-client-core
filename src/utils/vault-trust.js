@@ -111,15 +111,14 @@ function inForce(trust, id, rev, key) {
 /** Is it a key the vault had before (and has a later one since)? */
 const earlier = (trust, id, rev, key) => keysOf(trust, id).some((k) => k.use === 3 && k.rev === rev && same(k.key, key));
 
-/** A person says: this key is the vault's. The others then only open what they made (`before`: the one it replaces). */
-function confirm(trust, id, rev, key, before = null) {
-  const back = earlier(trust, id, rev, key); // (a backup: what came after it may still be encrypted anew)
+/** A person says: this key is the vault's. Those that could be written with before are earlier keys from then on. */
+function confirm(trust, id, rev, key) {
   add(trust, id, rev, key);
   const x = trust.vaults.get(id);
   x.denied = x.denied.filter((c) => c !== keyCode(key));
   for (const k of trust.vaults.get(id).keys) {
     if (k.rev === rev && same(k.key, key)) k.use = 2;
-    else k.use = k.use && (back || (before && same(k.key, before))) ? 3 : 0;
+    else k.use = k.use ? 3 : 0; // (what this app wrote with it may not be at the server yet)
   }
 }
 

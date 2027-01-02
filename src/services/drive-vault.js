@@ -227,6 +227,8 @@ class DriveVault {
       this.log.warn(`${this.label}: known keys unreadable, made again`);
     }
     this._known = new Map(o && typeof o === 'object' ? Object.entries(o) : []);
+    // a version before this one started the list anew (a person confirmed a key there) and left `top` as it was: it says nothing any more
+    for (const k of this._known.values()) if (k && k.top && !((k.keys || {})[k.top.v] || []).includes(k.top.p)) delete k.top;
     return this._known;
   }
 

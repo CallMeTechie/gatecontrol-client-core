@@ -552,8 +552,8 @@ Everything is readable with whatever key opens it; **written** is only with a kn
   then entries stay readable and changes wait in the outbox (`vaults()[].check`). `confirmKeys(vaultId, { code, deny:
   true })`: nobody made it — remembered (`denied`), the page keeps warning.
 
-After a confirmation only that key and those that follow it may be written with; the key it replaced still opens entries,
-also to encrypt them anew, but no other key follows it. Is the record of known keys not readable for a moment, the app
+After a confirmation only that key and those that follow it may be written with; the ones that could be written with before
+still open entries, also to encrypt them anew, but no other key follows them. Is the record of known keys not readable for a moment, the app
 only reads and tries again; damaged or gone although there was one (`hadKeys` in the copy), nothing is learned: a
 person is asked. `before` in the copy keeps the vaults as an earlier version left them until the first unlock.
 

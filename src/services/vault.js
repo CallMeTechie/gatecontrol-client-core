@@ -969,7 +969,7 @@ class VaultService extends EventEmitter {
         if (n.opens !== n.total) throw fail('safety');
       }
       if (deny) trust.deny(this._trust, v.id, key);
-      else trust.confirm(this._trust, v.id, vault.wantedKeyRev(v), key, v.pending ? this._open(v.sealedKey) : null);
+      else trust.confirm(this._trust, v.id, vault.wantedKeyRev(v), key);
     } else if (check === 'members') {
       const shown = new Map((Array.isArray(members) ? members : []).map((m) => [m && m.userId, m && m.safetyNumber]));
       const asked = this._asks.get(v.id);
@@ -2764,6 +2764,13 @@ class VaultService extends EventEmitter {
 
   _applyVault(v) {
     const s = this._state;
+    const here = s.vaults.find((x) => x.id === v.id);
+    if (here && v.keyRev < here.keyRev) {
+      // an answer from before a key change that came late (or a backup was put in): the sync says what is there now
+      this.syncSoon();
+      const y = this._views.find((x) => x.vault.id === v.id);
+      return y ? this._vaultView(y) : null;
+    }
     const vaults = s.vaults.some((x) => x.id === v.id) ? s.vaults.map((x) => (x.id === v.id ? v : x)) : [...s.vaults, v];
     this._setState({ ...s, vaults });
     this._rebuild();
