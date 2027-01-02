@@ -701,6 +701,36 @@ describe('vault-trust: the record', () => {
     assert.deepEqual([s.status().pending, await titles(s, pid)], [0, ['Eigenes', 'Wieder']]);
   });
 
+  it('the own vault, its key not remembered any more: accepted only when it opens every entry here, tried with that key alone', async () => {
+    const srv = vaultServer();
+    const anna = await setUp(device(srv, 2));
+    const pid = personal(anna);
+    const a = await anna.save({ vaultId: pid, data: login('Eins') });
+    await anna.save({ vaultId: pid, data: login('Zwei') });
+    await anna.sync();
+    await anna.flush();
+    anna.lock();
+    const forget = () => fs.rmSync(path.join(anna.dir, fs.readdirSync(anna.dir).find((f) => f.startsWith('known-'))));
+    forget();
+    const s = await open(device(srv, 2, 'pc', anna.dir));
+    const q = await s.keyCheck(pid);
+    assert.deepEqual([q.check, q.kind, q.entries], ['key', 'personal', { total: 2, opens: 2 }]);
+    // another key named by the server, and one entry made with it: the others are read with keys known here, but not with that one
+    const key = vc.newVaultKey();
+    srv.vaults.get(pid).members.get(2).sealedKey = vc.sealKey(key, srv.accounts.get(2).publicKey);
+    const it = srv.items.get(a.id);
+    it.rev++;
+    it.blob = vc.encryptItem(key, { vaultId: pid, itemId: a.id, rev: it.rev }, { v: 1, ...login('Eins') });
+    it.seq = ++srv.seq;
+    srv.vaults.get(pid).seq = ++srv.seq;
+    await s.sync();
+    const bad = await s.keyCheck(pid);
+    assert.notEqual(bad.code, q.code);
+    assert.deepEqual(bad.entries, { total: 2, opens: 1 });
+    await assert.rejects(s.confirmKeys(pid, { code: bad.code }), code('safety'));
+    assert.equal((await view(s, pid)).check, 'key');
+  });
+
   it('nothing readable on disk; gone with the account', async () => {
     const srv = vaultServer();
     const anna = await setUp(device(srv, 2));

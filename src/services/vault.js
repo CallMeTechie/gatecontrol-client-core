@@ -910,6 +910,21 @@ class VaultService extends EventEmitter {
     return trust.earlier(this._trust, v.id, vault.wantedKeyRev(v), this._askedKey(v)) ? 'earlier' : 'new';
   }
 
+  /**
+   * For the question about the own vault: all its entries here and the changes still waiting, each tried now with the key that is
+   * asked about and with no other (that key never changes, and one entry that opens proves nothing) → { total, opens }.
+   */
+  _askEntries(v) {
+    const key = this._askedKey(v);
+    const all = [
+      ...[...this._state.items.values()].filter((i) => i.vaultId === v.id && i.blob),
+      ...this._state.outbox.filter((o) => o.vaultId === v.id && o.blob).map((o) => ({ id: o.id, vaultId: o.vaultId, rev: o.baseRev + 1, blob: o.blob })),
+    ];
+    let opens = 0;
+    for (const i of all) { try { vc.decryptItem(key, i); opens++; } catch { /* another key's, or damaged */ } }
+    return { total: all.length, opens };
+  }
+
   /** What a person has to look at before this vault goes on: null | 'key' (a new key) | 'members' (before a key change). */
   _checkOf(v) {
     if (v.lost) return null;
@@ -920,7 +935,7 @@ class VaultService extends EventEmitter {
   }
 
   /**
-   * What is asked about a vault → { check: null | 'key' | 'members', kind? ('new' | 'earlier' | 'personal', with 'key'), code, denied, members: [{ userId, name, safetyNumber,
+   * What is asked about a vault → { check: null | 'key' | 'members', kind? ('new' | 'earlier' | 'personal', with 'key'), entries? ('personal': { total, opens }, _askEntries()), code, denied, members: [{ userId, name, safetyNumber,
    * changed }] }. 'key': the vault got a new key that this app cannot place (changed by an older app); until a person
    * confirms it, entries stay readable and changes wait on this device (`denied`: a person said that nobody made it —
    * the same, and the page keeps warning). 'members': the vault needs a new key, and these
@@ -932,7 +947,7 @@ class VaultService extends EventEmitter {
     const v = this._vault(vaultId);
     if (!v) throw fail('not_found');
     const check = this._checkOf(v);
-    if (check === 'key') return { check, kind: this._askKind(v), code: trust.keyCode(this._askedKey(v)), denied: this._denied(v), members: [] };
+    if (check === 'key') return { check, kind: this._askKind(v), ...(v.kind === 'personal' ? { entries: this._askEntries(v) } : {}), code: trust.keyCode(this._askedKey(v)), denied: this._denied(v), members: [] };
     return { check, code: null, denied: false, members: check === 'members' ? this._asks.get(v.id).map(({ publicKey, ...m }) => ({ ...m })) : [] };
   }
 
@@ -949,6 +964,10 @@ class VaultService extends EventEmitter {
     if (check === 'key') {
       const key = this._askedKey(v);
       if (code !== trust.keyCode(key)) throw fail('safety');
+      if (v.kind === 'personal' && !deny) {
+        const n = this._askEntries(v);
+        if (n.opens !== n.total) throw fail('safety');
+      }
       if (deny) trust.deny(this._trust, v.id, key);
       else trust.confirm(this._trust, v.id, vault.wantedKeyRev(v), key, v.pending ? this._open(v.sealedKey) : null);
     } else if (check === 'members') {
