@@ -23,6 +23,9 @@
  *   "GateControl_Community_KS_", siehe editions.js) und werden beim
  *   Aufräumen per Präfix gefunden und gelöscht. So löscht eine App nie die
  *   Regeln der anderen, wenn beide installiert sind.
+ * - Die Grundeinstellung gibt es nur einmal. Sperrt auch die andere Edition, bleibt sie beim Ausschalten zu, und nur unsere
+ *   Regeln gehen; wer zuletzt ausschaltet, öffnet. Das gilt nur, wenn die andere App da ist und einen eigenen Notausgang hat:
+ *   Übrige Regeln einer entfernten App halten nichts zu (siehe _otherBlocks()).
  * - Regeln mit dem alten gemeinsamen Präfix "GateControl_KS_" (Versionen
  *   vor der Trennung) tragen kein program= und lassen sich keiner App
  *   zuordnen. Sie werden nur entfernt, wenn keine andere Edition
@@ -183,6 +186,8 @@ class KillSwitch {
    * @param {object} [options.addresses] - ServerAddress (server-address.js), gemeinsam mit dem Tunnel
    * @param {string} [options.exePath] - das Programm, das den GateControl-Server fragt: Nur dieses lässt die Regel API_Server hinaus.
    *   Ohne den Pfad gibt es sie nicht.
+   * @param {Function} [options.otherEditionHasExit] - () => boolean;
+   *   Standard: editions.otherEditionHasExit(edition).
    * @param {Function} [options.networkInterfaces] - wie os.networkInterfaces (für Tests)
    */
   constructor(log, options = {}) {
@@ -193,7 +198,10 @@ class KillSwitch {
     this._legacyRuleNameRe = ruleNameRe(LEGACY_RULE_PREFIX);
     this._otherEditionPresent = options.otherEditionPresent ||
       (() => editions.isOtherEditionPresent(this.edition));
+    this._otherEditionHasExit = options.otherEditionHasExit ||
+      (() => editions.otherEditionHasExit(this.edition));
     this._savedPolicy = null;      // die Grundeinstellung der Person, solange unsere Sperre gilt
+    this.otherBlocks = false;      // ausgeschaltet, und es bleibt zu, weil die andere Edition sperrt
     this._blocked = new Set();     // die Profile, die jetzt wegen uns sperren
     this._applied = new Map();     // Regelname → specOf(), was wir gesetzt haben
     this._netsh = options.netsh || runNetsh;
@@ -373,6 +381,7 @@ class KillSwitch {
   }
 
   async _enable(from, server) {
+    this.otherBlocks = false;
     // Erst nachsehen, was noch gilt: Auch andere können die Firewall ändern.
     let current = null;
     const state = await this._loadState();
@@ -630,6 +639,8 @@ class KillSwitch {
     try {
       if (untouched) {
         this.log.debug('Firewall default policy was not changed');
+      } else if ((this.otherBlocks = await this._otherBlocks())) {
+        this.log.warn('Kill-switch: the other GateControl edition blocks as well — the default policy stays closed, only the rules of this edition are removed');
       } else if (savedPolicy) {
         await this._setPolicy(savedPolicy);
         this.log.info('Firewall default policy restored');
@@ -828,6 +839,23 @@ class KillSwitch {
     }
     this.log.warn('Leftover kill-switch rules found without saved state — assuming outbound was allowed');
     return repaired;
+  }
+
+  /**
+   * Sperrt auch die andere Edition, sodass die Grundeinstellung ihr gehört, wenn wir gehen? Nur wenn ihre Regeln da sind, sie
+   * selbst da ist und ihr Notausgang auch: Sonst bliebe der PC ohne Ausweg zu. Im Zweifel nicht.
+   */
+  async _otherBlocks() {
+    try {
+      if (!this._otherEditionHasExit()) return false;
+      const { all, own, legacy } = await this._scanRuleNames();
+      if (all.length === own.length + legacy.length) return false;
+      const policy = await this._getCurrentPolicy();
+      return PROFILES.some(p => blocksOut(policy[p])) && await this._otherEditionPresent() === true;
+    } catch (err) {
+      this.log.warn('Kill-switch: whether the other edition blocks could not be read:', err && err.message);
+      return false;
+    }
   }
 
   // ── Regeln ──────────────────────────────────────────────────

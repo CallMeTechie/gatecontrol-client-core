@@ -468,6 +468,84 @@ describe('KillSwitch per-edition rule prefix', () => {
     assert.equal(fw.rules.length, 0);
   });
 
+  describe('both editions block: the default policy is shared', () => {
+    const both = async (fw, extra = {}) => {
+      const pro = makeEditionKs(fw, 'pro', { otherEditionHasExit: () => true, ...extra });
+      const community = makeEditionKs(fw, 'community', { otherEditionHasExit: () => true });
+      await pro.enable(configPath);
+      await community.enable(configPath);
+      return { pro, community };
+    };
+    const shut = (fw) => Object.values(fw.policy).filter(v => v.endsWith(',blockoutbound')).length;
+    const prefixes = (fw) => [...new Set(fw.rules.map(r => r.name.split('_Allow_')[0]))];
+
+    for (const [first, last] of [['pro', 'community'], ['community', 'pro']]) {
+      it(`${first} is turned off first: it stays closed until ${last} is turned off as well`, async () => {
+        const fw = new FakeFirewall(USER_POLICY);
+        const ks = await both(fw);
+        await ks[first].disable();
+        assert.deepEqual([ks[first].enabled, ks[first].otherBlocks], [false, true]);
+        assert.equal(shut(fw), 3);
+        assert.deepEqual(prefixes(fw), [KillSwitch.rulePrefixFor(last)]);
+        assert.equal(await ks[first].recoverStaleState(), 'none');
+        assert.equal(shut(fw), 3);
+        await ks[last].disable();
+        assert.deepEqual([shut(fw), fw.rules.length, ks[last].otherBlocks], [0, 0, false]);
+      });
+    }
+
+    it('cleaning up after a crash leaves the block of the other one alone', async () => {
+      const fw = new FakeFirewall(USER_POLICY);
+      const { community } = await both(fw);
+      const next = makeEditionKs(fw, 'pro', { otherEditionHasExit: () => true });
+      assert.equal(await next.recoverStaleState(), 'cleaned');
+      assert.equal(shut(fw), 3);
+      assert.equal(community.enabled, true);
+      await community.disable();
+      assert.deepEqual([shut(fw), fw.rules.length], [0, 0]);
+    });
+
+    it('turned on and off again meanwhile: nothing closed is taken for what the person had', async () => {
+      const fw = new FakeFirewall(USER_POLICY);
+      const { pro, community } = await both(fw);
+      await pro.disable();
+      await pro.enable(configPath);
+      await community.disable();
+      assert.equal(shut(fw), 3);
+      await pro.disable();
+      assert.deepEqual([shut(fw), fw.rules.length], [0, 0]);
+    });
+
+    // nobody is left without a way out: then it opens, as ever
+    for (const [what, extra] of [
+      ['only rules of a removed app are left', { otherEditionPresent: async () => false }],
+      ['the other one has no way out of its own', { otherEditionHasExit: () => false }],
+      ['whether it is there cannot be read', { otherEditionPresent: async () => { throw new Error('reg failed'); } }],
+    ]) {
+      it(`${what}: turning it off opens`, async () => {
+        const fw = new FakeFirewall(USER_POLICY);
+        const { pro } = await both(fw, extra);
+        await pro.disable();
+        assert.equal(shut(fw), 0);
+        assert.deepEqual(prefixes(fw), ['GateControl_Community_KS']);
+      });
+    }
+
+    it('the other one is there and does not block: turning it off restores the policy', async () => {
+      const fw = new FakeFirewall(USER_POLICY);
+      const pro = makeEditionKs(fw, 'pro', { otherEditionHasExit: () => true });
+      await pro.enable(configPath);
+      await pro.disable();
+      assert.deepEqual(fw.policy, USER_POLICY);
+    });
+
+    it('the way out of the other edition lies where its app puts it', () => {
+      const file = editions.killSwitchExit('community');
+      if (file) assert.ok(file.endsWith('\\GateControl Community Notausgang\\internet-freigeben.ps1'));
+      assert.equal(typeof editions.otherEditionHasExit('pro', { exists: () => true }), 'boolean');
+    });
+  });
+
   it('removes legacy GateControl_KS_ rules when no other edition is present', async () => {
     const fw = new FakeFirewall({ ...USER_POLICY, public: 'blockinbound,blockoutbound' });
     fw.rules.push({ name: 'GateControl_KS_Allow_API', dir: 'out', args: [] });
