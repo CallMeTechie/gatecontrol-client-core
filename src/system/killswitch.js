@@ -615,6 +615,7 @@ class KillSwitch {
 
   /** `rollback`: aus diesem Lauf heraus, `_blocked` ist genau. `wasShut`: Davor war schon gesperrt, von jemand anderem oder uns. */
   async _disable({ force = false, rollback = false, wasShut = true } = {}) {
+    this.otherBlocks = false; // was vom letzten Mal war, kann sich geändert haben
     const state = await this._loadState();
     const savedPolicy = this._savedPolicy || (state && state.savedPolicy) || null;
     // Hat der frühere Lauf noch nicht oder nicht mehr gesperrt, gehört die Grundeinstellung der Person.
@@ -628,6 +629,7 @@ class KillSwitch {
         this.log.warn('Kill-switch: firewall rules could not be listed:', err.message);
       }
       if (leftovers.length === 0) {
+        this.otherBlocks = await this._otherBlocks();
         this.log.debug('Kill-switch not active — nothing to disable');
         return;
       }
