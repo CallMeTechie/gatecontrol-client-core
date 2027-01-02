@@ -538,7 +538,7 @@ describe('Vault: older keys stay on the device', () => {
     });
   }
 
-  it('a change of an entry deleted elsewhere is not kept for ever', async () => {
+  it('a change of an entry deleted elsewhere becomes a copy, once', async () => {
     const { srv, anna, marc, fam, item } = await family();
     srv.offline = true;
     await marc.save({ id: item, vaultId: fam, data: login('Router 2') });
@@ -546,7 +546,7 @@ describe('Vault: older keys stay on the device', () => {
     srv.offline = false;
     await anna.purge(item);
     for (let i = 0; i < 2; i++) await marc.sync();
-    assert.deepEqual([marc.status().pending, await titles(marc, fam)], [0, []]);
+    assert.deepEqual([marc.status().pending, await titles(marc, fam)], [0, ['Router 2 (Konflikt)']]);
     srv.items.delete(item);
   });
 
