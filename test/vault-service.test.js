@@ -276,7 +276,7 @@ describe('VaultService: entries and sync', () => {
     for (let i = 0; i < 3; i++) await b.sync();
     assert.deepEqual(await titles(b), ['V4 von b (Konflikt)']);
     assert.equal(b._state.outbox.length, 0);
-    assert.deepEqual(b.status().notices.map((x) => x.code), ['refused']);
+    assert.deepEqual(b.status().notices.map(({ at, ...x }) => x), [{ code: 'kept', why: 'deleted', from: pv, into: pv }]);
   });
 
   it('the vault is full: the change waits, is told once and goes out when there is room', async () => {
@@ -334,6 +334,118 @@ describe('VaultService: shared vaults and key changes', () => {
     for (let i = 0; i < 3; i++) await marc.sync();
     assert.deepEqual([await titles(marc, { vaultId: personal(marc) }), marc.status().pending], [['Neu von Marc (Konflikt)', 'Router von Marc (Konflikt)'], 0]);
     assert.deepEqual(await titles(marc, { vaultId: fam.id }), ['Router']);
+    assert.deepEqual(marc.status().notices.map(({ at, ...x }) => x), [1, 2].map(() => ({ code: 'kept', why: 'read_only', from: fam.id, into: personal(marc) })));
+  });
+
+  it('the same refused change on two devices, or sent again after a crash: one copy', async () => {
+    const { srv, anna, marc, fam } = await family();
+    const { id } = await anna.save({ vaultId: fam.id, data: login('Router') });
+    await anna.sync();
+    await marc.sync();
+    srv.offline = true;
+    await marc.save({ id, vaultId: fam.id, data: login('Router von Marc') });
+    await marc.flush();
+    // the same copy of the data twice: another device, or this one before its last write
+    const dir = tmpDir();
+    fs.cpSync(marc.dir, dir, { recursive: true });
+    const first = tmpDir();
+    fs.cpSync(marc.dir, first, { recursive: true });
+    srv.offline = false;
+    srv.vaults.get(fam.id).members.get(3).role = 'read';
+    for (let i = 0; i < 2; i++) await marc.sync();
+    const again = device(srv, 3, 'marc', { dir });
+    await again.check();
+    await again.unlock({ password: PW });
+    for (let i = 0; i < 3; i++) await again.sync();
+    await marc.sync();
+    for (const d of [marc, again]) assert.deepEqual([await titles(d, { vaultId: personal(d) }), d.status().pending], [['Router von Marc (Konflikt)'], 0]);
+    // … and when the first copy was deleted for good before the third device comes: nothing waits for ever
+    const late = tmpDir();
+    fs.cpSync(first, late, { recursive: true });
+    await marc.purge((await marc.entries({ vaultId: personal(marc) })).entries[0].id);
+    const third = device(srv, 3, 'marc', { dir: late });
+    await third.check();
+    await third.unlock({ password: PW });
+    for (let i = 0; i < 5; i++) await third.sync();
+    assert.deepEqual([await titles(third, { vaultId: personal(third) }), third.status().pending], [['Router von Marc (Konflikt)'], 0]);
+  });
+
+  it('moved out of a vault that is read-only meanwhile: a copy in the personal vault, the entry stays where it was', async () => {
+    const { srv, anna, marc, fam } = await family();
+    const { id } = await anna.save({ vaultId: fam.id, data: login('Router') });
+    await anna.sync();
+    await marc.sync();
+    srv.offline = true;
+    await marc.save({ id, vaultId: personal(marc), data: login('Router') });
+    await marc.sync();
+    srv.offline = false;
+    srv.vaults.get(fam.id).members.get(3).role = 'read';
+    for (let i = 0; i < 3; i++) await marc.sync();
+    assert.deepEqual([await titles(marc, { vaultId: personal(marc) }), await titles(marc, { vaultId: fam.id }), marc.status().pending], [['Router (Konflikt)'], ['Router'], 0]);
+  });
+
+  for (const code of ['conflict', 'forbidden', 'not_found', 'limit', 'invalid']) {
+    for (const gone of [false, true]) {
+      it(`the server always says ${code}${gone ? ', no personal vault' : ''}: few requests, one change stays one, its title too`, async () => {
+        const { srv, anna, marc, fam } = await family();
+        const { id } = await anna.save({ vaultId: fam.id, data: login('Router') });
+        await anna.sync();
+        await marc.sync();
+        const call = marc.api._call;
+        marc.api._call = async (method, p, o) => {
+          if (!srv.offline && method === 'POST' && /\/items$/.test(p)) {
+            srv.calls.push({ path: p });
+            return { results: o.body.items.map((x) => ({ id: x.id, ok: false, code, ...(code === 'conflict' ? { current: { ...srv.items.get(id), id: x.id } } : {}) })) };
+          }
+          const r = await call.call(marc.api, method, p, o);
+          return gone && /sync/.test(p) && r.vaults ? { ...r, vaults: r.vaults.filter((v) => v.kind !== 'personal') } : r;
+        };
+        srv.offline = true;
+        await marc.save({ id, vaultId: fam.id, data: login('Router von Marc') });
+        await marc.sync();
+        srv.offline = false;
+        for (let i = 0; i < 4; i++) {
+          const n = srv.calls.length;
+          await marc.sync();
+          assert.ok(srv.calls.length - n < 20, `${srv.calls.length - n} requests`);
+        }
+        // (waiting, or under "missing" with the personal vault)
+        const lost = marc._state.lost.flatMap((l) => l.outbox.map((o) => marc._lostData(l, o.id)));
+        const waiting = [...marc._state.outbox.map((o) => marc._plainOf(o)), ...lost];
+        assert.equal(waiting.length, 1);
+        assert.match(waiting[0].title, /^Router von Marc( \(Konflikt\))?$/);
+      });
+    }
+  }
+
+  it('a refused change keeps only what this person wrote, never what came after the right ended', async () => {
+    const { srv, anna, marc, fam } = await family();
+    const { id } = await anna.save({ vaultId: fam.id, data: login('Router') });
+    await anna.sync();
+    await marc.sync();
+    srv.offline = true;
+    await marc.save({ id, vaultId: fam.id, data: login('Router von Marc') });
+    await marc.sync();
+    srv.offline = false;
+    await anna.save({ id, vaultId: fam.id, data: { ...login('Router'), notes: 'nur-danach' } });
+    await anna.save({ vaultId: fam.id, data: login('Nur danach') });
+    await anna.sync();
+    const all = async () => {
+      const own = [];
+      for (const e of (await marc.entries({ vaultId: personal(marc) })).entries) own.push((await marc.entry(e.id)).data);
+      return own;
+    };
+    srv.vaults.get(fam.id).members.get(3).role = 'read';
+    for (let i = 0; i < 3; i++) await marc.sync();
+    const own = await all();
+    assert.deepEqual(own.map((d) => d.title), ['Router von Marc (Konflikt)']);
+    assert.ok(!JSON.stringify(own).includes('anach'));
+    // no member any more: nothing of the vault comes into the personal one
+    await anna.removeMember(fam.id, 3);
+    await anna.save({ vaultId: fam.id, data: login('Ganz danach') });
+    await anna.sync();
+    for (let i = 0; i < 2; i++) await marc.sync();
+    assert.ok(!JSON.stringify(await all()).includes('anach'));
   });
 
   it('sharing: members read and write; read-only members cannot save', async () => {

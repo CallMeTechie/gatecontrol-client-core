@@ -114,6 +114,9 @@ async function atomicWrite(file, data) {
   await fs.promises.rename(tmp, file);
 }
 
+/** An entry id made from `parts`, only with the key: the same on every device that has it. */
+const keyedId = (key, ...parts) => vc.b64(crypto.createHmac('sha256', key).update(`gcv1:${JSON.stringify(parts)}`).digest().subarray(0, 16));
+
 class VaultService extends EventEmitter {
   /**
    * @param {object} opts
@@ -199,6 +202,7 @@ class VaultService extends EventEmitter {
     this._dataRev = 0;
     this._recovering = false;
     this._pendingSetup = null;    // createAccount() result until confirmSetup()
+    this._made = new Set();
     this._told = new Set();       // refused saves the person was told about (id|blob)
     this._emergency = new Map();  // emergency id → opened view (decrypted, while unlocked)
     this._importDraft = null;
@@ -317,7 +321,8 @@ class VaultService extends EventEmitter {
    *   hello (Windows Hello unlock on), helloAvailable, helloReason (null | 'unknown' | 'unsupported_os' |
    *   'remote_session' | 'not_set_up' | 'no_protect' | 'error'), helloBlocked (too many tries: master password),
    *   helloBusy (a Hello prompt is open),
-   *   lastLock: { reason, at } | null, notices: [{ code: 'conflict'|'limit'|'refused', at }]
+   *   lastLock: { reason, at } | null, notices: [{ code: 'conflict'|'limit'|'refused', at }
+   *   | { code: 'kept', why: 'deleted'|'read_only', from, into (vault ids: where the change was, where its copy is), at }]
    * }
    */
   status() {
@@ -363,8 +368,8 @@ class VaultService extends EventEmitter {
     this.emit('state', st);
   }
 
-  _notice(code) {
-    this._notices = [...this._notices, { code, at: this.now() }].slice(-MAX_NOTICES);
+  _notice(code, more = {}) {
+    this._notices = [...this._notices, { code, at: this.now(), ...more }].slice(-MAX_NOTICES);
   }
 
   clearNotices() {
@@ -1763,6 +1768,7 @@ class VaultService extends EventEmitter {
   /** POST items for the outbox in requests ≤ ~48 KB / ≤ 100 entries. Only while unlocked (conflicts need the keys). */
   async _flushLocked() {
     const held = new Set();
+    this._made = new Set(); // copies made in this run: one that is refused too waits, it makes no further one
     for (let round = 0; round < 60 && this._keys && this._state.outbox.length; round++) {
       this._rekeyOutbox();
       // a vault whose new key a person still has to confirm: its saves wait here
@@ -1847,21 +1853,23 @@ class VaultService extends EventEmitter {
         // (a key change's save conflicting: just the newer version; a queued change of it meets it on its own)
         // locked meanwhile (no keys for the copy): ours stays queued and meets the conflict again once unlocked
         if (!rekey && this._keys) {
-          const copy = taken ? null : this._conflictCopy(queued || sent);
+          const copy = taken || this._made.has(sent.id) ? null : this._conflictCopy(queued || sent);
           // (no copy possible: ours stays queued)
           if (copy || taken) outbox = outbox.filter((o) => o.id !== sent.id).concat(copy ? [copy] : []);
-          if (copy) this._notice('conflict');
+          if (copy) { this._made.add(copy.id); this._notice('conflict'); }
         }
       } else if (res.code === 'stale_key') {
         // the vault got a new key: the pull brings it, the next flush encrypts again
         stale = true;
       } else if (!rekey && queued) {
         const taken = this._state.lost.some((l) => l.take && Object.values(l.take.sent).includes(sent.id)); // (its source is still there)
-        const copy = taken ? null : this._refusedCopy(queued, res.code);
+        const copy = taken || this._made.has(sent.id) ? null : this._refusedCopy(queued, res.code);
+        if (copy) this._made.add(copy.id);
         if (copy || taken) outbox = outbox.filter((o) => o.id !== sent.id).concat(copy ? [copy] : []);
         // else it stays queued and is tried again with every sync; told once
         const mark = `${queued.id}|${queued.blob}`;
-        if (copy || taken || !this._told.has(mark)) this._notice(res.code === 'limit' ? 'limit' : 'refused');
+        if (copy && !(res.code === 'not_found' && queued.baseRev === 0)) this._notice('kept', { why: res.code === 'forbidden' ? 'read_only' : 'deleted', from: queued.vaultId, into: copy.vaultId });
+        else if (!copy && (taken || !this._told.has(mark))) this._notice(res.code === 'limit' ? 'limit' : 'refused');
         if (!copy && !taken) this._told.add(mark);
       }
       s = { ...s, items, outbox };
@@ -1975,7 +1983,8 @@ class VaultService extends EventEmitter {
       const there = s && s.blob && this._vault(s.vaultId) ? this._decryptBlob(this._vault(s.vaultId), s.id, s.rev, s.keyRev, s.blob) : null;
       let keep = !!s && !!data && !!there && vault.sameEntry(data, there);
       if (!keep && data && vault.canWrite(v) && vault.isKnownType(data.type)) {
-        const id = s ? vc.b64(crypto.createHash('sha256').update(`gcv1:copy:${it.id}:${it.rev}:${JSON.stringify(data)}`).digest().subarray(0, 16)) : it.id;
+        // (made with the vault's key: every member's device gets the same one, the server learns nothing from it)
+        const id = s ? this._with(v, it.keyRev, (key) => { vc.decryptItem(key, it); return keyedId(key, 'copy', it.id, it.rev, JSON.stringify(data)); }) : it.id;
         items.delete(it.id);
         this._state = { ...this._state, items };
         const save = this._encryptSave(v, id, 0, s ? { ...data, title: `${data.title} ${t('vault.conflictSuffix')}`.trim() } : data);
@@ -2005,17 +2014,28 @@ class VaultService extends EventEmitter {
    */
   _refusedCopy(save, code) {
     const v = this._vault(save.vaultId);
-    if (code === 'not_found' && save.baseRev > 0) return this._conflictCopy(save);
-    if (code !== 'forbidden' || !v || v.kind === 'personal') return null;
-    return this._conflictCopy(save, this._state.vaults.find((x) => x.kind === 'personal'));
+    const data = this._plainOf(save);
+    if (!data) return null;
+    // never on the server as far as this device knows, and its id was deleted for good there (a copy made by another
+    // device): under the next id, with the title it has
+    if (code === 'not_found' && v && save.baseRev === 0) return this._encryptSave(v, keyedId(this._keys.userKey, 'next', save.id), 0, data);
+    // the same change gives the same id on all devices of this person, also after an interrupted sync: one copy
+    const id = keyedId(this._keys.userKey, 'kept', save.id, save.baseRev, JSON.stringify(data));
+    if (code === 'not_found' && save.baseRev > 0) return this._conflictCopy(save, { id });
+    // (into the personal vault with baseRev > 0: moved there out of a vault this person may only read now)
+    if (code !== 'forbidden' || !v || (v.kind === 'personal' && !save.baseRev)) return null;
+    const into = this._state.vaults.find((x) => x.kind === 'personal');
+    return into ? this._conflictCopy(save, { id, into }) : null;
   }
 
-  _conflictCopy(save, into = null) {
+  /** What this save would write (never the server's version) as an entry of its own. */
+  _conflictCopy(save, { into = null, id = vc.newId() } = {}) {
     const v = into || this._vault(save.vaultId);
     const data = this._plainOf(save);
     if (!v || !data) return null;
     try {
-      return this._encryptSave(v, vc.newId(), 0, { ...data, title: `${data.title} ${t('vault.conflictSuffix')}`.trim() });
+      const suffix = t('vault.conflictSuffix');
+      return this._encryptSave(v, id, 0, { ...data, title: String(data.title || '').endsWith(suffix) ? data.title : `${data.title} ${suffix}`.trim() });
     } catch {
       return null;
     }
@@ -2135,7 +2155,7 @@ class VaultService extends EventEmitter {
     const sent = l.take && l.take.id === id ? { ...l.take.sent } : {};
     let outbox = this._state.outbox;
     const has = (x) => outbox.some((o) => o.id === x);
-    const idOf = (...p) => vc.b64(crypto.createHash('sha256').update(['gcv1:take', id, ...p].join(':')).digest().subarray(0, 16));
+    const idOf = (...p) => keyedId(this._keys.userKey, 'take', id, ...p);
     for (const oldId of new Set([...l.outbox, ...l.items].map((x) => x.id))) {
       if (sent[oldId] && has(sent[oldId])) continue;
       const data = this._lostData(l, oldId);

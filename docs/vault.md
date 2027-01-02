@@ -31,7 +31,9 @@ No new runtime dependency (libsodium-wrappers-sumo is already there for `vaultCr
   server URL + device token), written atomically. Never plaintext, never a key.
   A save leaves the outbox only when the server has it or a copy "(Konflikt)"
   took its place: the entry deleted for good elsewhere → a copy in the same
-  vault; writing not allowed any more → one in the personal vault. Everything
+  vault; writing not allowed any more → one in the personal vault. The notice
+  `kept` names both vaults. Its id is made with the user key: one copy, also
+  with several devices; it holds only what this person wrote. Everything
   else refused (the vault is full) stays queued, is told once (`notices`) and
   tried again with every sync. `restoreAccount()` / `dropCopy()` while the
   account is there again: `account_back`.
