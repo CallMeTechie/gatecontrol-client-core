@@ -553,6 +553,11 @@ describe('NotesService: Tresor notebooks', () => {
     await svc.vaultUnlock();
     const { notebook: nb, vault } = await svc.createNotebook({ name: 'Geheim', area: 'private', vault: true });
     const secret = (await svc.createNote({ notebookId: nb.id, vaultId: vault.id, title: 'x', body: 'y' })).note;
+    // its rev counts like a plain note's: changed elsewhere meanwhile, nothing is written over it
+    const newer = (await svc.updateNote(secret.id, { body: 'neuer', rev: secret.rev })).note;
+    await assert.rejects(svc.updateNote(secret.id, { body: 'älter', rev: secret.rev }), (e) => e.code === 'conflict');
+    assert.equal((await svc.note(secret.id)).note.body, 'neuer');
+    assert.ok(newer.rev > secret.rev);
     const [a] = (await svc.addAttachments({ kind: 'note', refId: secret.id, vaultId: vault.id })).attachments;
     const plain = (await svc.createNote({ notebookId: 32, title: 'x', body: 'y' })).note;
     const [b] = (await svc.addAttachments({ kind: 'note', refId: plain.id })).attachments;
