@@ -307,6 +307,7 @@ describe('PushClient reconnect and errors', () => {
       client.start();
       await waitFor(() => client.status().state === 'error');
       assert.equal(client.status().reason, 'blocked');
+      for (const l of ['de', 'en']) assert.ok(require(`../src/i18n/locales/${l}.json`).push.reason.blocked);
       await waitFor(() => client.status().state === 'connected');
       assert.equal(srv.requests.length, 4);
     });

@@ -213,6 +213,18 @@ describe('a server behind a firewall for a while', () => {
     assert.deepEqual([svc._eventQueue().length, svc.refused().events.map((x) => x.op.body.title)], [0, ['Käse holen']]);
   });
 
+  it('one of them is thrown away, the others stay', async () => {
+    const { svc } = await notes();
+    const op = (n, text) => ({ op: 'item_add', id: `waits-0000${n}`, listId: '6f1c2a90-1111-4c1d-9a00-000000000001', text });
+    svc._keepRefused({ shop: [op(1, 'Brot'), op(2, 'Salz')], code: 'not_found' });
+    svc._keepRefused({ shop: [op(3, 'Tee')], code: 'invalid' });
+    const id = (text) => svc.refused().shop.find((x) => x.op.text === text).id;
+    assert.equal(svc.discardRefused('0'.repeat(32)).count, 3);
+    assert.deepEqual(svc.discardRefused(id('Salz')).shop.map((x) => x.op.text), ['Brot', 'Tee']);
+    assert.deepEqual(svc.discardRefused(id('Tee')).shop.map((x) => x.op.text), ['Brot']);
+    assert.equal(svc.discardRefused().count, 0);
+  });
+
   it('full for one person is not full for the next', async () => {
     const { srv, svc } = await notes();
     const op = (i) => ({ op: 'item_add', id: `waits-${String(i).padStart(5, '0')}`, listId: '6f1c2a90-1111-4c1d-9a00-000000000001', text: 'Salz' });

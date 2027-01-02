@@ -112,6 +112,9 @@ const LOCK_TEXTS = Object.freeze({
 
 function noopLog() { return { info() {}, warn() {}, debug() {}, error() {} }; }
 
+/** The same entry is the same id, also after a restart. */
+const refusedId = (op) => crypto.createHash('sha256').update(JSON.stringify(op)).digest('hex').slice(0, 32);
+
 class NotesService extends EventEmitter {
   /**
    * @param {object} opts
@@ -830,10 +833,10 @@ class NotesService extends EventEmitter {
     return n >= STUCK_AFTER;
   }
 
-  /** What the server did not take → { count, shop: [{ op, code, at }], events: [{ op, code, at }] } */
+  /** What the server did not take → { count, shop: [{ id, op, code, at }], events: [{ id, op, code, at }] }; id: for discardRefused() */
   refused() {
     const mine = this._refusedAll().filter((g) => this._refusedMine(g));
-    const of = (name) => mine.flatMap((g) => g[name].map((op) => ({ op, code: g.code, at: g.at })));
+    const of = (name) => mine.flatMap((g) => g[name].map((op) => ({ id: refusedId(op), op, code: g.code, at: g.at })));
     const [shop, events] = [of('shop'), of('events')];
     return { count: shop.length + events.length, shop, events };
   }
@@ -858,9 +861,10 @@ class NotesService extends EventEmitter {
     });
   }
 
-  /** „Verwerfen“, only ever by the person */
-  discardRefused() {
-    this._saveRefused(this._refusedAll().filter((g) => !this._refusedMine(g)));
+  /** „Verwerfen“, only ever by the person: one entry (`id`, as refused() says), or all of theirs */
+  discardRefused(id = null) {
+    const rest = (ops) => (id === null ? [] : ops.filter((op) => refusedId(op) !== id));
+    this._saveRefused(this._refusedAll().map((g) => (this._refusedMine(g) ? { ...g, shop: rest(g.shop), events: rest(g.events) } : g)).filter((g) => g.shop.length || g.events.length));
     this.emit('refused', this.refused());
     return { ok: true, ...this.refused() };
   }

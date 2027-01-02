@@ -43,7 +43,7 @@
  *   notes:job ({ id }) · notes:mstodo:links · notes:mstodo:unlink ({ id })
  *   notes:dsnote:pick · notes:dsnote:import ({ password?, area }) · notes:dsnote:cancel
  *
- *   notes:refused:list · notes:refused:retry · notes:refused:discard → { count, shop: [{ op, code, at }], events: [{ op, code, at }] }
+ *   notes:refused:list · notes:refused:retry · notes:refused:discard { id? } → { count, shop: [{ id, op, code, at }], events: [{ id, op, code, at }] }
  *   (changes made without a connection that the server then did not take: kept until the person decides)
  *
  * Events to the main window: notes:state, notes:changed, notes:vault, notes:vault-lock, notes:import, notes:refused (the same).
@@ -202,7 +202,8 @@ function registerNotesHandlers(handle, { notes: s, getMainWindow, log }) {
   // shopping lists (plugin 1.4.0): the ids of new lists and items are made here, never by the server
   on('notes:refused:list', async () => ({ ok: true, ...s.refused() }));
   on('notes:refused:retry', async () => s.retryRefused());
-  on('notes:refused:discard', async () => s.discardRefused());
+  // without an id: all of it; anything else than an id throws nothing away
+  on('notes:refused:discard', async (a) => (a.id === undefined ? s.discardRefused() : /^[0-9a-f]{32}$/.test(String(a.id)) ? s.discardRefused(String(a.id)) : invalid('id')));
   on('notes:shopping', async (a) => s.shopping({ full: a.full === true }));
   on('notes:shopping:ops', async (a) => { const ops = N.shopOps(a.ops, () => crypto.randomUUID()); return ops ? s.shoppingOps(ops) : invalid('ops'); });
   on('notes:shopping:family', async (a) => (N.shopIdOf(a.id) && typeof a.on === 'boolean' ? s.shoppingFamily(a.id, a.on) : invalid('id')));
