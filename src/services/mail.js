@@ -956,9 +956,17 @@ class MailService extends EventEmitter {
     return { ok: true, doc: mail.editorDocument(typeof html === 'string' ? html : '', { lang: this._lang(), placeholder: PLACEHOLDER[this._lang()] }) };
   }
 
-  async createDraft(input) { return this._run(async () => ({ ok: true, draft: await this.api.createDraft(input) })); }
+  async createDraft(input) { return this._run(async () => ({ ok: true, draft: await this.api.createDraft(await this._draftInput(input)) })); }
 
-  async updateDraft(id, input) { return this._run(async () => ({ ok: true, draft: await this.api.updateDraft(id, input) })); }
+  /** A plugin before Mail 1.26.0 is not told of saves, keys and half typed addresses. */
+  async _draftInput(input) {
+    if (!input || typeof input !== 'object' || (await this._has('drafts'))) return input;
+    const { rev, saveKey, clientKey, after, partial, ...rest } = input;
+    if (Array.isArray(rest.attachments)) rest.attachments = rest.attachments.map((a) => { if (!a || typeof a !== 'object') return a; const { key, ...x } = a; return x; });
+    return rest;
+  }
+
+  async updateDraft(id, input) { return this._run(async () => ({ ok: true, draft: await this.api.updateDraft(id, await this._draftInput(input)) })); }
 
   async draft(id) { return this._run(async () => ({ ok: true, draft: await this.api.draft(id) })); }
 

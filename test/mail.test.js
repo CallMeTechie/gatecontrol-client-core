@@ -851,6 +851,10 @@ describe('MailService', () => {
   it('drafts (Mail 1.26.0): the list, one draft also when it is made twice, a conflict with the draft as it is; an older plugin has none', async () => {
     const { svc, srv } = await setup();
     assert.deepEqual(await svc.drafts(), { ok: true, items: [] });
+    await svc.createDraft({ subject: 'Alt', html: '<p>x</p>', saveKey: 'schluessel-nummer-0', clientKey: 'schluessel-nummer-0', partial: { to: 'Cla' }, attachments: [{ driveNodeId: 7, as: 'copy', key: 'schluessel-nummer-0' }] });
+    assert.deepEqual(Object.keys(srv.state.lastDraftBody).sort(), ['attachments', 'html', 'subject']);
+    assert.equal(srv.state.lastDraftBody.attachments[0].key, undefined);
+    srv.state.drafts.clear();
     srv.state.features.push('drafts');
     await svc.me();
     const K = (n) => `schluessel-nummer-${n}`;
