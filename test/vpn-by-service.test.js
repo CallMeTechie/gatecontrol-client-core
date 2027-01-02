@@ -58,20 +58,27 @@ describe('one question through the pipe', () => {
 });
 
 /** A service of which only the state is played */
-function play(vpn, { refuse = {}, rules = {} } = {}) {
+function play(vpn, { refuse = {}, rules = {}, block = () => true, hold = null } = {}) {
   const asked = [];
+  let go;
+  let isHeld;
+  const gate = new Promise((r) => { go = r; });
+  const held = new Promise((r) => { isHeld = r; });
+  let n = 0;
   const ask = async (o) => {
     asked.push(o.order === 'killswitch' ? `killswitch ${o.on}` : o.order);
+    if (hold === o.order) { isHeld(); await gate; }
     if (refuse[o.order] === 'throw') throw Object.assign(new Error('gone'), { code: 'gone' });
     if (refuse[o.order]) return { ok: false, code: refuse[o.order] };
     if (o.order === 'connect') vpn.state = 'connected';
     if (o.order === 'disconnect') { vpn.state = 'off'; if (!rules.kill_switch) delete vpn.blocked; }
     if (o.order === 'killswitch') vpn.kill_switch = o.on;
-    if (vpn.kill_switch && vpn.state === 'connected') vpn.blocked = true;
+    n += 1;
+    if (vpn.kill_switch && vpn.state === 'connected' && block(vpn, n)) vpn.blocked = true;
     return o.order === 'status' ? { ok: true, vpn: { ...vpn }, rules } : { ok: true };
   };
   const system = createSystem({ edition: 'pro', log: quiet, parts: { ask, lead: { value: () => 'service', take: async () => 'service', leave() {} } } });
-  return { asked, vpn, refuse, system, tunnel: new TunnelControl(system.tunnel), killSwitch: new KillSwitchControl(system.killSwitch) };
+  return { asked, vpn, refuse, system, held, go, tunnel: new TunnelControl(system.tunnel), killSwitch: new KillSwitchControl(system.killSwitch) };
 }
 
 describe('the app while the service runs the VPN', () => {
@@ -106,15 +113,53 @@ describe('the app while the service runs the VPN', () => {
   it('the kill switch: the end of a connection takes away no wish, the switch does', async () => {
     const p = play({ state: 'off' });
     await p.killSwitch.enable();
-    assert.deepEqual([p.killSwitch.enabled, await p.killSwitch.isActive()], [true, false], 'it will block before the tunnel stands');
+    assert.deepEqual([p.killSwitch.enabled, p.killSwitch.why, await p.killSwitch.isActive()], [false, 'with_tunnel', false], 'wanted, and not yet');
     await p.tunnel.connect();
-    assert.equal(await p.killSwitch.isActive(), true);
+    await p.killSwitch.enable();
+    assert.deepEqual([p.killSwitch.enabled, p.killSwitch.why, await p.killSwitch.isActive()], [true, null, true]);
     await p.tunnel.disconnect();
     await p.killSwitch.disable();
     assert.deepEqual([p.killSwitch.enabled, p.vpn.kill_switch], [false, true]);
     await p.killSwitch.want(false);
     assert.deepEqual([p.killSwitch.enabled, p.vpn.kill_switch], [false, false]);
     assert.equal(await p.killSwitch.recoverStaleState({ keepActive: true }), 'none');
+  });
+
+  it('wanted is not blocking: it is said, and a connect does not count as protected', async () => {
+    const connect = (p) => {
+      const said = [];
+      const flow = createConnectionFlow({ log: quiet, reconnectDelay: () => 1, tunnel: p.tunnel, verify: async () => p.answers !== false, killSwitch: { wanted: () => true, enabled: () => p.killSwitch.enabled, enable: () => p.killSwitch.enable() } });
+      return flow.connect({ connected: async () => { said.push(p.killSwitch.enabled); }, failed: (err) => said.push(`${err.code} ${err.cause?.code}`) }).then(() => said);
+    };
+    // Windows takes no rule of it
+    const broken = play({ state: 'off' }, { block: () => false });
+    assert.deepEqual([await connect(broken), broken.vpn.state], [['kill_switch firewall'], 'off']);
+    // after the emergency exit: open until the server has answered once, then it blocks by itself
+    const once = play({ state: 'off', suspended: true }, { block: (vpn, n) => { if (n > 6) delete vpn.suspended; return !vpn.suspended; } });
+    assert.deepEqual(await connect(once), [true]);
+    const never = play({ state: 'off', suspended: true }, { block: () => false });
+    assert.deepEqual([await connect(never), never.vpn.state], [['kill_switch suspended'], 'off']);
+    const calm = play({ state: 'connecting', suspended: true }, { block: () => false });
+    await calm.killSwitch.enable();
+    assert.deepEqual([calm.killSwitch.enabled, calm.killSwitch.why], [false, 'suspended']);
+  });
+
+  it('a disconnect ends a connect that still looks, and one that is on its way', async () => {
+    for (const at of ['look', 'connect']) {
+      const p = play({ state: 'off' }, { hold: at });
+      const connecting = p.tunnel.connect();
+      await p.held;
+      await p.tunnel.disconnect();
+      p.go();
+      await assert.rejects(connecting, { code: 'aborted' });
+      assert.equal(p.vpn.state, 'off', at);
+    }
+  });
+
+  it('it does not answer for a moment: the app takes nothing down', async () => {
+    const p = play({ state: 'connecting', kill_switch: true, blocked: true }, { refuse: { status: 'throw' } });
+    assert.equal(await p.tunnel.keepsItself(), true);
+    assert.equal(await p.tunnel.isConnected(), false);
   });
 
   it('prescribed, it stays', async () => {
