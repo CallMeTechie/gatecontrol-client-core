@@ -9,6 +9,7 @@
  *   await wgService.disconnect();
  *   await wgService.getStats()        → { connected, endpoint, handshake, handshakeTimestamp, rxBytes, txBytes } | null
  *   await wgService.isConnected()     → boolean
+ *   await wgService.keepsItself()     → boolean: a lost connection comes back without the app (connection-flow.js)
  *   await wgService.onlyOldAddress()  → boolean: its name could not be resolved, an address from before was used
  *   writeConfig(file, text) / readConfig(file)   the app's own copy of the configuration (utils/tunnel-config.js)
  */
@@ -38,6 +39,9 @@ class TunnelControl {
   async getStats() { return (await this._area.stats()).stats || null; }
 
   async isConnected() { return (await this._area.state()).up === true; }
+
+  /** Somebody else holds the tunnel (the service for the VPN): a lost connection comes back by itself. */
+  async keepsItself() { return (await this._area.state()).keeps === true; }
 
   /** The server was last looked for at addresses from before: its name could not be resolved. */
   async onlyOldAddress() { return (await this._area.state()).onlyOldAddress === true; }
