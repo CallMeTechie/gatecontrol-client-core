@@ -340,3 +340,71 @@ describe('utils/vault: push context', () => {
     assert.equal(v.pushContext({ topic: 'x', data: { route: 'plg-gatecontrol-vault', vault: { event: 'evil', vault: '../x' } } }).vaultId, null);
   });
 });
+
+describe('vault utils: entryMerge', () => {
+  const e = (more = {}) => ({ v: 1, type: 'login', title: 'Router', urls: ['https://a.example'], apps: [], custom: [], fields: { username: 'admin', password: 'alt' }, ...more });
+  const f = (o) => ({ fields: { username: 'admin', password: 'alt', ...o } });
+  const m = (mine, theirs, o) => v.entryMerge(e(), e(mine), e(theirs), o);
+
+  it('different parts come together, whoever changed them', () => {
+    const r = m({ title: 'Router oben' }, { ...f({ password: 'neu' }), notes: 'im Keller' });
+    assert.deepEqual([r.data.title, r.data.fields.password, r.data.notes, r.clashes, r.kept.sort()], ['Router oben', 'neu', 'im Keller', [], ['fields.password', 'notes']]);
+    assert.deepEqual(m(f({ password: '' }), { title: 'B' }).data.fields, { username: 'admin' }, 'an emptied field stays empty');
+  });
+  it('the same change on both sides, or only spaces at the end, is no clash', () => {
+    assert.deepEqual(m({ title: 'B' }, { title: 'B' }).clashes, []);
+    const r = v.entryMerge(e({ title: 'Router ' }), e({ notes: 'x' }), e({ title: 'Anders' }));
+    assert.deepEqual([r.data.title, r.data.notes, r.clashes], ['Anders', 'x', []]);
+  });
+  it('the same part changed to something else: a clash, theirs unless asked for ours; the rest is merged either way', () => {
+    const mine = { title: 'B', ...f({ password: 'meins' }) };
+    const theirs = { notes: 'n', ...f({ password: 'ihres' }) };
+    for (const [o, pw] of [[{}, 'ihres'], [{ mine: true }, 'meins']]) {
+      const r = m(mine, theirs, o);
+      assert.deepEqual([r.data.title, r.data.notes, r.data.fields.password, r.clashes], ['B', 'n', pw, ['fields.password']]);
+    }
+  });
+  it('a user name from here and a password from there are not mixed', () => {
+    const a = f({ username: 'marc' });
+    const b = f({ password: 'neu' });
+    const r = m(a, b);
+    assert.deepEqual([r.clashes.sort(), r.data.fields], [['fields.password', 'fields.username'], { username: 'admin', password: 'neu' }]);
+    assert.deepEqual(m(a, b, { mine: true }).data.fields, { username: 'marc', password: 'alt' });
+    assert.deepEqual(m(b, a).clashes.sort(), ['fields.password', 'fields.username']);
+  });
+  it('parts that belong together are asked about together, and come from one side', () => {
+    const card = (o) => ({ v: 1, type: 'card', title: 'Karte', fields: { holder: 'M', number: '1', expiry: '01/27', cvc: '111', ...o } });
+    const r1 = v.entryMerge(card(), card({ number: '2' }), card({ expiry: '05/30', cvc: '222' }));
+    assert.deepEqual(r1.clashes.sort(), ['fields.cvc', 'fields.expiry', 'fields.number']);
+    assert.deepEqual(v.entryMerge(card(), card({ number: '2' }), card({ expiry: '05/30', cvc: '222' }), { mine: true }).data.fields, card({ number: '2' }).fields);
+    // theirs: user name and password, mine: the password only
+    const mine = f({ password: 'meins' });
+    const theirs = f({ username: 'neu', password: 'ihres' });
+    assert.deepEqual(m(mine, theirs).clashes.sort(), ['fields.password', 'fields.username']);
+    assert.deepEqual(m(mine, theirs, { mine: true }).data.fields, { username: 'admin', password: 'meins' });
+    assert.deepEqual(m(mine, theirs).data.fields, { username: 'neu', password: 'ihres' });
+    // any mix of changes: what comes out of a group was together on one side
+    const names = ['username', 'email', 'password'];
+    for (let x = 0; x < 729; x++) {
+      const pick = (n) => Object.fromEntries(names.map((k, i) => [k, ['alt', 'a', 'b'][Math.floor(n / 3 ** i) % 3]]));
+      const a = { fields: pick(x % 27) };
+      const b = { fields: pick(Math.floor(x / 27)) };
+      const base = e({ fields: pick(0) });
+      for (const o of [{}, { mine: true }]) {
+        const got = JSON.stringify(v.entryMerge(base, e(a), e(b), o).data.fields);
+        const ok = [a, b].some((s) => JSON.stringify(v.normalizeEntry(e(s)).fields) === got);
+        assert.ok(ok, JSON.stringify([a, b, o, got]));
+      }
+    }
+  });
+  it('a type changed here and something else there: asked; without a base everything that differs', () => {
+    assert.deepEqual(m({ type: 'note' }, { title: 'B' }).clashes, ['type']);
+    assert.deepEqual(v.entryMerge(null, e({ title: 'B' }), e({ notes: 'n' })).clashes.sort(), ['notes', 'title']);
+  });
+  it('codes ticked on both sides, keys of a later version', () => {
+    const codes = (...used) => ({ backup: { codes: ['aaaa-1', 'bbbb-2'].map((c, i) => (used.includes(i) ? { c, used: '2027-01-02' } : { c })) } });
+    const r = v.entryMerge(e(codes()), e(codes(0)), e(codes(1)));
+    assert.deepEqual([r.clashes, r.data.backup.codes.filter((c) => c.used).length], [[], 2]);
+    assert.deepEqual(m({ title: 'B' }, { zukunft: { a: 1 } }).data.zukunft, { a: 1 });
+  });
+});

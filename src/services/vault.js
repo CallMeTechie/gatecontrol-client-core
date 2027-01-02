@@ -218,6 +218,7 @@ class VaultService extends EventEmitter {
     this._recovering = false;
     this._pendingSetup = null;    // createAccount() result until confirmSetup()
     this._made = new Set();
+    this._bases = new Map();      // what entry() handed out → { id, vaultId, data }: a save says what it was made from
     this._told = new Set();       // refused saves the person was told about (id|blob)
     this._emergency = new Map();  // emergency id → opened view (decrypted, while unlocked)
     this._importDraft = null;
@@ -929,6 +930,7 @@ class VaultService extends EventEmitter {
     this._keys = null;
     this._wipeVaultKeys();
     this._decrypted.clear();
+    this._bases.clear();
     this._emergency.clear();
     this._importDraft = null;
     this._keysDraft = null;
@@ -1087,13 +1089,49 @@ class VaultService extends EventEmitter {
     return vault.matchEntries(this._entries, { domain, app }).map(vault.entrySummary);
   }
 
-  /** One entry with its secrets (the detail page): { ...summary, data }. */
+  /** One entry with its secrets (the detail page): { ...summary, data, base }; base: hand it back with save(). */
   async entry(id, { emergencyId = null } = {}) {
     await this._ensureLoaded();
     const e = this._find(id, emergencyId);
     // a signing key (preset keystore / ssh): its file's name, size, format, checksum and holder — worked out here
     const keyFile = vkeys.keyFileInfo(e.data);
-    return { ...vault.entrySummary(e), data: JSON.parse(JSON.stringify(e.data)), ...(keyFile ? { keyFile } : {}) };
+    return { ...vault.entrySummary(e), data: JSON.parse(JSON.stringify(e.data)), ...(emergencyId ? {} : { base: this._baseOf(e) }), ...(keyFile ? { keyFile } : {}) };
+  }
+
+  /** A mark for an entry as it is now, kept in memory while unlocked. */
+  _baseOf(e) {
+    for (const [mark, b] of this._bases) {
+      if (b.id !== e.id || b.vaultId !== e.vaultId || !vault.sameEntry(b.data, e.data)) continue;
+      this._bases.delete(mark); // (to the end: the oldest goes first)
+      this._bases.set(mark, b);
+      return mark;
+    }
+    const mark = vc.newId();
+    this._bases.set(mark, { id: e.id, vaultId: e.vaultId, data: e.data });
+    if (this._bases.size > 200) this._bases.delete(this._bases.keys().next().value);
+    return mark;
+  }
+
+  /**
+   * A save made from `base` (entry()) while the entry may have changed: by somebody else, or on another device of this person.
+   * → { vaultId, data, kept } to save (kept: the parts that came in from there), or { ok: false, code: 'changed', gone,
+   * parts, base, entry } when a person has to decide: gone null — `parts` were changed on both sides; 'trash' | 'deleted' —
+   * the entry went there. `entry` as entry(), with `byMe`; save() again with that `base` as `seen` and keep 'mine' | 'copy'.
+   */
+  _onTop({ id, vaultId, data, base, seen, keep }) {
+    const b = this._bases.get(base);
+    const from = b && b.id === id ? b : null;
+    const e = this._entries.find((x) => x.id === id) || null;
+    if (!e || e.trashed) return { ok: false, code: 'changed', gone: e ? 'trash' : 'deleted', parts: [], base: null, entry: null };
+    const moved = !from || from.vaultId !== vaultId;
+    if (from && e.vaultId === from.vaultId && vault.sameEntry(from.data, e.data)) return { vaultId, data, kept: [] };
+    const now = this._baseOf(e);
+    const mine = keep === 'mine' && seen === now;
+    const r = vault.entryMerge(from && from.data, data, e.data, { mine });
+    // (what it was made from is not known any more: whether the person or somebody else moved it, neither)
+    if (!from && e.vaultId !== vaultId) r.clashes.push('vaultId');
+    if (r.clashes.length && !mine) return { ok: false, code: 'changed', gone: null, parts: r.clashes, base: now, entry: { ...vault.entrySummary(e), byMe: e.updatedBy === this._myUserId(), data: JSON.parse(JSON.stringify(e.data)) } };
+    return { vaultId: moved ? vaultId : e.vaultId, data: r.data, kept: r.kept };
   }
 
   /** { vaults: [view] } */
@@ -2303,11 +2341,25 @@ class VaultService extends EventEmitter {
   /**
    * Saves an entry (new when `id` is empty) into `vaultId` — another vault
    * than before moves it. Goes to the outbox first (works offline), the
-   * server gets it right away when reachable → { id }.
+   * server gets it right away when reachable → { id }. With `base` (the mark of entry() the data was made from) nothing that
+   * came in meanwhile is replaced unseen: merged (`kept`), or asked about ('changed'), see _onTop(). keep 'copy': as a new entry.
    */
-  async save({ id = null, vaultId, data } = {}) {
+  async save({ id = null, vaultId, data, base = null, seen = null, keep = null } = {}) {
     await this._ensureLoaded();
     this._needKeys();
+    let kept = [];
+    if (id != null && keep === 'copy') {
+      const d = vault.normalizeEntry(data);
+      if (!d) throw fail('invalid');
+      const suffix = t('vault.conflictSuffix');
+      data = { ...d, title: withoutSuffix(d.title) !== d.title ? d.title : `${d.title} ${suffix}`.trim() };
+      id = null;
+    } else if (id != null && base != null) {
+      await this._ready;
+      const on = this._onTop({ id, vaultId, data: vault.normalizeEntry(data), base, seen, keep });
+      if (on.ok === false) return on;
+      ({ vaultId, data, kept } = on);
+    }
     const v = this._vault(vaultId);
     if (!v) throw fail('not_found');
     if (!vault.canWrite(v)) throw fail('read_only');
@@ -2334,7 +2386,7 @@ class VaultService extends EventEmitter {
     this._rebuild();
     this._emit();
     this.syncSoon();
-    return { id: entryId };
+    return { id: entryId, ...(kept.length ? { kept } : {}) };
   }
 
   /** Several new entries at once (import): one outbox, sent in batches → number queued. */

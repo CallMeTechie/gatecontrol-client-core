@@ -29,9 +29,10 @@
  *   vault:deleteAccount    ({ confirm: 'DELETE' }) → { ok, status }
  *   vault:sync             () → { ok, sync: { state, code } } | { ok: false, code } (offline / error)
  *   vault:entries          ({ vaultId?, trash? }) → { ok, entries: [summary], vaults: [view], unreadable }
- *   vault:entry            ({ id, emergencyId? }) → { ok, entry: { …summary, data } }
+ *   vault:entry            ({ id, emergencyId? }) → { ok, entry: { …summary, data, base } }
  *   vault:match            ({ domain? , app? }) → { ok, entries: [summary] }   (same site / app, favourites first)
- *   vault:save             ({ id?, vaultId, data }) → { ok, id }
+ *   vault:save             ({ id?, vaultId, data, base?, seen?, keep?: 'mine' | 'copy' }) → { ok, id, kept? }
+ *                          | { ok: false, code: 'changed', gone, parts, base, entry }   (services/vault.js _onTop)
  *   vault:trash / vault:restore / vault:purge ({ id }) → { ok }
  *   vault:history          ({ id }) → { ok, history: [{ rev, updatedAt, updatedBy, device, data }] }
  *   vault:vaults           () → { ok, vaults: [view] }
@@ -220,7 +221,9 @@ function registerVaultHandlers(handle, { vault: s, getMainWindow, log }) {
   handle('vault:save', wrap(async (a) => {
     // a type this version does not know is never written (normalizeEntry without keepUnknown)
     if ((a.id != null && !vault.isId(a.id)) || !vault.isId(a.vaultId) || !vault.normalizeEntry(a.data)) return invalid();
-    return s.save({ id: a.id || null, vaultId: a.vaultId, data: a.data });
+    const mark = (x) => x == null || vault.isId(x);
+    if (!mark(a.base) || !mark(a.seen) || !(a.keep == null || ['mine', 'copy'].includes(a.keep))) return invalid();
+    return s.save({ id: a.id || null, vaultId: a.vaultId, data: a.data, base: a.base || null, seen: a.seen || null, keep: a.keep || null });
   }));
   for (const op of ['trash', 'restore', 'purge']) {
     handle(`vault:${op}`, wrap(async (a) => (vault.isId(a.id) ? s[op](a.id) : invalid())));

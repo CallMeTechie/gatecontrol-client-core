@@ -1934,6 +1934,76 @@ function canon(v) {
 }
 /** Are two entries the same (whatever order their keys came in)? */
 const sameEntry = (a, b) => canon(normalizeEntry(a, { keepUnknown: true })) === canon(normalizeEntry(b, { keepUnknown: true }));
+
+/** An entry as its parts: 'title', 'urls', 'fields.password', … A list (web addresses, more fields) is one part. */
+function partsOf(d) {
+  const out = new Map();
+  for (const [k, v] of Object.entries(normalizeEntry(d, { keepUnknown: true }) || {})) {
+    if (k === 'fields') for (const [f, x] of Object.entries(v)) out.set(`fields.${f}`, x);
+    else if (k !== 'v') out.set(k, v);
+  }
+  return out;
+}
+// a form trims what it holds: that alone is no change; an empty list is the same as none
+const trimmed = (v) => (typeof v === 'string' ? v.trim() : Array.isArray(v) ? v.map(trimmed) : isObj(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, trimmed(x)])) : v);
+const partKey = (v) => (v === undefined || v === '' || (Array.isArray(v) && !v.length) ? '' : canon(trimmed(v)));
+
+// parts that only work together: the login, a card, a Wi-Fi, a key pair. Never some from here and some from there
+const GROUPS = [['fields.username', 'fields.email', 'fields.password'], ['fields.holder', 'fields.number', 'fields.expiry', 'fields.cvc', 'fields.pin'],
+  ['fields.ssid', 'fields.security', 'fields.password'], ['fields.keyId', 'fields.secret']];
+
+/**
+ * What a form holds (`mine`), made from `base`, while the entry became `theirs` (somebody else, or another device of this
+ * person) → { data, clashes, kept }. Parts only one side changed come from that side. `clashes`: parts both changed, each
+ * to something else — data has theirs there, with { mine: true } ours. `kept`: parts of theirs that were not in the form.
+ * Parts that belong together (GROUPS) are not mixed. Without a base every part that differs is a clash. A type changed on one side goes with nothing changed on the other.
+ */
+function entryMerge(base, mine, theirs, { mine: preferMine = false } = {}) {
+  const b = base ? partsOf(base) : null;
+  const m = partsOf(mine);
+  const t = partsOf(theirs);
+  const clashes = [];
+  const kept = [];
+  const out = new Map(t);
+  const put = (k) => { if (m.has(k)) out.set(k, m.get(k)); else out.delete(k); };
+  const keys = [...new Set([...(b ? b.keys() : []), ...t.keys(), ...m.keys()])];
+  const at = (x, k) => partKey(x.get(k));
+  const byMe = keys.filter((k) => !b || at(m, k) !== at(b, k));
+  const byThem = new Set(keys.filter((k) => !b || at(t, k) !== at(b, k)));
+  const typed = at(m, 'type') !== at(t, 'type') && byMe.length > 0 && byThem.size > 0;
+  for (const k of byMe) {
+    if (at(m, k) === at(t, k)) continue;
+    if (!byThem.has(k)) { put(k); continue; }
+    if (k === 'backup' && b) {
+      // codes ticked on both sides
+      const only = (x) => ({ v: 1, type: 'login', title: '', ...(x.has(k) ? { backup: x.get(k) } : {}) });
+      const both = backupMerge(only(m), only(t), only(b));
+      if (both) { if (both.backup) out.set(k, both.backup); else out.delete(k); continue; }
+    }
+    clashes.push(k);
+    if (preferMine) put(k);
+  }
+  if (typed && !clashes.includes('type')) { clashes.push('type'); if (preferMine) put('type'); }
+  for (const group of GROUPS) {
+    const mineOnly = group.filter((k) => byMe.includes(k) && at(m, k) !== at(t, k));
+    const theirsOnly = group.filter((k) => byThem.has(k) && at(m, k) !== at(t, k));
+    if (!mineOnly.length || !theirsOnly.length) continue;
+    // both changed something of it: all of it that differs is one question, taken from one side
+    for (const k of group) {
+      if (at(m, k) === at(t, k)) continue;
+      if (!clashes.includes(k)) clashes.push(k);
+      if (preferMine) put(k); else if (t.has(k)) out.set(k, t.get(k)); else out.delete(k);
+    }
+  }
+  for (const k of byThem) if (at(t, k) !== at(m, k) && !clashes.includes(k) && !byMe.includes(k)) kept.push(k);
+  const data = { v: 1, fields: {} };
+  for (const [k, v] of out) {
+    if (k.startsWith('fields.')) data.fields[k.slice(7)] = v;
+    else Object.defineProperty(data, k, { value: clone(v), enumerable: true, writable: true, configurable: true });
+  }
+  return { data: normalizeEntry(data, { keepUnknown: true }), clashes, kept };
+}
+
 function withoutUsed(d) {
   const x = clone(d);
   if (isBackupShape(x.backup)) for (const c of x.backup.codes) delete c.used;
@@ -2579,6 +2649,6 @@ module.exports = {
   normalizeBackup, backupEditable, backupPlace, backupInfo, backupState, backupLowSummaries, backupSetUsed, backupApply,
   backupNewEntry, backupMerge, decodeText, backupText, parseBackupCodes, isBackupCodeText, backupServiceFromFile, pdfText,
   noteBackupCodes, backupOffer, backupTakeOver, importBackupCount, importWithBackup, backupTarget, backupCsvLine,
-  backupFromCsv, fold, sameEntry,
+  backupFromCsv, fold, sameEntry, entryMerge,
   SHARE_TARGETS, SHARE_DURATIONS, SHARE_SECURITY, wifiOf, wifiText, wifiSame, parseShare, parseShares,
 };

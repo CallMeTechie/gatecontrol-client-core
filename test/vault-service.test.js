@@ -428,6 +428,110 @@ describe('VaultService: shared vaults and key changes', () => {
     }
   }
 
+  describe('a form that was open while the entry changed', () => {
+    /** Marc has the form open; `there()` changes the entry elsewhere, then Marc's app syncs. */
+    async function open(there) {
+      const { srv, anna, marc, fam } = await family();
+      await marc.sync();
+      const { id } = await marc.save({ vaultId: fam.id, data: { ...login('Router'), fields: { username: 'admin', password: 'alt' } } });
+      await marc.sync();
+      await anna.sync();
+      const form = await marc.entry(id);
+      const put = (s, change) => async () => { const d = (await s.entry(id)).data; await s.save({ id, vaultId: fam.id, data: change(d) }); await s.sync(); };
+      await there({ srv, anna, marc, fam, id, put });
+      await marc.sync();
+      const save = (change, more) => marc.save({ id, vaultId: fam.id, data: change(structuredClone(form.data)), base: form.base, ...more });
+      const now = async () => { await marc.sync(); await anna.sync(); return (await anna.entry(id)).data; };
+      return { srv, anna, marc, fam, id, form, save, now };
+    }
+    const pw = (password) => (d) => ({ ...d, fields: { ...d.fields, password } });
+    const title = (x) => (d) => ({ ...d, title: x });
+
+    it('another person changed another field: both changes are in it', async () => {
+      const x = await open(({ anna, put }) => put(anna, pw('von-anna'))());
+      const r = await x.save(title('Router oben'));
+      assert.deepEqual([r.id, r.kept], [x.id, ['fields.password']]);
+      const d = await x.now();
+      assert.deepEqual([d.title, d.fields.password], ['Router oben', 'von-anna']);
+    });
+
+    it('the same with the second device of this person', async () => {
+      const x = await open(async ({ srv, put }) => {
+        const second = device(srv, 3, 'handy');
+        await second.check();
+        await second.unlock({ password: PW });
+        await second.sync();
+        await put(second, pw('vom-handy'))();
+      });
+      await x.save(title('Router oben'));
+      const d = await x.now();
+      assert.deepEqual([d.title, d.fields.password], ['Router oben', 'vom-handy']);
+    });
+
+    it('the same field: nothing is saved before the person decides — theirs over it, or a copy', async () => {
+      for (const keep of ['mine', 'copy']) {
+        const x = await open(({ anna, put }) => put(anna, (d) => ({ ...pw('von-anna')(d), notes: 'im Keller' }))());
+        const r = await x.save(pw('von-marc'));
+        assert.deepEqual([r.ok, r.code, r.gone, r.parts, r.entry.data.fields.password, r.entry.updatedBy], [false, 'changed', null, ['fields.password'], 'von-anna', 2]);
+        assert.equal(x.marc.status().pending, 0);
+        const s = await x.save(pw('von-marc'), { seen: r.base, keep });
+        const d = await x.now();
+        if (keep === 'mine') {
+          assert.deepEqual([s.id, d.fields.password, d.notes], [x.id, 'von-marc', 'im Keller']);
+          assert.equal((await x.marc.history(x.id))[0].data.fields.password, 'von-anna');
+        } else {
+          assert.notEqual(s.id, x.id);
+          const c = (await x.anna.entry(s.id)).data;
+          assert.deepEqual([d.fields.password, c.title, c.fields.password], ['von-anna', 'Router (Konflikt)', 'von-marc']);
+        }
+      }
+    });
+
+    it('changed once more while the question is open: asked again', async () => {
+      const x = await open(({ anna, put }) => put(anna, pw('von-anna'))());
+      const r = await x.save(pw('von-marc'));
+      await x.anna.save({ id: x.id, vaultId: x.fam.id, data: pw('von-anna-2')((await x.anna.entry(x.id)).data) });
+      await x.anna.sync();
+      await x.marc.sync();
+      const again = await x.save(pw('von-marc'), { seen: r.base, keep: 'mine' });
+      assert.deepEqual([again.code, again.entry.data.fields.password], ['changed', 'von-anna-2']);
+    });
+
+    it('in the trash or deleted for good meanwhile: asked, a copy is possible', async () => {
+      for (const gone of ['trash', 'deleted']) {
+        const x = await open(async ({ anna, id }) => { await anna.trash(id); if (gone === 'deleted') await anna.purge(id); });
+        const r = await x.save(title('Router oben'));
+        assert.deepEqual([r.code, r.gone], ['changed', gone]);
+        const s = await x.save(title('Router oben'), { keep: 'copy' });
+        await x.marc.sync();
+        assert.equal((await x.marc.entry(s.id)).data.title, 'Router oben (Konflikt)');
+      }
+    });
+
+    it('moved meanwhile: saved where it is now; a new key alone is no change', async () => {
+      const x = await open(async ({ marc, put }) => {
+        const d = marc._entries[0];
+        await put(marc, (e) => e)(); // the same again: only a new revision
+        assert.ok(d);
+      });
+      assert.equal((await x.save(title('Router oben'))).kept, undefined);
+      const y = await open(async ({ marc, id }) => { await marc.save({ id, vaultId: personal(marc), data: (await marc.entry(id)).data }); await marc.sync(); });
+      await y.save(title('Router oben'));
+      await y.marc.sync();
+      const e = await y.marc.entry(y.id);
+      assert.deepEqual([e.vaultId, e.data.title], [personal(y.marc), 'Router oben']);
+    });
+
+    it('a mark this app does not know: every difference is asked about; after a lock none is known', async () => {
+      const x = await open(({ anna, put }) => put(anna, pw('von-anna'))());
+      x.marc.lock();
+      assert.equal(x.marc._bases.size, 0);
+      await x.marc.unlock({ password: PW });
+      const r = await x.save(title('Router oben'));
+      assert.deepEqual([r.code, r.parts.sort()], ['changed', ['fields.password', 'title']]);
+    });
+  });
+
   describe('locked, loading or cut off in between', () => {
     /** Runs `job` with the n-th request held while `act` happens; → how many requests there were */
     async function at(s, n, act, job) {
